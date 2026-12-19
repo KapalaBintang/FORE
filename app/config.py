@@ -1,0 +1,54 @@
+from typing import Annotated, Literal
+
+from pydantic import Field, SecretStr, field_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    github_token: SecretStr | None = None
+    openrouter_api_key: SecretStr | None = None
+    openrouter_model: str | None = None
+    openrouter_fallback_models: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    allow_paid_models: bool = False
+    llm_daily_quota: int = Field(default=50, ge=1)
+    llm_rpm_limit: int = Field(default=20, ge=1)
+    llm_cache_mode: Literal["off", "readwrite", "replay"] = "readwrite"
+    database_url: str = "postgresql://repo_analyst:repo_analyst@localhost:5432/repo_analyst"
+    langfuse_host: str | None = None
+    langfuse_public_key: str | None = None
+    langfuse_secret_key: SecretStr | None = None
+
+    @field_validator(
+        "github_token",
+        "openrouter_api_key",
+        "openrouter_model",
+        "langfuse_host",
+        "langfuse_public_key",
+        "langfuse_secret_key",
+        mode="before",
+    )
+    @classmethod
+    def _empty_str_to_none(cls, value: object) -> object:
+        if isinstance(value, str):
+            stripped = value.strip()
+            return stripped or None
+        return value
+
+    @field_validator("openrouter_fallback_models", mode="before")
+    @classmethod
+    def _parse_fallback_models(cls, value: object) -> object:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            return [item.strip() for item in value.split(",") if item.strip()]
+        return value
+
+
+def get_settings() -> Settings:
+    return Settings()
