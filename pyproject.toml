@@ -19,6 +19,9 @@ dev = [
     "ruff>=0.9",
 ]
 
+[project.scripts]
+repo-analyst = "app.cli:app"
+
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
