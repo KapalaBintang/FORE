@@ -1,8 +1,9 @@
 from pathlib import Path
 
 import pytest
-from app.config import Settings
 from pydantic import ValidationError
+
+from app.config import Settings
 
 ENV_EXAMPLE_PATH = Path(".env.example")
 
