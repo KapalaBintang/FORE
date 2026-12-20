@@ -30,6 +30,15 @@ from app.retrieval.embedder import DEFAULT_EMBEDDING_MODEL, SentenceTransformerE
 from app.retrieval.exceptions import RetrievalError
 from app.retrieval.indexer import IndexService, IndexSummary, load_case_from_snapshot
 from app.retrieval.vector import VectorRetriever
+from evals.experiments.config import load_experiment_configs
+from evals.experiments.runner import (
+    DEFAULT_DATASET_PATH,
+    DEFAULT_EXPERIMENTS_DIR,
+    DEFAULT_RESULTS_DIR,
+    ExperimentComparisonReport,
+    format_experiments_markdown,
+    run_retrieval_experiments,
+)
 from evals.runner import (
     ReportEvalOutput,
     RetrievalEvalOutput,
@@ -593,3 +602,106 @@ def eval_cmd(
     else:
         typer.echo(format_report_table(output))
     typer.echo(f"\nResults written to {result_path}")
+
+
+def _execute_experiments(
+    settings: Settings,
+    *,
+    dataset: Path,
+    configs_path: Path,
+    rebuild: bool,
+    out_dir: Path,
+    report_out: Path | None,
+) -> tuple[ExperimentComparisonReport, Path, Path]:
+    if not dataset.is_file():
+        raise FileNotFoundError(
+            f"Evaluation dataset not found: {dataset}. "
+            "Create your verified dataset (see evals/README.md) before running experiments."
+        )
+    configs = load_experiment_configs(configs_path)
+    run_migrations(settings.database_url)
+    ingestion_store = PostgresIngestionStore(settings.database_url)
+    chunk_store = PostgresChunkStore(settings.database_url)
+    return run_retrieval_experiments(
+        configs,
+        dataset_path=dataset,
+        case_loader=make_default_case_loader(ingestion_store),
+        chunk_store=chunk_store,
+        rebuild=rebuild,
+        out_dir=out_dir,
+        report_out=report_out,
+    )
+
+
+@app.command()
+def experiments(
+    dataset: Annotated[
+        Path,
+        typer.Option(
+            "--dataset",
+            help="Path to the real JSONL evaluation dataset (not examples.jsonl).",
+        ),
+    ] = DEFAULT_DATASET_PATH,
+    configs: Annotated[
+        Path,
+        typer.Option(
+            "--configs",
+            help="YAML experiment config file or directory of YAML configs.",
+        ),
+    ] = DEFAULT_EXPERIMENTS_DIR,
+    rebuild: Annotated[
+        bool,
+        typer.Option(
+            "--rebuild",
+            help="Force rebuild of each experiment's named index before evaluating.",
+        ),
+    ] = False,
+    out_dir: Annotated[
+        Path,
+        typer.Option(
+            "--out-dir",
+            help="Directory for timestamped JSON and Markdown experiment outputs.",
+        ),
+    ] = DEFAULT_RESULTS_DIR,
+    report_out: Annotated[
+        Path | None,
+        typer.Option(
+            "--report-out",
+            help="Optional path to write a curated Markdown summary (e.g. evals/reports/...).",
+        ),
+    ] = None,
+) -> None:
+    """Run YAML-configured retrieval experiments and produce a comparison table."""
+    if dataset.name == "examples.jsonl":
+        typer.secho(
+            "Warning: examples.jsonl is illustrative only; do not present numbers from it "
+            "as real benchmark results.",
+            fg=typer.colors.YELLOW,
+            err=True,
+        )
+
+    settings = get_settings()
+    try:
+        report, json_path, md_path = _execute_experiments(
+            settings,
+            dataset=dataset,
+            configs_path=configs,
+            rebuild=rebuild,
+            out_dir=out_dir,
+            report_out=report_out,
+        )
+    except (
+        FileNotFoundError,
+        RetrievalError,
+        IngestionError,
+        psycopg.OperationalError,
+        ValueError,
+    ) as exc:
+        typer.secho(f"Error: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(format_experiments_markdown(report))
+    typer.echo(f"JSON results written to {json_path}")
+    typer.echo(f"Markdown table written to {md_path}")
+    if report_out is not None:
+        typer.echo(f"Curated summary written to {report_out}")
