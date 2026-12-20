@@ -23,6 +23,7 @@ from app.ingestion.models import (
 )
 from app.retrieval.embedder import HashEmbedder
 from app.retrieval.exceptions import EmbeddingModelMismatchError
+from app.retrieval.keyword import KeywordRetriever
 from app.retrieval.models import Chunk
 from app.retrieval.vector import VectorRetriever
 
@@ -486,4 +487,110 @@ def test_filtered_search_returns_k_results_when_filter_drops_most_candidates() -
                 "DELETE FROM chunks WHERE package IN (%s, %s)", (target_pkg, distractor_pkg)
             )
             cur.execute("DELETE FROM chunk_indexes WHERE index_name = 'default'")
+            conn.commit()
+
+
+def test_postgres_fts_simple_preserves_identifiers_and_named_indexes_stay_isolated() -> None:
+    url = _postgres_url_or_skip()
+    run_migrations(url)
+
+    store = PostgresChunkStore(url)
+    emb_a = HashEmbedder(model_name="test/fts-8", dimension=8)
+    emb_b = HashEmbedder(model_name="test/fts-16", dimension=16)
+    pkg = "__test_fts_pkg__"
+    window = "0.27.0..0.28.0"
+
+    chunks = [
+        Chunk(
+            chunk_id="__test_fts_1__",
+            package=pkg,
+            version_window=window,
+            source_type="changelog",
+            source_id="sec-1",
+            url="https://github.com/encode/httpx/blob/0.28.0/CHANGELOG.md",
+            normalized_url="https://github.com/encode/httpx/blob/0.28.0/CHANGELOG.md",
+            title="0.28.0",
+            content=(
+                "Removed proxies from httpx.AsyncClient and dropped Python 3.8 in 0.28.0. "
+                "Also renamed pydantic.BaseModel.model_validate helper."
+            ),
+            token_count=16,
+            chunk_index=0,
+        ),
+        Chunk(
+            chunk_id="__test_fts_2__",
+            package=pkg,
+            version_window=window,
+            source_type="issue",
+            source_id="issue-2",
+            url="https://github.com/encode/httpx/issues/2",
+            normalized_url="https://github.com/encode/httpx/issues/2",
+            title="Docs",
+            content="Typo fix in contributing guide.",
+            token_count=5,
+            chunk_index=0,
+        ),
+    ]
+
+    idx_a = "__test_idx_a__"
+    idx_b = "__test_idx_b__"
+
+    try:
+        store.ensure_index(
+            embedding_model=emb_a.model_name,
+            embedding_dim=emb_a.dimension,
+            chunker_name="fixed_300_50",
+            config={"name": "exp_a"},
+            rebuild=True,
+            index_name=idx_a,
+        )
+        store.upsert_chunks(
+            chunks,
+            emb_a.embed_texts([c.content for c in chunks]),
+            embedding_model=emb_a.model_name,
+            embedding_dim=emb_a.dimension,
+            index_name=idx_a,
+        )
+
+        # Second named index with a DIFFERENT dimension coexists without overwriting idx_a.
+        store.ensure_index(
+            embedding_model=emb_b.model_name,
+            embedding_dim=emb_b.dimension,
+            chunker_name="semantic_t0.72_m512",
+            config={"name": "exp_b"},
+            rebuild=True,
+            index_name=idx_b,
+        )
+        store.upsert_chunks(
+            [chunks[1]],
+            emb_b.embed_texts([chunks[1].content]),
+            embedding_model=emb_b.model_name,
+            embedding_dim=emb_b.dimension,
+            index_name=idx_b,
+        )
+
+        assert store.count_chunks(package=pkg, index_name=idx_a) == 2
+        assert store.count_chunks(package=pkg, index_name=idx_b) == 1
+        meta_a = store.get_index_metadata(idx_a)
+        assert meta_a is not None and meta_a.config == {"name": "exp_a"}
+
+        # Postgres 'simple' FTS finds dotted identifiers and version strings unstemmed.
+        kw = KeywordRetriever(store=store, index_name=idx_a)
+        hits_ident = kw.retrieve(
+            "httpx.AsyncClient pydantic.BaseModel.model_validate 0.28.0",
+            top_k=5,
+            package=pkg,
+            version_window=window,
+        )
+        assert len(hits_ident) == 1
+        assert hits_ident[0].chunk.chunk_id == "__test_fts_1__"
+        assert hits_ident[0].score > 0.0
+
+        # Version string alone ('3.8') is preserved by 'simple' config.
+        hits_ver = kw.retrieve("3.8", top_k=5, package=pkg)
+        assert [h.chunk.chunk_id for h in hits_ver] == ["__test_fts_1__"]
+    finally:
+        with psycopg.connect(url) as conn, conn.cursor() as cur:
+            cur.execute("DELETE FROM chunks WHERE index_name IN (%s, %s)", (idx_a, idx_b))
+            cur.execute("DELETE FROM chunk_indexes WHERE index_name IN (%s, %s)", (idx_a, idx_b))
             conn.commit()

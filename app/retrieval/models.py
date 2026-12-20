@@ -46,4 +46,5 @@ class IndexMetadata(BaseModel):
     chunker_name: str
     embedder_max_seq_length: int | None = None
     chunks_exceeding_max_length: int = Field(default=0, ge=0)
+    config: dict[str, Any] = Field(default_factory=dict)
     updated_at: datetime

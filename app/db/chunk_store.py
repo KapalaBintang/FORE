@@ -1,3 +1,6 @@
+import hashlib
+import logging
+import re
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any, Protocol
@@ -16,11 +19,29 @@ from app.retrieval.exceptions import (
 from app.retrieval.models import Chunk, IndexMetadata, RetrievedChunk
 
 _MAX_HNSW_VECTOR_DIM = 2000
+_FTS_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+(?:[.\-][A-Za-z0-9_]+)*")
+_MAX_FTS_QUERY_TERMS = 64
+
+logger = logging.getLogger(__name__)
 
 
 def format_pgvector(vector: Sequence[float]) -> str:
     normalized = normalize_vector(vector)
     return "[" + ",".join(f"{v:.8f}" for v in normalized) + "]"
+
+
+def extract_keyword_terms(query: str) -> list[str]:
+    """Extract case-folded unstemmed terms preserving dotted identifiers and version strings."""
+    seen: set[str] = set()
+    terms: list[str] = []
+    for match in _FTS_TOKEN_RE.findall(query):
+        token = match.lower()
+        if token and token not in seen:
+            seen.add(token)
+            terms.append(token)
+            if len(terms) >= _MAX_FTS_QUERY_TERMS:
+                break
+    return terms
 
 
 def _validate_dim(embedding_dim: int) -> int:
@@ -29,6 +50,13 @@ def _validate_dim(embedding_dim: int) -> int:
             f"Invalid embedding dimension {embedding_dim!r}; expected 1..{_MAX_HNSW_VECTOR_DIM}."
         )
     return embedding_dim
+
+
+def hnsw_index_name_for(index_name: str) -> str:
+    if index_name == "default":
+        return "idx_chunks_embedding_hnsw"
+    digest = hashlib.sha256(index_name.encode("utf-8")).hexdigest()[:12]
+    return f"idx_chunks_hnsw_{digest}"
 
 
 class ChunkStore(Protocol):
@@ -42,6 +70,7 @@ class ChunkStore(Protocol):
         chunker_name: str,
         embedder_max_seq_length: int | None = None,
         chunks_exceeding_max_length: int = 0,
+        config: dict[str, Any] | None = None,
         rebuild: bool = False,
         index_name: str = "default",
     ) -> IndexMetadata: ...
@@ -53,6 +82,7 @@ class ChunkStore(Protocol):
         *,
         embedding_model: str,
         embedding_dim: int,
+        index_name: str = "default",
     ) -> int: ...
 
     def search_vector(
@@ -68,18 +98,30 @@ class ChunkStore(Protocol):
         index_name: str = "default",
     ) -> list[RetrievedChunk]: ...
 
+    def search_keyword(
+        self,
+        query: str,
+        *,
+        top_k: int = 5,
+        package: str | None = None,
+        version_window: str | None = None,
+        source_types: Sequence[str] | None = None,
+        index_name: str = "default",
+    ) -> list[RetrievedChunk]: ...
+
     def count_chunks(
         self,
         *,
         package: str | None = None,
         version_window: str | None = None,
+        index_name: str = "default",
     ) -> int: ...
 
 
 class InMemoryChunkStore:
     def __init__(self) -> None:
         self._indexes: dict[str, IndexMetadata] = {}
-        self._chunks: dict[str, tuple[Chunk, list[float], str, int]] = {}
+        self._chunks: dict[tuple[str, str], tuple[Chunk, list[float], str, int]] = {}
 
     def get_index_metadata(self, index_name: str = "default") -> IndexMetadata | None:
         return self._indexes.get(index_name)
@@ -92,6 +134,7 @@ class InMemoryChunkStore:
         chunker_name: str,
         embedder_max_seq_length: int | None = None,
         chunks_exceeding_max_length: int = 0,
+        config: dict[str, Any] | None = None,
         rebuild: bool = False,
         index_name: str = "default",
     ) -> IndexMetadata:
@@ -108,7 +151,16 @@ class InMemoryChunkStore:
                 f"(dim={dim}). Re-run with --rebuild to replace the index."
             )
         if rebuild:
-            self._chunks.clear()
+            logger.info(
+                "Rebuilding in-memory index %r (model=%s, dim=%d, chunker=%s).",
+                index_name,
+                embedding_model,
+                dim,
+                chunker_name,
+            )
+            keys_to_remove = [k for k in self._chunks if k[0] == index_name]
+            for key in keys_to_remove:
+                del self._chunks[key]
 
         meta = IndexMetadata(
             index_name=index_name,
@@ -117,6 +169,7 @@ class InMemoryChunkStore:
             chunker_name=chunker_name,
             embedder_max_seq_length=embedder_max_seq_length,
             chunks_exceeding_max_length=chunks_exceeding_max_length,
+            config=dict(config) if config else {},
             updated_at=datetime.now(UTC),
         )
         self._indexes[index_name] = meta
@@ -129,6 +182,7 @@ class InMemoryChunkStore:
         *,
         embedding_model: str,
         embedding_dim: int,
+        index_name: str = "default",
     ) -> int:
         if len(chunks) != len(embeddings):
             raise RetrievalError("chunks and embeddings lengths must match")
@@ -138,7 +192,7 @@ class InMemoryChunkStore:
                 raise RetrievalError(
                     f"Embedding dimension mismatch: expected {dim}, got {len(embedding)}."
                 )
-            self._chunks[chunk.chunk_id] = (
+            self._chunks[(index_name, chunk.chunk_id)] = (
                 chunk,
                 normalize_vector(embedding),
                 embedding_model,
@@ -177,7 +231,9 @@ class InMemoryChunkStore:
         q_vec = normalize_vector(query_embedding)
         allowed_types = set(source_types) if source_types else None
         scored: list[RetrievedChunk] = []
-        for chunk, vec, _, _ in self._chunks.values():
+        for (row_index, _), (chunk, vec, _, _) in self._chunks.items():
+            if row_index != index_name:
+                continue
             if package is not None and chunk.package != package:
                 continue
             if version_window is not None and chunk.version_window != version_window:
@@ -190,14 +246,59 @@ class InMemoryChunkStore:
         scored.sort(key=lambda item: (-item.score, item.chunk.chunk_id))
         return scored[:top_k]
 
+    def search_keyword(
+        self,
+        query: str,
+        *,
+        top_k: int = 5,
+        package: str | None = None,
+        version_window: str | None = None,
+        source_types: Sequence[str] | None = None,
+        index_name: str = "default",
+    ) -> list[RetrievedChunk]:
+        if self.get_index_metadata(index_name) is None:
+            raise IndexNotBuiltError(
+                f"Index {index_name!r} has not been built yet. Run 'repo-analyst index'."
+            )
+        terms = extract_keyword_terms(query)
+        if not terms:
+            return []
+
+        allowed_types = set(source_types) if source_types else None
+        scored: list[RetrievedChunk] = []
+        for (row_index, _), (chunk, _, _, _) in self._chunks.items():
+            if row_index != index_name:
+                continue
+            if package is not None and chunk.package != package:
+                continue
+            if version_window is not None and chunk.version_window != version_window:
+                continue
+            if allowed_types is not None and chunk.source_type not in allowed_types:
+                continue
+            doc_text = f"{chunk.title or ''} {chunk.content}"
+            doc_tokens = extract_keyword_terms(doc_text)
+            doc_set = set(doc_tokens)
+            # Match full identifier/version tokens without stemming.
+            matched_terms = [t for t in terms if t in doc_set]
+            if not matched_terms:
+                continue
+            score = len(matched_terms) / len(terms)
+            scored.append(RetrievedChunk(chunk=chunk, score=score))
+
+        scored.sort(key=lambda item: (-item.score, item.chunk.chunk_id))
+        return scored[:top_k]
+
     def count_chunks(
         self,
         *,
         package: str | None = None,
         version_window: str | None = None,
+        index_name: str = "default",
     ) -> int:
         count = 0
-        for chunk, _, _, _ in self._chunks.values():
+        for (row_index, _), (chunk, _, _, _) in self._chunks.items():
+            if row_index != index_name:
+                continue
             if package is not None and chunk.package != package:
                 continue
             if version_window is not None and chunk.version_window != version_window:
@@ -218,7 +319,8 @@ class PostgresChunkStore:
             cur.execute(
                 """
                 SELECT index_name, embedding_model, embedding_dim, chunker_name,
-                       embedder_max_seq_length, chunks_exceeding_max_length, updated_at
+                       embedder_max_seq_length, chunks_exceeding_max_length,
+                       config_json AS config, updated_at
                 FROM chunk_indexes
                 WHERE index_name = %s
                 """,
@@ -235,6 +337,7 @@ class PostgresChunkStore:
         chunker_name: str,
         embedder_max_seq_length: int | None = None,
         chunks_exceeding_max_length: int = 0,
+        config: dict[str, Any] | None = None,
         rebuild: bool = False,
         index_name: str = "default",
     ) -> IndexMetadata:
@@ -252,34 +355,51 @@ class PostgresChunkStore:
             )
 
         needs_hnsw_recreate = rebuild or existing is None or existing.embedding_dim != dim
-
+        hnsw_ident = hnsw_index_name_for(index_name)
         now = datetime.now(UTC)
+
         with self._connect() as conn, conn.cursor() as cur:
             if rebuild:
-                cur.execute("TRUNCATE TABLE chunks")
+                logger.info(
+                    "Rebuilding Postgres index %r (model=%s, dim=%d, chunker=%s).",
+                    index_name,
+                    embedding_model,
+                    dim,
+                    chunker_name,
+                )
+                cur.execute("DELETE FROM chunks WHERE index_name = %s", (index_name,))
 
             if needs_hnsw_recreate:
-                cur.execute("DROP INDEX IF EXISTS idx_chunks_embedding_hnsw")
+                cur.execute(
+                    sql.SQL("DROP INDEX IF EXISTS {idx}").format(idx=sql.Identifier(hnsw_ident))
+                )
                 # Dimension is validated as an int in [1, 2000], safe to embed as vector(dim).
                 create_idx = sql.SQL(
-                    "CREATE INDEX idx_chunks_embedding_hnsw ON chunks "
-                    "USING hnsw ((embedding::vector({dim})) vector_cosine_ops)"
-                ).format(dim=sql.Literal(dim))
+                    "CREATE INDEX {idx} ON chunks "
+                    "USING hnsw ((embedding::vector({dim})) vector_cosine_ops) "
+                    "WHERE index_name = {index_name}"
+                ).format(
+                    idx=sql.Identifier(hnsw_ident),
+                    dim=sql.Literal(dim),
+                    index_name=sql.Literal(index_name),
+                )
                 cur.execute(create_idx)
 
             cur.execute(
                 """
                 INSERT INTO chunk_indexes (
                     index_name, embedding_model, embedding_dim, chunker_name,
-                    embedder_max_seq_length, chunks_exceeding_max_length, updated_at
+                    embedder_max_seq_length, chunks_exceeding_max_length,
+                    config_json, updated_at
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (index_name) DO UPDATE SET
                     embedding_model = EXCLUDED.embedding_model,
                     embedding_dim = EXCLUDED.embedding_dim,
                     chunker_name = EXCLUDED.chunker_name,
                     embedder_max_seq_length = EXCLUDED.embedder_max_seq_length,
                     chunks_exceeding_max_length = EXCLUDED.chunks_exceeding_max_length,
+                    config_json = EXCLUDED.config_json,
                     updated_at = EXCLUDED.updated_at
                 """,
                 (
@@ -289,6 +409,7 @@ class PostgresChunkStore:
                     chunker_name,
                     embedder_max_seq_length,
                     chunks_exceeding_max_length,
+                    Jsonb(dict(config) if config else {}),
                     now,
                 ),
             )
@@ -301,6 +422,7 @@ class PostgresChunkStore:
             chunker_name=chunker_name,
             embedder_max_seq_length=embedder_max_seq_length,
             chunks_exceeding_max_length=chunks_exceeding_max_length,
+            config=dict(config) if config else {},
             updated_at=now,
         )
 
@@ -311,6 +433,7 @@ class PostgresChunkStore:
         *,
         embedding_model: str,
         embedding_dim: int,
+        index_name: str = "default",
     ) -> int:
         if len(chunks) != len(embeddings):
             raise RetrievalError("chunks and embeddings lengths must match")
@@ -325,6 +448,7 @@ class PostgresChunkStore:
                 )
             rows.append(
                 (
+                    index_name,
                     chunk.chunk_id,
                     chunk.package,
                     chunk.version_window,
@@ -348,16 +472,16 @@ class PostgresChunkStore:
             cur.executemany(
                 """
                 INSERT INTO chunks (
-                    chunk_id, package, version_window, source_type, source_id,
+                    index_name, chunk_id, package, version_window, source_type, source_id,
                     url, normalized_url, title, content, token_count, chunk_index,
                     source_timestamp, metadata, embedding_model, embedding_dim, embedding
                 )
                 VALUES (
-                    %s, %s, %s, %s, %s,
+                    %s, %s, %s, %s, %s, %s,
                     %s, %s, %s, %s, %s, %s,
                     %s, %s, %s, %s, %s::vector
                 )
-                ON CONFLICT (chunk_id) DO UPDATE SET
+                ON CONFLICT (index_name, chunk_id) DO UPDATE SET
                     url = EXCLUDED.url,
                     normalized_url = EXCLUDED.normalized_url,
                     title = EXCLUDED.title,
@@ -383,10 +507,14 @@ class PostgresChunkStore:
         package: str | None = None,
         version_window: str | None = None,
         source_types: Sequence[str] | None = None,
+        index_name: str = "default",
     ) -> tuple[sql.Composed, list[Any]]:
         dim = _validate_dim(embedding_dim)
         vec_literal = format_pgvector(query_embedding)
-        where_clauses: list[sql.Composed] = []
+        # Literal index_name matches the partial HNSW index predicate WHERE index_name = '...'
+        where_clauses: list[sql.Composed] = [
+            sql.SQL("index_name = {idx_name}").format(idx_name=sql.Literal(index_name))
+        ]
         params: list[Any] = [vec_literal]
 
         if package is not None:
@@ -399,11 +527,7 @@ class PostgresChunkStore:
             where_clauses.append(sql.SQL("source_type = ANY(%s)"))
             params.append(list(source_types))
 
-        where_sql = (
-            sql.SQL("WHERE ") + sql.SQL(" AND ").join(where_clauses)
-            if where_clauses
-            else sql.SQL("")
-        )
+        where_sql = sql.SQL("WHERE ") + sql.SQL(" AND ").join(where_clauses)
         params.extend([vec_literal, top_k])
 
         query = sql.SQL(
@@ -456,6 +580,7 @@ class PostgresChunkStore:
             package=package,
             version_window=version_window,
             source_types=source_types,
+            index_name=index_name,
         )
         has_filter = package is not None or version_window is not None or bool(source_types)
 
@@ -467,6 +592,74 @@ class PostgresChunkStore:
             cur.execute(query, params)
             rows = cur.fetchall()
 
+        return self._rows_to_retrieved(rows)
+
+    def search_keyword(
+        self,
+        query: str,
+        *,
+        top_k: int = 5,
+        package: str | None = None,
+        version_window: str | None = None,
+        source_types: Sequence[str] | None = None,
+        index_name: str = "default",
+    ) -> list[RetrievedChunk]:
+        if self.get_index_metadata(index_name) is None:
+            raise IndexNotBuiltError(
+                f"Index {index_name!r} has not been built yet. Run 'repo-analyst index'."
+            )
+        terms = extract_keyword_terms(query)
+        if not terms:
+            return []
+
+        where_clauses: list[sql.Composed] = [
+            sql.SQL("c.index_name = %s"),
+            sql.SQL("c.fts_vector @@ q.tsq"),
+        ]
+        params: list[Any] = [terms, index_name]
+
+        if package is not None:
+            where_clauses.append(sql.SQL("c.package = %s"))
+            params.append(package)
+        if version_window is not None:
+            where_clauses.append(sql.SQL("c.version_window = %s"))
+            params.append(version_window)
+        if source_types:
+            where_clauses.append(sql.SQL("c.source_type = ANY(%s)"))
+            params.append(list(source_types))
+
+        params.append(top_k)
+        where_sql = sql.SQL(" AND ").join(where_clauses)
+
+        # Build OR-joined tsquery using 'simple' config so dotted identifiers and versions
+        # are preserved without stemming.
+        stmt = sql.SQL(
+            """
+            WITH q AS (
+                SELECT string_agg(plainto_tsquery('simple', term)::text, ' | ')::tsquery AS tsq
+                FROM unnest(%s::text[]) AS term
+                WHERE plainto_tsquery('simple', term)::text <> ''
+            )
+            SELECT c.chunk_id, c.package, c.version_window, c.source_type, c.source_id,
+                   c.url, c.normalized_url, c.title, c.content, c.token_count, c.chunk_index,
+                   c.source_timestamp, c.metadata,
+                   ts_rank_cd(c.fts_vector, q.tsq) AS score
+            FROM chunks AS c
+            CROSS JOIN q
+            WHERE q.tsq IS NOT NULL AND {where_sql}
+            ORDER BY score DESC, c.chunk_id ASC
+            LIMIT %s
+            """
+        ).format(where_sql=where_sql)
+
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute(stmt, params)
+            rows = cur.fetchall()
+
+        return self._rows_to_retrieved(rows)
+
+    @staticmethod
+    def _rows_to_retrieved(rows: Sequence[dict[str, Any]]) -> list[RetrievedChunk]:
         results: list[RetrievedChunk] = []
         for row in rows:
             chunk = Chunk(
@@ -492,16 +685,17 @@ class PostgresChunkStore:
         *,
         package: str | None = None,
         version_window: str | None = None,
+        index_name: str = "default",
     ) -> int:
-        clauses: list[str] = []
-        params: list[Any] = []
+        clauses: list[str] = ["index_name = %s"]
+        params: list[Any] = [index_name]
         if package is not None:
             clauses.append("package = %s")
             params.append(package)
         if version_window is not None:
             clauses.append("version_window = %s")
             params.append(version_window)
-        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        where = f"WHERE {' AND '.join(clauses)}"
         with self._connect() as conn, conn.cursor() as cur:
             cur.execute(f"SELECT COUNT(*) AS cnt FROM chunks {where}", params)
             row = cur.fetchone()

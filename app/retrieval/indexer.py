@@ -1,6 +1,7 @@
 import logging
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 from pydantic import BaseModel
 
@@ -100,6 +101,7 @@ class IndexService:
         cases: Sequence[IngestedCase],
         *,
         rebuild: bool = False,
+        config: dict[str, Any] | None = None,
     ) -> IndexSummary:
         if not cases:
             raise RetrievalError(
@@ -139,6 +141,7 @@ class IndexService:
             chunker_name=self._chunker.name,
             embedder_max_seq_length=max_seq_len,
             chunks_exceeding_max_length=exceeding,
+            config=config,
             rebuild=rebuild,
             index_name=self._index_name,
         )
@@ -150,6 +153,7 @@ class IndexService:
                 embeddings,
                 embedding_model=self._embedder.model_name,
                 embedding_dim=dim,
+                index_name=self._index_name,
             )
 
         return IndexSummary(
