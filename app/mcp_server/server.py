@@ -47,8 +47,13 @@ def create_mcp_server(
     tools: list[ToolSpec] | None = None,
 ) -> Server[Any]:
     """Create a read-only MCP Server exposing the registered tools with structured errors."""
+    if tools is None:
+        from app.mcp_server.tools import build_all_tools
+
+        tools = build_all_tools(context)
+
     registered: dict[str, ToolSpec] = {}
-    for spec in tools or []:
+    for spec in tools:
         registered[spec.name] = spec
 
     server: Server[Any] = Server(

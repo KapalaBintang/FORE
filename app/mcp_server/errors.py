@@ -8,7 +8,7 @@ from app.ingestion.exceptions import (
     IngestionError,
     InvalidInputError,
     PackageNotFoundError,
-    RepoNotFoundError,
+    RepoResolutionError,
     VersionNotFoundError,
 )
 from app.retrieval.exceptions import (
@@ -104,7 +104,7 @@ def map_exception_to_error(exc: Exception) -> MCPErrorPayload:
             hint="Verify package names, versions, cursors, and path arguments.",
         )
 
-    if isinstance(exc, (PackageNotFoundError, VersionNotFoundError, RepoNotFoundError)):
+    if isinstance(exc, (PackageNotFoundError, VersionNotFoundError, RepoResolutionError)):
         return MCPErrorPayload(
             code="not_found",
             message=sanitize_error_message(str(exc)),
