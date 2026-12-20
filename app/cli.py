@@ -23,6 +23,8 @@ from app.ingestion.sync import SyncLimits, SyncService, SyncSummary
 from app.llm.base import LLMResponse
 from app.llm.exceptions import LLMError
 from app.llm.openrouter import OpenRouterClient
+from app.mcp_server.data_source import DataSourceMode, EvidenceDataSource, RetrievalMode
+from app.mcp_server.server import MCPServerContext, create_mcp_server, run_stdio_server
 from app.report.render import render_report_markdown
 from app.report.schema import UpgradeReport
 from app.retrieval.chunker import FixedSizeChunker
@@ -705,3 +707,81 @@ def experiments(
     typer.echo(f"Markdown table written to {md_path}")
     if report_out is not None:
         typer.echo(f"Curated summary written to {report_out}")
+
+
+def _execute_mcp(
+    settings: Settings,
+    *,
+    data_source: DataSourceMode | None,
+    snapshot_dir: Path | None,
+    retrieval_mode: RetrievalMode | None,
+    index_name: str | None,
+    max_response_tokens: int | None,
+) -> None:
+    ds = EvidenceDataSource.from_settings(
+        settings,
+        mode_override=data_source,
+        snapshot_dir_override=snapshot_dir,
+        retrieval_mode_override=retrieval_mode,
+        index_name_override=index_name,
+    )
+    budget = (
+        max_response_tokens if max_response_tokens is not None else settings.mcp_max_response_tokens
+    )
+    server = create_mcp_server(MCPServerContext(data_source=ds, max_response_tokens=budget))
+    run_stdio_server(server)
+
+
+@app.command()
+def mcp(
+    data_source: Annotated[
+        DataSourceMode | None,
+        typer.Option(
+            "--data-source",
+            help="Evidence source mode: db, snapshot, or live (defaults to DATA_SOURCE).",
+        ),
+    ] = None,
+    snapshot_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--snapshot-dir",
+            help="Directory containing frozen JSONL snapshots (for --data-source snapshot).",
+        ),
+    ] = None,
+    retrieval_mode: Annotated[
+        RetrievalMode | None,
+        typer.Option(
+            "--retrieval-mode",
+            help="Retrieval mode for search_code_context: hybrid, vector, or keyword.",
+        ),
+    ] = None,
+    index_name: Annotated[
+        str | None,
+        typer.Option(
+            "--index-name",
+            help="Named retrieval index to query in search_code_context.",
+        ),
+    ] = None,
+    max_response_tokens: Annotated[
+        int | None,
+        typer.Option(
+            "--max-response-tokens",
+            min=200,
+            help="Hard cap on MCP tool response size in conservative estimated tokens.",
+        ),
+    ] = None,
+) -> None:
+    """Start the read-only Upgrade Risk Analyst MCP server over stdio."""
+    settings = get_settings()
+    try:
+        _execute_mcp(
+            settings,
+            data_source=data_source,
+            snapshot_dir=snapshot_dir,
+            retrieval_mode=retrieval_mode,
+            index_name=index_name,
+            max_response_tokens=max_response_tokens,
+        )
+    except (ValueError, OSError, psycopg.OperationalError) as exc:
+        typer.secho(f"Error: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from exc

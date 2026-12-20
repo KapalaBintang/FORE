@@ -43,6 +43,7 @@ def test_help_lists_commands() -> None:
     assert "check" in result.stdout
     assert "eval" in result.stdout
     assert "experiments" in result.stdout
+    assert "mcp" in result.stdout
 
 
 def test_version_command_outputs_version() -> None:
@@ -397,3 +398,35 @@ def test_experiments_command_prints_markdown_table(
     assert str(json_out) in result.stdout
     assert str(md_out) in result.stdout
     assert str(curated) in result.stdout
+
+
+def test_mcp_command_invokes_stdio_server(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    captured: dict[str, object] = {}
+
+    def fake_mcp(settings: object, **kwargs: object) -> None:
+        captured["settings"] = settings
+        captured.update(kwargs)
+
+    monkeypatch.setattr(cli_module, "_execute_mcp", fake_mcp)
+    result = runner.invoke(
+        app,
+        [
+            "mcp",
+            "--data-source",
+            "snapshot",
+            "--snapshot-dir",
+            str(tmp_path),
+            "--retrieval-mode",
+            "hybrid",
+            "--max-response-tokens",
+            "1500",
+        ],
+    )
+    assert result.exit_code == 0
+    assert captured["data_source"] == "snapshot"
+    assert captured["snapshot_dir"] == tmp_path
+    assert captured["retrieval_mode"] == "hybrid"
+    assert captured["max_response_tokens"] == 1500
