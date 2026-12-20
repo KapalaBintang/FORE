@@ -1,11 +1,14 @@
 import asyncio
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 import psycopg
 import typer
 
 from app import __version__
+from app.agent.baseline_a import plan_baseline_a, run_baseline_a
+from app.agent.baseline_b import plan_baseline_b, run_baseline_b
+from app.agent.context import DryRunPlan
 from app.config import Settings, get_settings
 from app.db.chunk_store import PostgresChunkStore
 from app.db.llm_store import PostgresLLMStore
@@ -13,16 +16,20 @@ from app.db.migrations import run_migrations
 from app.db.repository import PostgresIngestionStore
 from app.ingestion.exceptions import IngestionError
 from app.ingestion.github_client import GitHubClient
+from app.ingestion.models import IngestedCase
 from app.ingestion.pypi_client import PyPIClient
 from app.ingestion.snapshot import export_snapshot
 from app.ingestion.sync import SyncLimits, SyncService, SyncSummary
 from app.llm.base import LLMResponse
 from app.llm.exceptions import LLMError
 from app.llm.openrouter import OpenRouterClient
+from app.report.render import render_report_markdown
+from app.report.schema import UpgradeReport
 from app.retrieval.chunker import FixedSizeChunker
 from app.retrieval.embedder import DEFAULT_EMBEDDING_MODEL, SentenceTransformerEmbedder
 from app.retrieval.exceptions import RetrievalError
 from app.retrieval.indexer import IndexService, IndexSummary, load_case_from_snapshot
+from app.retrieval.vector import VectorRetriever
 
 app = typer.Typer(
     name="repo-analyst",
@@ -294,3 +301,165 @@ def index(
             f"exceed embedder max_seq_length ({summary.embedder_max_seq_length}).",
             fg=typer.colors.YELLOW,
         )
+
+
+def _load_case_for_check(
+    settings: Settings,
+    package: str,
+    from_version: str,
+    to_version: str,
+    *,
+    snapshot_path: Path | None,
+) -> IngestedCase:
+    if snapshot_path is not None:
+        return load_case_from_snapshot(snapshot_path)
+    run_migrations(settings.database_url)
+    store = PostgresIngestionStore(settings.database_url)
+    case = store.load_case_data(package, f"{from_version}..{to_version}")
+    if case is None:
+        raise IngestionError(
+            f"No ingested data found for {package!r} ({from_version}..{to_version}). "
+            f"Run 'repo-analyst ingest {package} --from {from_version} --to {to_version}' "
+            "or pass --snapshot."
+        )
+    return case
+
+
+def _execute_check(
+    settings: Settings,
+    *,
+    package: str,
+    from_version: str,
+    to_version: str,
+    mode: Literal["baseline-a", "baseline-b"],
+    snapshot_path: Path | None,
+    top_k: int,
+    context_budget: int,
+    embedding_model: str,
+    dry_run: bool,
+) -> UpgradeReport | DryRunPlan:
+    case = _load_case_for_check(
+        settings,
+        package,
+        from_version,
+        to_version,
+        snapshot_path=snapshot_path,
+    )
+
+    if mode == "baseline-a":
+        if dry_run:
+            return plan_baseline_a(case, context_token_budget=context_budget)
+        run_migrations(settings.database_url)
+        llm_store = PostgresLLMStore(settings.database_url)
+        llm = OpenRouterClient.from_settings(settings, store=llm_store)
+        return run_baseline_a(case, llm, context_token_budget=context_budget)
+
+    run_migrations(settings.database_url)
+    chunk_store = PostgresChunkStore(settings.database_url)
+    embedder = SentenceTransformerEmbedder(model_name=embedding_model)
+    retriever = VectorRetriever(embedder=embedder, store=chunk_store)
+    if dry_run:
+        return plan_baseline_b(
+            case,
+            retriever,
+            top_k=top_k,
+            context_token_budget=context_budget,
+        )
+
+    llm_store = PostgresLLMStore(settings.database_url)
+    llm = OpenRouterClient.from_settings(settings, store=llm_store)
+    return run_baseline_b(
+        case,
+        retriever,
+        llm,
+        top_k=top_k,
+        context_token_budget=context_budget,
+    )
+
+
+@app.command()
+def check(
+    package: Annotated[str, typer.Argument(help="PyPI package name.")],
+    from_version: Annotated[str, typer.Option("--from", help="Current installed version.")],
+    to_version: Annotated[str, typer.Option("--to", help="Target version.")],
+    mode: Annotated[
+        Literal["baseline-a", "baseline-b"],
+        typer.Option("--mode", help="Analysis mode: baseline-a or baseline-b."),
+    ] = "baseline-b",
+    snapshot_path: Annotated[
+        Path | None,
+        typer.Option("--snapshot", help="Load case from a frozen JSONL snapshot file."),
+    ] = None,
+    out: Annotated[
+        Path | None,
+        typer.Option("--out", help="Path to write JSON report output."),
+    ] = None,
+    top_k: Annotated[
+        int,
+        typer.Option("--top-k", min=1, help="Number of chunks to retrieve in baseline-b."),
+    ] = 12,
+    context_budget: Annotated[
+        int | None,
+        typer.Option("--context-budget", min=500, help="Max conservative prompt token budget."),
+    ] = None,
+    embedding_model: Annotated[
+        str,
+        typer.Option("--embedding-model", help="Embedding model name for baseline-b retrieval."),
+    ] = DEFAULT_EMBEDDING_MODEL,
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run",
+            help=(
+                "Print prompt token estimate, truncation, and planned LLM requests "
+                "without calling the LLM."
+            ),
+        ),
+    ] = False,
+) -> None:
+    """Produce a cited upgrade risk report for a Python package version window."""
+    settings = get_settings()
+    budget = context_budget if context_budget is not None else settings.llm_context_token_budget
+
+    try:
+        result = _execute_check(
+            settings,
+            package=package,
+            from_version=from_version,
+            to_version=to_version,
+            mode=mode,
+            snapshot_path=snapshot_path,
+            top_k=top_k,
+            context_budget=budget,
+            embedding_model=embedding_model,
+            dry_run=dry_run,
+        )
+    except (LLMError, RetrievalError, IngestionError, psycopg.OperationalError, ValueError) as exc:
+        typer.secho(f"Error: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from exc
+
+    if isinstance(result, DryRunPlan):
+        typer.echo(
+            f"Dry run ({result.mode}): {result.package} "
+            f"{result.from_version} -> {result.to_version}"
+        )
+        typer.echo(
+            f"Prompt size (conservative estimate): {result.prompt_tokens_estimate} tokens "
+            f"(budget: {result.context_budget})"
+        )
+        typer.echo(f"Planned LLM requests: {result.estimated_llm_requests}")
+        typer.echo(f"Truncated: {'yes' if result.truncated else 'no'}")
+        for note in result.truncation_notes:
+            typer.echo(f"Truncation note: {note}")
+        typer.echo(f"Sources found: {', '.join(result.sources_found) or 'none'}")
+        typer.echo(f"Sources missing: {', '.join(result.sources_missing) or 'none'}")
+        return
+
+    typer.echo(render_report_markdown(result))
+
+    json_path = out or Path(
+        f"evals/results/report_{package}_{from_version}_to_{to_version}_{mode}.json"
+    )
+    json_path.parent.mkdir(parents=True, exist_ok=True)
+    json_path.write_text(result.model_dump_json(indent=2) + "\n", encoding="utf-8")
+    typer.echo(f"\nJSON report written to {json_path}")

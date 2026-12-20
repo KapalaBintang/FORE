@@ -6,13 +6,15 @@ from typer.testing import CliRunner
 
 from app import __version__
 from app import cli as cli_module
+from app.agent.context import DryRunPlan
 from app.cli import app
 from app.db.repository import InMemoryIngestionStore
 from app.ingestion.exceptions import PackageNotFoundError
 from app.ingestion.models import RepoRef, SyncState, TagMatch
 from app.ingestion.sync import SyncSummary
-from app.llm.base import LLMResponse, LLMUsage
+from app.llm.base import ChatMessage, LLMResponse, LLMUsage
 from app.llm.exceptions import QuotaExceeded
+from app.report.schema import Coverage, Finding, UpgradeReport
 from app.retrieval.exceptions import EmbeddingModelMismatchError
 from app.retrieval.indexer import IndexSummary
 
@@ -28,6 +30,7 @@ def test_help_lists_commands() -> None:
     assert "snapshot" in result.stdout
     assert "llm-check" in result.stdout
     assert "index" in result.stdout
+    assert "check" in result.stdout
 
 
 def test_version_command_outputs_version() -> None:
@@ -177,3 +180,93 @@ def test_index_command_handles_model_mismatch_error(monkeypatch: pytest.MonkeyPa
     result = runner.invoke(app, ["index"])
     assert result.exit_code == 1
     assert "Index model mismatch" in result.output
+
+
+def test_check_command_dry_run_prints_tokens_and_requests(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_check(*_args: object, **_kwargs: object) -> DryRunPlan:
+        return DryRunPlan(
+            mode="baseline-a",
+            package="httpx",
+            from_version="0.27.0",
+            to_version="0.28.0",
+            prompt_tokens_estimate=1420,
+            context_budget=6000,
+            truncated=True,
+            truncation_notes=["Dropped 2 blocks"],
+            estimated_llm_requests=1,
+            sources_found=["mapped_tags", "releases", "changelog"],
+            sources_missing=["compare"],
+            messages=[ChatMessage(role="user", content="hi")],
+        )
+
+    monkeypatch.setattr(cli_module, "_execute_check", fake_check)
+    result = runner.invoke(
+        app,
+        [
+            "check",
+            "httpx",
+            "--from",
+            "0.27.0",
+            "--to",
+            "0.28.0",
+            "--mode",
+            "baseline-a",
+            "--dry-run",
+        ],
+    )
+    assert result.exit_code == 0
+    assert "1420 tokens" in result.stdout
+    assert "Planned LLM requests: 1" in result.stdout
+    assert "Dropped 2 blocks" in result.stdout
+
+
+def test_check_command_prints_markdown_and_writes_json(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    def fake_check(*_args: object, **_kwargs: object) -> UpgradeReport:
+        return UpgradeReport(
+            package="httpx",
+            from_version="0.27.0",
+            to_version="0.28.0",
+            mode="baseline-b",
+            verdict="high",
+            summary="Removed proxies parameter.",
+            findings=[
+                Finding(
+                    id="F1",
+                    category="signature_changed",
+                    severity="high",
+                    description="Client proxies removed.",
+                    evidence=["https://github.com/encode/httpx/blob/0.28.0/CHANGELOG.md"],
+                    confidence="high",
+                )
+            ],
+            coverage=Coverage(sources_found=["mapped_tags", "releases", "changelog"]),
+        )
+
+    monkeypatch.setattr(cli_module, "_execute_check", fake_check)
+    out_file = tmp_path / "report.json"
+    result = runner.invoke(
+        app,
+        [
+            "check",
+            "httpx",
+            "--from",
+            "0.27.0",
+            "--to",
+            "0.28.0",
+            "--mode",
+            "baseline-b",
+            "--out",
+            str(out_file),
+        ],
+    )
+    assert result.exit_code == 0
+    assert "**Verdict:** `high`" in result.stdout
+    assert out_file.is_file()
+    restored = UpgradeReport.model_validate_json(out_file.read_text(encoding="utf-8"))
+    assert restored.verdict == "high"
+    assert len(restored.findings) == 1
