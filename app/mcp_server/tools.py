@@ -5,19 +5,23 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.agent.context import estimate_tokens_conservative
 from app.mcp_server.data_source import DataSourceMode
+from app.mcp_server.errors import MCPToolError
 from app.mcp_server.models import (
     EvidenceItem,
     clip_text_to_tokens,
     decode_cursor,
+    encode_cursor,
     make_evidence_id,
     make_snippet,
     pack_bounded_items,
 )
-from app.mcp_server.security import sanitize_upstream_text
+from app.mcp_server.security import sanitize_upstream_text, validate_repo_file_path
 from app.mcp_server.server import MCPServerContext, ToolSpec
 from app.retrieval.urls import normalize_url
 
 _MAX_RELEASE_BODY_TOKENS = 450
+_MAX_CHANGELOG_BODY_TOKENS = 600
+_DIFF_CHUNK_LINES = 40
 
 
 class ResolvePackageInput(BaseModel):
@@ -316,8 +320,584 @@ def _make_list_releases_spec(context: MCPServerContext) -> ToolSpec:
     )
 
 
+class GetChangelogSectionInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    package: str = Field(description="Bare PyPI package name.")
+    from_version: str = Field(description="Start version of the upgrade window.")
+    to_version: str = Field(description="Target version of the upgrade window.")
+    version_filter: str | None = Field(
+        default=None,
+        description="Optional version or heading substring to filter changelog sections.",
+    )
+    source_path: str | None = Field(
+        default=None,
+        description="Optional repository-relative changelog path (e.g. 'CHANGELOG.md').",
+    )
+    repo_override: str | None = Field(
+        default=None,
+        description="Optional bare GitHub 'owner/repo' slug for live mode.",
+    )
+    limit: int = Field(
+        default=5,
+        ge=1,
+        le=50,
+        description="Maximum number of changelog sections to return per page.",
+    )
+    cursor: str | None = Field(
+        default=None,
+        description="Opaque pagination cursor returned in next_cursor from a previous call.",
+    )
+
+
+class ChangelogEvidenceItem(EvidenceItem):
+    source_type: Literal["changelog"] = "changelog"
+    source_path: str
+    heading: str
+    version: str | None = None
+    body: str = ""
+
+
+class GetChangelogSectionOutput(BaseModel):
+    ok: Literal[True] = True
+    package: str
+    version_window: str
+    source_mode: DataSourceMode
+    items: list[ChangelogEvidenceItem] = Field(default_factory=list)
+    total_items: int = Field(default=0, ge=0)
+    truncated: bool = False
+    next_cursor: str | None = None
+    next_page_hint: str | None = None
+    estimated_tokens: int = Field(default=0, ge=0)
+
+
+class CompareVersionsInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    package: str = Field(description="Bare PyPI package name.")
+    from_version: str = Field(description="Start version of the upgrade window.")
+    to_version: str = Field(description="Target version of the upgrade window.")
+    view: Literal["summary", "files", "commits", "file_diff"] = Field(
+        default="summary",
+        description=(
+            "Output view: 'summary' or 'files' returns changed file stats without full patches, "
+            "'commits' returns paginated commit summaries, and 'file_diff' returns bounded diff "
+            "chunks for file_path."
+        ),
+    )
+    file_path: str | None = Field(
+        default=None,
+        description=(
+            "Repository-relative file path to fetch per-file diff chunks on request "
+            "(used with view='file_diff' or automatically switches from 'summary')."
+        ),
+    )
+    repo_override: str | None = Field(
+        default=None,
+        description="Optional bare GitHub 'owner/repo' slug for live mode.",
+    )
+    limit: int = Field(
+        default=15,
+        ge=1,
+        le=50,
+        description="Maximum number of files, commits, or diff chunks to return per page.",
+    )
+    cursor: str | None = Field(
+        default=None,
+        description="Opaque pagination cursor returned in next_cursor from a previous call.",
+    )
+
+
+class CompareFileEvidenceItem(EvidenceItem):
+    source_type: Literal["compare_file"] = "compare_file"
+    filename: str
+    status: str
+    additions: int = 0
+    deletions: int = 0
+    changes: int = 0
+    has_patch: bool = False
+
+
+class CompareCommitEvidenceItem(EvidenceItem):
+    source_type: Literal["compare_commit"] = "compare_commit"
+    sha: str
+    message: str
+    author: str | None = None
+    committed_at: datetime | None = None
+
+
+class FileDiffChunkItem(EvidenceItem):
+    source_type: Literal["compare_file"] = "compare_file"
+    filename: str
+    chunk_index: int
+    start_line: int
+    end_line: int
+    diff_chunk: str
+
+
+class CompareVersionsOutput(BaseModel):
+    ok: Literal[True] = True
+    package: str
+    version_window: str
+    source_mode: DataSourceMode
+    view: Literal["summary", "files", "commits", "file_diff"]
+    base_tag: str
+    head_tag: str
+    compare_url: str
+    total_commits: int = 0
+    total_files: int = 0
+    upstream_commits_truncated: bool = False
+    upstream_files_truncated: bool = False
+    files: list[CompareFileEvidenceItem] = Field(default_factory=list)
+    commits: list[CompareCommitEvidenceItem] = Field(default_factory=list)
+    diff_chunks: list[FileDiffChunkItem] = Field(default_factory=list)
+    total_items: int = Field(default=0, ge=0)
+    truncated: bool = False
+    next_cursor: str | None = None
+    next_page_hint: str | None = None
+    estimated_tokens: int = Field(default=0, ge=0)
+
+
+class GetFileAtTagInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    package: str = Field(description="Bare PyPI package name.")
+    from_version: str = Field(description="Start version of the upgrade window.")
+    to_version: str = Field(description="Target version of the upgrade window.")
+    path: str = Field(description="Repository-relative file path (no leading slash or '..').")
+    ref: str = Field(description="Git tag, branch, or commit SHA to read the file from.")
+    repo_override: str | None = Field(
+        default=None,
+        description="Optional bare GitHub 'owner/repo' slug for live mode.",
+    )
+    limit: int = Field(
+        default=120,
+        ge=1,
+        le=300,
+        description="Maximum number of lines to return per page.",
+    )
+    cursor: str | None = Field(
+        default=None,
+        description="Opaque pagination cursor returned in next_cursor from a previous call.",
+    )
+
+
+class GetFileAtTagOutput(BaseModel):
+    ok: Literal[True] = True
+    package: str
+    version_window: str
+    source_mode: DataSourceMode
+    ref: str
+    path: str
+    evidence: EvidenceItem
+    content: str
+    start_line: int = Field(ge=1)
+    end_line: int = Field(ge=0)
+    total_lines: int = Field(ge=0)
+    note: str | None = None
+    truncated: bool = False
+    next_cursor: str | None = None
+    next_page_hint: str | None = None
+    estimated_tokens: int = Field(default=0, ge=0)
+
+
+GET_CHANGELOG_SECTION_DESCRIPTION = (
+    "Return sliced CHANGELOG and migration guide sections between from_version and to_version.\n"
+    "When to use: Use to read official breaking-change notes, deprecation notices, and migration "
+    "instructions maintained in CHANGELOG.md, HISTORY.rst, or docs/migration*.\n"
+    "When NOT to use: Do not use this to inspect GitHub Releases (use list_releases), code-level "
+    "diffs (use compare_versions), or undocumented regressions (use search_prs / search_issues).\n"
+    "Output fields: paginated items (each with evidence_id, source_type='changelog', normalized "
+    "url, snippet, untrusted=true, source_path, heading, version, bounded body), total_items, "
+    "truncated, next_cursor, and next_page_hint."
+)
+
+COMPARE_VERSIONS_DESCRIPTION = (
+    "Inspect the GitHub tag-to-tag comparison (changed files, commit summaries, and per-file diff "
+    "chunks on request) between from_version and to_version.\n"
+    "When to use: Use view='summary' or 'files' first to see which public modules changed, "
+    "view='commits' for commit messages, and view='file_diff' with file_path to fetch bounded "
+    "per-file patch chunks on request.\n"
+    "When NOT to use: Do not use this to read full source files at a tag (use get_file_at_tag) "
+    "or to search across all evidence types by topic (use search_code_context).\n"
+    "Output fields: base_tag, head_tag, compare_url, total_commits, total_files, paginated files "
+    "or commits or diff_chunks (each with evidence_id, source_type, normalized url, snippet, "
+    "untrusted=true), truncated, next_cursor, and next_page_hint."
+)
+
+GET_FILE_AT_TAG_DESCRIPTION = (
+    "Read a repository-relative file (or locally cached changelog/patch slice) at a specific git "
+    "tag or ref with line-based pagination and response token capping.\n"
+    "When to use: Use when you need to verify an exact public function signature, class "
+    "definition, or configuration file at from_tag or to_tag.\n"
+    "When NOT to use: Do not use this to list which files changed between tags (use "
+    "compare_versions) or to run topic searches across docs and PRs (use search_code_context).\n"
+    "Output fields: ref, path, evidence (with evidence_id, source_type='file', normalized url, "
+    "snippet, untrusted=true), bounded content, start_line, end_line, total_lines, truncated, "
+    "next_cursor, and next_page_hint."
+)
+
+
+def _clip_changelog_item(item: ChangelogEvidenceItem, budget_tokens: int) -> ChangelogEvidenceItem:
+    body_budget = max(40, budget_tokens - 120)
+    clipped_body, _ = clip_text_to_tokens(item.body, body_budget)
+    return item.model_copy(update={"body": clipped_body})
+
+
+def _make_get_changelog_section_spec(context: MCPServerContext) -> ToolSpec:
+    async def _handler(raw: BaseModel) -> GetChangelogSectionOutput:
+        assert isinstance(raw, GetChangelogSectionInput)
+        offset = decode_cursor(raw.cursor)
+        path_filter = validate_repo_file_path(raw.source_path) if raw.source_path else None
+        ver_filter = raw.version_filter.strip().lower() if raw.version_filter else None
+
+        case, used = await context.data_source.get_case(
+            raw.package,
+            raw.from_version,
+            raw.to_version,
+            repo_override=raw.repo_override,
+        )
+        window = case.sync_state.version_window
+
+        items: list[ChangelogEvidenceItem] = []
+        for idx, sec in enumerate(case.changelog_sections):
+            if path_filter and sec.source_path.strip("/").lower() != path_filter.lower():
+                continue
+            if ver_filter:
+                haystack = f"{sec.version or ''} {sec.heading}".lower()
+                if ver_filter not in haystack:
+                    continue
+            norm_url = normalize_url(sec.url)
+            # Include heading/index salt in evidence_id only when multiple sections share one URL.
+            ev_url_key = f"{norm_url}#{sec.heading.strip() or idx}"
+            clean_body, _ = clip_text_to_tokens(sec.body, _MAX_CHANGELOG_BODY_TOKENS)
+            items.append(
+                ChangelogEvidenceItem(
+                    evidence_id=make_evidence_id("changelog", ev_url_key, window),
+                    url=norm_url,
+                    snippet=make_snippet(f"{sec.heading} {sec.body}"),
+                    untrusted=True,
+                    source_path=sec.source_path,
+                    heading=sanitize_upstream_text(sec.heading),
+                    version=sec.version,
+                    body=clean_body,
+                )
+            )
+
+        selected, truncated, next_cursor, next_hint, _ = pack_bounded_items(
+            items,
+            limit=raw.limit,
+            offset=offset,
+            max_tokens=context.max_response_tokens,
+            clip_oversized_first=_clip_changelog_item,
+        )
+        out = GetChangelogSectionOutput(
+            package=case.sync_state.package,
+            version_window=window,
+            source_mode=used,
+            items=selected,
+            total_items=len(items),
+            truncated=truncated,
+            next_cursor=next_cursor,
+            next_page_hint=next_hint,
+        )
+        out.estimated_tokens = estimate_tokens_conservative(out.model_dump_json())
+        return out
+
+    return ToolSpec(
+        name="get_changelog_section",
+        description=GET_CHANGELOG_SECTION_DESCRIPTION,
+        input_model=GetChangelogSectionInput,
+        handler=_handler,
+    )
+
+
+def _clip_diff_chunk(item: FileDiffChunkItem, budget_tokens: int) -> FileDiffChunkItem:
+    chunk_budget = max(40, budget_tokens - 120)
+    clipped, _ = clip_text_to_tokens(item.diff_chunk, chunk_budget)
+    return item.model_copy(update={"diff_chunk": clipped})
+
+
+def _make_compare_versions_spec(context: MCPServerContext) -> ToolSpec:
+    async def _handler(raw: BaseModel) -> CompareVersionsOutput:
+        assert isinstance(raw, CompareVersionsInput)
+        offset = decode_cursor(raw.cursor)
+        view = raw.view
+        requested_path = validate_repo_file_path(raw.file_path) if raw.file_path else None
+        if requested_path is not None and view == "summary":
+            view = "file_diff"
+        if view == "file_diff" and requested_path is None:
+            raise MCPToolError(
+                "invalid_input",
+                "file_path is required when view='file_diff'.",
+                hint="Call compare_versions with view='summary' first to list changed files.",
+            )
+
+        case, used = await context.data_source.get_case(
+            raw.package,
+            raw.from_version,
+            raw.to_version,
+            repo_override=raw.repo_override,
+        )
+        comp = case.compare_result
+        if comp is None:
+            raise MCPToolError(
+                "not_found",
+                (
+                    f"No tag-to-tag compare data is available for {case.sync_state.package} "
+                    f"{case.sync_state.version_window}."
+                ),
+                hint="Check resolve_package to verify both version tags mapped cleanly.",
+            )
+
+        window = case.sync_state.version_window
+        comp_url = normalize_url(comp.url)
+        repo_owner = case.sync_state.repo_owner
+        repo_name = case.sync_state.repo_name
+
+        files_out: list[CompareFileEvidenceItem] = []
+        commits_out: list[CompareCommitEvidenceItem] = []
+        diffs_out: list[FileDiffChunkItem] = []
+        total_items = 0
+        truncated = False
+        next_cursor: str | None = None
+        next_hint: str | None = None
+
+        if view in ("summary", "files"):
+            all_files: list[CompareFileEvidenceItem] = []
+            for f in comp.files:
+                file_url = (
+                    normalize_url(
+                        f"https://github.com/{repo_owner}/{repo_name}/blob/{comp.head_tag}/{f.filename}"
+                    )
+                    if repo_owner and repo_name
+                    else comp_url
+                )
+                summary_line = (
+                    f"{f.filename} ({f.status}: +{f.additions}/-{f.deletions}, {f.changes} changes)"
+                )
+                all_files.append(
+                    CompareFileEvidenceItem(
+                        evidence_id=make_evidence_id(
+                            "compare_file", f"{file_url}|{f.filename}", window
+                        ),
+                        url=file_url,
+                        snippet=make_snippet(summary_line),
+                        untrusted=True,
+                        filename=f.filename,
+                        status=f.status,
+                        additions=f.additions,
+                        deletions=f.deletions,
+                        changes=f.changes,
+                        has_patch=bool(f.patch),
+                    )
+                )
+            total_items = len(all_files)
+            files_out, truncated, next_cursor, next_hint, _ = pack_bounded_items(
+                all_files,
+                limit=raw.limit,
+                offset=offset,
+                max_tokens=context.max_response_tokens,
+            )
+        elif view == "commits":
+            all_commits: list[CompareCommitEvidenceItem] = []
+            for commit in comp.commits:
+                c_url = normalize_url(commit.url)
+                msg = sanitize_upstream_text(commit.message)
+                all_commits.append(
+                    CompareCommitEvidenceItem(
+                        evidence_id=make_evidence_id("compare_commit", c_url, window),
+                        url=c_url,
+                        snippet=make_snippet(msg),
+                        untrusted=True,
+                        sha=commit.sha,
+                        message=msg,
+                        author=sanitize_upstream_text(commit.author) if commit.author else None,
+                        committed_at=commit.committed_at,
+                    )
+                )
+            total_items = len(all_commits)
+            commits_out, truncated, next_cursor, next_hint, _ = pack_bounded_items(
+                all_commits,
+                limit=raw.limit,
+                offset=offset,
+                max_tokens=context.max_response_tokens,
+            )
+        else:
+            assert requested_path is not None
+            matched = next(
+                (f for f in comp.files if f.filename.strip("/").lower() == requested_path.lower()),
+                None,
+            )
+            if matched is None:
+                raise MCPToolError(
+                    "not_found",
+                    (
+                        f"File {requested_path!r} was not found in compare "
+                        f"{comp.base_tag}..{comp.head_tag}."
+                    ),
+                    hint="Call compare_versions with view='files' to inspect changed filenames.",
+                )
+            if not matched.patch:
+                raise MCPToolError(
+                    "not_found",
+                    f"No diff patch is available for {matched.filename!r} (binary or omitted).",
+                    hint="Use get_file_at_tag to inspect the file directly at from_tag or to_tag.",
+                )
+            file_url = (
+                normalize_url(
+                    f"https://github.com/{repo_owner}/{repo_name}/blob/{comp.head_tag}/{matched.filename}"
+                )
+                if repo_owner and repo_name
+                else comp_url
+            )
+            patch_lines = sanitize_upstream_text(matched.patch).splitlines()
+            all_chunks: list[FileDiffChunkItem] = []
+            for chunk_idx, start_i in enumerate(range(0, len(patch_lines), _DIFF_CHUNK_LINES)):
+                slice_lines = patch_lines[start_i : start_i + _DIFF_CHUNK_LINES]
+                chunk_text = "\n".join(slice_lines)
+                all_chunks.append(
+                    FileDiffChunkItem(
+                        evidence_id=make_evidence_id(
+                            "compare_file",
+                            f"{file_url}|{matched.filename}|chunk:{chunk_idx}",
+                            window,
+                        ),
+                        url=file_url,
+                        snippet=make_snippet(chunk_text),
+                        untrusted=True,
+                        filename=matched.filename,
+                        chunk_index=chunk_idx,
+                        start_line=start_i + 1,
+                        end_line=start_i + len(slice_lines),
+                        diff_chunk=chunk_text,
+                    )
+                )
+            total_items = len(all_chunks)
+            diffs_out, truncated, next_cursor, next_hint, _ = pack_bounded_items(
+                all_chunks,
+                limit=raw.limit,
+                offset=offset,
+                max_tokens=context.max_response_tokens,
+                clip_oversized_first=_clip_diff_chunk,
+            )
+
+        out = CompareVersionsOutput(
+            package=case.sync_state.package,
+            version_window=window,
+            source_mode=used,
+            view=view,
+            base_tag=comp.base_tag,
+            head_tag=comp.head_tag,
+            compare_url=comp_url,
+            total_commits=comp.total_commits,
+            total_files=len(comp.files),
+            upstream_commits_truncated=comp.commits_truncated,
+            upstream_files_truncated=comp.files_truncated,
+            files=files_out,
+            commits=commits_out,
+            diff_chunks=diffs_out,
+            total_items=total_items,
+            truncated=truncated,
+            next_cursor=next_cursor,
+            next_page_hint=next_hint,
+        )
+        out.estimated_tokens = estimate_tokens_conservative(out.model_dump_json())
+        return out
+
+    return ToolSpec(
+        name="compare_versions",
+        description=COMPARE_VERSIONS_DESCRIPTION,
+        input_model=CompareVersionsInput,
+        handler=_handler,
+    )
+
+
+def _make_get_file_at_tag_spec(context: MCPServerContext) -> ToolSpec:
+    async def _handler(raw: BaseModel) -> GetFileAtTagOutput:
+        assert isinstance(raw, GetFileAtTagInput)
+        offset = decode_cursor(raw.cursor)
+        file_data = await context.data_source.get_file_at_tag(
+            raw.package,
+            raw.from_version,
+            raw.to_version,
+            path=raw.path,
+            ref=raw.ref,
+            repo_override=raw.repo_override,
+        )
+        all_lines = file_data.content.splitlines()
+        total_lines = len(all_lines)
+        window_lines = all_lines[offset : offset + raw.limit]
+
+        # Enforce hard conservative token cap across selected lines.
+        budget = max(120, context.max_response_tokens - 260)
+        selected_lines: list[str] = []
+        stopped_by_tokens = False
+        for line in window_lines:
+            candidate = "\n".join([*selected_lines, line])
+            if estimate_tokens_conservative(candidate) <= budget:
+                selected_lines.append(line)
+            else:
+                if not selected_lines:
+                    clipped, _ = clip_text_to_tokens(line, budget)
+                    selected_lines.append(clipped)
+                stopped_by_tokens = True
+                break
+
+        content = "\n".join(selected_lines)
+        next_offset = offset + len(selected_lines)
+        truncated = next_offset < total_lines or stopped_by_tokens
+        next_cursor = encode_cursor(next_offset) if next_offset < total_lines else None
+        next_hint: str | None = None
+        if next_cursor is not None:
+            reason = "token budget" if stopped_by_tokens else "line limit"
+            next_hint = (
+                f"Truncated by {reason}. Call get_file_at_tag again with "
+                f"cursor={next_cursor!r} (line {next_offset + 1}/{total_lines})."
+            )
+        elif stopped_by_tokens:
+            next_hint = "Line content clipped to stay within the response token cap."
+
+        norm_url = normalize_url(file_data.url)
+        ev = EvidenceItem(
+            evidence_id=make_evidence_id("file", norm_url, file_data.version_window),
+            source_type="file",
+            url=norm_url,
+            snippet=make_snippet(content or file_data.path),
+            untrusted=True,
+        )
+        out = GetFileAtTagOutput(
+            package=file_data.package,
+            version_window=file_data.version_window,
+            source_mode=file_data.source_mode_used,
+            ref=file_data.ref,
+            path=file_data.path,
+            evidence=ev,
+            content=content,
+            start_line=offset + 1 if selected_lines else 1,
+            end_line=offset + len(selected_lines),
+            total_lines=total_lines,
+            note=file_data.note,
+            truncated=truncated,
+            next_cursor=next_cursor,
+            next_page_hint=next_hint,
+        )
+        out.estimated_tokens = estimate_tokens_conservative(out.model_dump_json())
+        return out
+
+    return ToolSpec(
+        name="get_file_at_tag",
+        description=GET_FILE_AT_TAG_DESCRIPTION,
+        input_model=GetFileAtTagInput,
+        handler=_handler,
+    )
+
+
 def build_all_tools(context: MCPServerContext) -> list[ToolSpec]:
     return [
         _make_resolve_package_spec(context),
         _make_list_releases_spec(context),
+        _make_get_changelog_section_spec(context),
+        _make_compare_versions_spec(context),
+        _make_get_file_at_tag_spec(context),
     ]

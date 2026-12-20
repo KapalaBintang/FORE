@@ -1,5 +1,6 @@
 import json
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 from mcp.client import Client
@@ -17,6 +18,7 @@ from app.ingestion.models import (
     Release,
     SyncState,
 )
+from app.ingestion.snapshot import export_snapshot
 from app.mcp_server.data_source import EvidenceDataSource
 from app.mcp_server.models import make_evidence_id
 from app.mcp_server.server import MCPServerContext, create_mcp_server
@@ -271,3 +273,128 @@ async def test_resolve_package_and_list_releases_in_db_mode() -> None:
         assert p2["items"][0]["tag_name"] == "0.27.2"
         assert p2["truncated"] is False
         assert p2["next_cursor"] is None
+
+
+@pytest.mark.asyncio
+async def test_changelog_compare_and_file_at_tag_in_snapshot_mode(tmp_path: Path) -> None:
+    case = make_fixture_case()
+    # Make a large patch (> 40 lines) so compare_versions file_diff paginates into multiple chunks.
+    assert case.compare_result is not None
+    big_patch = "\n".join(f"+line_{i} = 'change_{i}'" for i in range(95))
+    case.compare_result.files[0].patch = big_patch
+
+    store = populate_memory_store(case)
+    export_snapshot(store, "httpx", "0.27.0", "0.28.0", tmp_path)
+
+    ds = EvidenceDataSource(mode="snapshot", snapshot_dir=tmp_path)
+    server = create_mcp_server(MCPServerContext(data_source=ds, max_response_tokens=1800))
+
+    async with Client(server) as session:
+        # 1. get_changelog_section
+        cl_res = await session.call_tool(
+            "get_changelog_section",
+            {
+                "package": "httpx",
+                "from_version": "0.27.0",
+                "to_version": "0.28.0",
+                "version_filter": "0.28",
+            },
+        )
+        assert cl_res.is_error is False
+        cl = json.loads(cl_res.content[0].text)
+        assert cl["source_mode"] == "snapshot"
+        assert len(cl["items"]) == 1
+        assert cl["items"][0]["source_type"] == "changelog"
+        assert "proxies" in cl["items"][0]["body"]
+        assert cl["items"][0]["untrusted"] is True
+
+        # 2. compare_versions summary omits raw patch bodies and reports file stats
+        sum_res = await session.call_tool(
+            "compare_versions",
+            {"package": "httpx", "from_version": "0.27.0", "to_version": "0.28.0"},
+        )
+        assert sum_res.is_error is False
+        summary = json.loads(sum_res.content[0].text)
+        assert summary["view"] == "summary"
+        assert summary["total_files"] == 2
+        assert summary["total_commits"] == 2
+        assert summary["files"][0]["filename"] == "httpx/_client.py"
+        assert summary["files"][0]["has_patch"] is True
+        assert summary["diff_chunks"] == []
+
+        # 3. compare_versions file_diff returns paginated chunks on request
+        diff1_res = await session.call_tool(
+            "compare_versions",
+            {
+                "package": "httpx",
+                "from_version": "0.27.0",
+                "to_version": "0.28.0",
+                "file_path": "httpx/_client.py",
+                "limit": 1,
+            },
+        )
+        assert diff1_res.is_error is False
+        d1 = json.loads(diff1_res.content[0].text)
+        assert d1["view"] == "file_diff"
+        assert d1["total_items"] == 3
+        assert len(d1["diff_chunks"]) == 1
+        assert d1["diff_chunks"][0]["start_line"] == 1
+        assert d1["diff_chunks"][0]["end_line"] == 40
+        assert d1["truncated"] is True
+        assert d1["next_cursor"] is not None
+
+        diff2_res = await session.call_tool(
+            "compare_versions",
+            {
+                "package": "httpx",
+                "from_version": "0.27.0",
+                "to_version": "0.28.0",
+                "view": "file_diff",
+                "file_path": "httpx/_client.py",
+                "limit": 2,
+                "cursor": d1["next_cursor"],
+            },
+        )
+        d2 = json.loads(diff2_res.content[0].text)
+        assert len(d2["diff_chunks"]) == 2
+        assert d2["diff_chunks"][-1]["end_line"] == 95
+        assert d2["truncated"] is False
+
+        # 4. compare_versions commits view
+        comm_res = await session.call_tool(
+            "compare_versions",
+            {
+                "package": "httpx",
+                "from_version": "0.27.0",
+                "to_version": "0.28.0",
+                "view": "commits",
+                "limit": 1,
+            },
+        )
+        comm = json.loads(comm_res.content[0].text)
+        assert comm["view"] == "commits"
+        assert len(comm["commits"]) == 1
+        assert comm["commits"][0]["source_type"] == "compare_commit"
+        assert comm["truncated"] is True
+
+        # 5. get_file_at_tag reads stored changelog with line pagination
+        file_res = await session.call_tool(
+            "get_file_at_tag",
+            {
+                "package": "httpx",
+                "from_version": "0.27.0",
+                "to_version": "0.28.0",
+                "path": "CHANGELOG.md",
+                "ref": "0.28.0",
+                "limit": 2,
+            },
+        )
+        assert file_res.is_error is False
+        fdata = json.loads(file_res.content[0].text)
+        assert fdata["source_mode"] == "snapshot"
+        assert fdata["evidence"]["source_type"] == "file"
+        assert fdata["evidence"]["untrusted"] is True
+        assert fdata["start_line"] == 1
+        assert fdata["end_line"] == 2
+        assert fdata["truncated"] is True
+        assert fdata["next_cursor"] is not None
