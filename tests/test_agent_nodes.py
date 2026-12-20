@@ -6,11 +6,20 @@ from app.agent.gateway import ToolResult
 from app.agent.nodes import (
     dispatch_collect,
     make_collect_node,
+    make_gather_node,
     make_plan_node,
     make_resolve_node,
+    make_stub_finalize_node,
     route_after_resolve,
 )
-from app.agent.state import CollectionTask, CollectTaskInput, initial_agent_state
+from app.agent.state import (
+    CollectionTask,
+    CollectTaskInput,
+    EvidenceRecord,
+    ResolvedMeta,
+    SourceOutcome,
+    initial_agent_state,
+)
 from app.mcp_server.errors import MCPErrorPayload
 
 
@@ -198,3 +207,48 @@ async def test_collect_node_retries_once_and_handles_persistent_failure() -> Non
     assert fail_out["evidence"] == []
     assert fail_out["source_outcomes"][0].ok is False
     assert fail_out["source_outcomes"][0].error_code == "not_found"
+
+
+@pytest.mark.asyncio
+async def test_gather_and_stub_finalize_compute_coverage_and_unknown_report() -> None:
+    state = initial_agent_state("httpx", "0.27.0", "0.28.0")
+    state["resolved"] = ResolvedMeta(
+        repo_full_name="encode/httpx",
+        from_tag="0.27.0",
+        to_tag="0.28.0",
+        tags_mapped=True,
+    )
+    state["evidence"] = [
+        EvidenceRecord(
+            evidence_id="ev_rel_1",
+            source_group="releases",
+            source_type="release",
+            url="https://github.com/encode/httpx/releases/tag/0.28.0",
+            snippet="Release 0.28.0",
+        )
+    ]
+    state["source_outcomes"] = [
+        SourceOutcome(source="releases", tool_name="list_releases", ok=True, item_count=1),
+        SourceOutcome(source="changelog", tool_name="get_changelog_section", ok=True, item_count=0),
+        SourceOutcome(
+            source="compare",
+            tool_name="compare_versions",
+            ok=False,
+            error_code="not_found",
+            error_message="compare missing",
+        ),
+    ]
+
+    gather_out = await make_gather_node()(state)
+    coverage = gather_out["coverage"]
+    assert coverage.is_low_coverage is True
+    assert "changelog" in coverage.sources_missing
+    assert "compare" in coverage.sources_missing
+
+    state["coverage"] = coverage
+    fin_out = await make_stub_finalize_node()(state)
+    report = fin_out["report"]
+    assert report.verdict == "unknown"
+    assert report.coverage.is_low_coverage is True
+    assert fin_out["stop_reason"] == "collected_evidence_only"
+    assert "failed_collection:compare (not_found)" in report.not_found

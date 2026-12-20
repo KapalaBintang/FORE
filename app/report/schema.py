@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -72,24 +72,14 @@ class UpgradeReport(BaseModel):
     not_found: list[str] = Field(default_factory=list)
 
 
-def compute_coverage(
-    case: IngestedCase,
+def compute_coverage_from_sources(
+    availability: Mapping[str, bool],
     *,
+    tags_mapped: bool,
     truncation_notes: Sequence[str] = (),
     consider_sources: Sequence[str] | None = None,
 ) -> Coverage:
-    """Compute source coverage deterministically from ingested data."""
-    state = case.sync_state
-    tags_mapped = bool(state.from_tag and state.to_tag and state.status != "unmapped_tags")
-    availability: dict[str, bool] = {
-        "mapped_tags": tags_mapped,
-        "releases": bool(case.releases),
-        "changelog": bool(case.changelog_sections),
-        "compare": case.compare_result is not None,
-        "prs": bool(case.pull_requests),
-        "issues": bool(case.issues),
-    }
-
+    """Compute source coverage deterministically from per-source presence flags."""
     if consider_sources is not None:
         allowed = set(consider_sources)
         sources_found = [
@@ -110,10 +100,6 @@ def compute_coverage(
         low_reasons.append(f"missing core sources: {', '.join(missing_core)}")
 
     all_truncation_notes = list(truncation_notes)
-    for key, was_truncated in sorted(state.truncated.items()):
-        if was_truncated:
-            all_truncation_notes.append(f"Ingestion truncated {key} at configured window cap.")
-
     is_low = bool(low_reasons)
     return Coverage(
         sources_found=sources_found,
@@ -122,6 +108,37 @@ def compute_coverage(
         low_coverage_reason="; ".join(low_reasons) if low_reasons else None,
         truncated=bool(all_truncation_notes),
         truncation_notes=all_truncation_notes,
+    )
+
+
+def compute_coverage(
+    case: IngestedCase,
+    *,
+    truncation_notes: Sequence[str] = (),
+    consider_sources: Sequence[str] | None = None,
+) -> Coverage:
+    """Compute source coverage deterministically from ingested data."""
+    state = case.sync_state
+    tags_mapped = bool(state.from_tag and state.to_tag and state.status != "unmapped_tags")
+    availability: dict[str, bool] = {
+        "mapped_tags": tags_mapped,
+        "releases": bool(case.releases),
+        "changelog": bool(case.changelog_sections),
+        "compare": case.compare_result is not None,
+        "prs": bool(case.pull_requests),
+        "issues": bool(case.issues),
+    }
+
+    all_truncation_notes = list(truncation_notes)
+    for key, was_truncated in sorted(state.truncated.items()):
+        if was_truncated:
+            all_truncation_notes.append(f"Ingestion truncated {key} at configured window cap.")
+
+    return compute_coverage_from_sources(
+        availability,
+        tags_mapped=tags_mapped,
+        truncation_notes=all_truncation_notes,
+        consider_sources=consider_sources,
     )
 
 

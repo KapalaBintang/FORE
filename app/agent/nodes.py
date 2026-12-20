@@ -13,6 +13,11 @@ from app.agent.state import (
     ResolvedMeta,
     SourceOutcome,
 )
+from app.report.schema import (
+    Coverage,
+    UpgradeReport,
+    compute_coverage_from_sources,
+)
 
 NodeFn = Callable[[AgentState], Awaitable[dict[str, Any]]]
 CollectNodeFn = Callable[[CollectTaskInput], Awaitable[dict[str, Any]]]
@@ -359,3 +364,119 @@ def make_collect_node(gateway: ToolGateway) -> CollectNodeFn:
         }
 
     return collect_node
+
+
+def compute_state_coverage(state: AgentState) -> Coverage:
+    """Compute source coverage from merged graph state using shared report schema rules."""
+    resolved = state.get("resolved")
+    tags_mapped = bool(resolved and resolved.tags_mapped)
+    evidence = state.get("evidence", [])
+    outcomes = state.get("source_outcomes", [])
+
+    groups_with_evidence = {rec.source_group for rec in evidence}
+    ok_sources_with_items = {
+        outcome.source for outcome in outcomes if outcome.ok and outcome.item_count > 0
+    }
+
+    def _has(source: str) -> bool:
+        return source in groups_with_evidence or source in ok_sources_with_items
+
+    availability: dict[str, bool] = {
+        "mapped_tags": tags_mapped,
+        "releases": _has("releases"),
+        "changelog": _has("changelog"),
+        "compare": _has("compare"),
+        "prs": _has("prs"),
+        "issues": _has("issues"),
+    }
+
+    truncation_notes: list[str] = []
+    for outcome in outcomes:
+        if outcome.truncation_note and outcome.truncation_note not in truncation_notes:
+            truncation_notes.append(outcome.truncation_note)
+
+    return compute_coverage_from_sources(
+        availability,
+        tags_mapped=tags_mapped,
+        truncation_notes=truncation_notes,
+    )
+
+
+def make_gather_node() -> NodeFn:
+    """Merge parallel collect results (already reduced in state) and compute coverage."""
+
+    async def gather_node(state: AgentState) -> dict[str, Any]:
+        coverage = compute_state_coverage(state)
+        return {
+            "coverage": coverage,
+            "steps_used": 1,
+        }
+
+    return gather_node
+
+
+def make_stub_finalize_node() -> NodeFn:
+    """Deterministic Session-A finalize stub returning an unknown/partial report without LLM."""
+
+    async def finalize_node(state: AgentState) -> dict[str, Any]:
+        coverage = state.get("coverage") or compute_state_coverage(state)
+        resolved = state.get("resolved")
+        stop_reason = state.get("stop_reason") or "collected_evidence_only"
+
+        evidence_count = len(state.get("evidence", []))
+        failed_sources = [
+            f"{o.source} ({o.error_code or 'error'})"
+            for o in state.get("source_outcomes", [])
+            if not o.ok
+        ]
+
+        if stop_reason == "resolve_failed":
+            detail = (
+                resolved.error_message
+                if resolved and resolved.error_message
+                else "package resolution failed"
+            )
+            summary = f"Unable to resolve package metadata ({detail}); verdict is unknown."
+        elif stop_reason == "tag_mapping_failed":
+            detail = "; ".join(resolved.notes) if resolved and resolved.notes else "unmapped tags"
+            summary = f"Tag mapping failed ({detail}); verdict is unknown."
+        elif coverage.is_low_coverage:
+            reason = coverage.low_coverage_reason or "insufficient source coverage"
+            summary = (
+                f"Collected {evidence_count} evidence item(s), but coverage is low ({reason}); "
+                "verdict is unknown."
+            )
+        else:
+            summary = (
+                f"Collected {evidence_count} deduplicated evidence item(s) across "
+                f"{len(coverage.sources_found)} source(s); classification and synthesis are "
+                "not enabled yet, so verdict remains unknown."
+            )
+
+        not_found = list(coverage.sources_missing)
+        for failure in failed_sources:
+            note = f"failed_collection:{failure}"
+            if note not in not_found:
+                not_found.append(note)
+
+        report = UpgradeReport(
+            package=state["package"],
+            from_version=state["from_version"],
+            to_version=state["to_version"],
+            mode="agent-stub",
+            verdict="unknown",
+            summary=summary,
+            findings=[],
+            regressions=[],
+            recommended_steps=[],
+            coverage=coverage,
+            not_found=not_found,
+        )
+        return {
+            "coverage": coverage,
+            "stop_reason": stop_reason,
+            "report": report,
+            "steps_used": 1,
+        }
+
+    return finalize_node
