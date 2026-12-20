@@ -1,3 +1,4 @@
+import logging
 from datetime import UTC, date, datetime
 from pathlib import Path
 
@@ -179,3 +180,58 @@ def test_load_case_from_snapshot_and_empty_cases_errors(tmp_path: Path) -> None:
     )
     with pytest.raises(RetrievalError, match="No ingested cases"):
         service.index_cases([])
+
+
+def test_index_service_logs_and_stores_chunks_exceeding_max_length(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    now = datetime(2026, 2, 1, 12, 0, tzinfo=UTC)
+    window = "1.0.0..2.0.0"
+    long_text = " ".join(f"symbol_{i}" for i in range(60))
+    store = InMemoryIngestionStore()
+    store.upsert_releases(
+        [
+            Release(
+                package="demo",
+                version_window=window,
+                tag_name="v2.0.0",
+                body=long_text,
+                url="https://github.com/org/demo/releases/tag/v2.0.0",
+                published_at=now,
+            )
+        ]
+    )
+    store.upsert_sync_state(
+        SyncState(
+            package="demo",
+            from_version="1.0.0",
+            to_version="2.0.0",
+            version_window=window,
+            status="complete",
+            synced_at=now,
+        )
+    )
+    case = store.load_case_data("demo", window)
+    assert case is not None
+
+    chunk_store = InMemoryChunkStore()
+    # Chunk size 100 produces one chunk with ~63 words, deliberately exceeding max_seq_length=25.
+    embedder = HashEmbedder(model_name="test/short-ctx", dimension=8, max_seq_length=25)
+    service = IndexService(
+        chunker=FixedSizeChunker(chunk_size=100, chunk_overlap=10),
+        embedder=embedder,
+        chunk_store=chunk_store,
+    )
+
+    with caplog.at_level(logging.WARNING):
+        summary = service.index_cases([case])
+
+    assert summary.chunks_count == 1
+    assert summary.embedder_max_seq_length == 25
+    assert summary.chunks_exceeding_max_length == 1
+    assert any("exceed embedder" in rec.message for rec in caplog.records)
+
+    meta = chunk_store.get_index_metadata()
+    assert meta is not None
+    assert meta.embedder_max_seq_length == 25
+    assert meta.chunks_exceeding_max_length == 1

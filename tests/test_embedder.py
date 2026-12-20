@@ -11,12 +11,29 @@ from app.retrieval.embedder import (
 )
 
 
+class _FakeTokenizer:
+    def encode(
+        self,
+        text: str,
+        *,
+        add_special_tokens: bool = True,
+        truncation: bool = False,
+    ) -> list[int]:
+        _ = truncation
+        # Simulate subword expansion + [CLS]/[SEP] special tokens.
+        pieces = text.split()
+        extra = 2 if add_special_tokens else 0
+        return list(range(len(pieces) * 2 + extra))
+
+
 class _FakeSentenceTransformer:
-    def __init__(self, dim: int = 4) -> None:
+    def __init__(self, dim: int = 4, max_seq_length: int = 512) -> None:
         self._dim = dim
+        self.max_seq_length = max_seq_length
+        self.tokenizer = _FakeTokenizer()
         self.calls: list[list[str]] = []
 
-    def get_sentence_embedding_dimension(self) -> int:
+    def get_embedding_dimension(self) -> int:
         return self._dim
 
     def encode(
@@ -56,6 +73,8 @@ def test_sentence_transformer_embedder_reads_dim_batches_and_normalizes() -> Non
     )
     assert embedder.model_name == DEFAULT_EMBEDDING_MODEL
     assert embedder.dimension == 4
+    assert embedder.max_seq_length == 512
+    assert embedder.count_tokens("one two three") == 8
     assert created == [(DEFAULT_EMBEDDING_MODEL, "cpu")]
 
     vectors = embedder.embed_texts(["a", "bb", "ccc", "dddd", "eeeee"])

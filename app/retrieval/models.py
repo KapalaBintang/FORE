@@ -44,4 +44,6 @@ class IndexMetadata(BaseModel):
     embedding_model: str
     embedding_dim: int = Field(ge=1)
     chunker_name: str
+    embedder_max_seq_length: int | None = None
+    chunks_exceeding_max_length: int = Field(default=0, ge=0)
     updated_at: datetime

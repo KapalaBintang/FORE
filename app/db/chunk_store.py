@@ -40,6 +40,8 @@ class ChunkStore(Protocol):
         embedding_model: str,
         embedding_dim: int,
         chunker_name: str,
+        embedder_max_seq_length: int | None = None,
+        chunks_exceeding_max_length: int = 0,
         rebuild: bool = False,
         index_name: str = "default",
     ) -> IndexMetadata: ...
@@ -88,6 +90,8 @@ class InMemoryChunkStore:
         embedding_model: str,
         embedding_dim: int,
         chunker_name: str,
+        embedder_max_seq_length: int | None = None,
+        chunks_exceeding_max_length: int = 0,
         rebuild: bool = False,
         index_name: str = "default",
     ) -> IndexMetadata:
@@ -111,6 +115,8 @@ class InMemoryChunkStore:
             embedding_model=embedding_model,
             embedding_dim=dim,
             chunker_name=chunker_name,
+            embedder_max_seq_length=embedder_max_seq_length,
+            chunks_exceeding_max_length=chunks_exceeding_max_length,
             updated_at=datetime.now(UTC),
         )
         self._indexes[index_name] = meta
@@ -211,7 +217,8 @@ class PostgresChunkStore:
         with self._connect() as conn, conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT index_name, embedding_model, embedding_dim, chunker_name, updated_at
+                SELECT index_name, embedding_model, embedding_dim, chunker_name,
+                       embedder_max_seq_length, chunks_exceeding_max_length, updated_at
                 FROM chunk_indexes
                 WHERE index_name = %s
                 """,
@@ -226,6 +233,8 @@ class PostgresChunkStore:
         embedding_model: str,
         embedding_dim: int,
         chunker_name: str,
+        embedder_max_seq_length: int | None = None,
+        chunks_exceeding_max_length: int = 0,
         rebuild: bool = False,
         index_name: str = "default",
     ) -> IndexMetadata:
@@ -261,16 +270,27 @@ class PostgresChunkStore:
             cur.execute(
                 """
                 INSERT INTO chunk_indexes (
-                    index_name, embedding_model, embedding_dim, chunker_name, updated_at
+                    index_name, embedding_model, embedding_dim, chunker_name,
+                    embedder_max_seq_length, chunks_exceeding_max_length, updated_at
                 )
-                VALUES (%s, %s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (index_name) DO UPDATE SET
                     embedding_model = EXCLUDED.embedding_model,
                     embedding_dim = EXCLUDED.embedding_dim,
                     chunker_name = EXCLUDED.chunker_name,
+                    embedder_max_seq_length = EXCLUDED.embedder_max_seq_length,
+                    chunks_exceeding_max_length = EXCLUDED.chunks_exceeding_max_length,
                     updated_at = EXCLUDED.updated_at
                 """,
-                (index_name, embedding_model, dim, chunker_name, now),
+                (
+                    index_name,
+                    embedding_model,
+                    dim,
+                    chunker_name,
+                    embedder_max_seq_length,
+                    chunks_exceeding_max_length,
+                    now,
+                ),
             )
             conn.commit()
 
@@ -279,6 +299,8 @@ class PostgresChunkStore:
             embedding_model=embedding_model,
             embedding_dim=dim,
             chunker_name=chunker_name,
+            embedder_max_seq_length=embedder_max_seq_length,
+            chunks_exceeding_max_length=chunks_exceeding_max_length,
             updated_at=now,
         )
 

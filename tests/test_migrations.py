@@ -14,11 +14,12 @@ def test_pgvector_migration_exists_and_enables_extension() -> None:
 
 def test_ingestion_schema_migration_defines_required_tables() -> None:
     files = [p.name for p in list_migration_files(MIGRATION_DIR)]
-    assert files[:4] == [
+    assert files[:5] == [
         "0001_enable_pgvector.sql",
         "0002_ingestion_schema.sql",
         "0003_llm_tables.sql",
         "0004_chunks_table.sql",
+        "0005_chunk_index_token_guard.sql",
     ]
 
     sql = (MIGRATION_DIR / "0002_ingestion_schema.sql").read_text(encoding="utf-8")

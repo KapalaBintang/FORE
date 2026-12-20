@@ -35,7 +35,7 @@ class Chunker(Protocol):
 
 
 class FixedSizeChunker:
-    def __init__(self, *, chunk_size: int = 600, chunk_overlap: int = 100) -> None:
+    def __init__(self, *, chunk_size: int = 300, chunk_overlap: int = 50) -> None:
         if chunk_size < 1:
             raise ValueError("chunk_size must be >= 1")
         if chunk_overlap < 0 or chunk_overlap >= chunk_size:

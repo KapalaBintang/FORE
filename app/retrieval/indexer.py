@@ -1,3 +1,4 @@
+import logging
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -19,6 +20,8 @@ from app.retrieval.chunker import Chunker, documents_from_ingested_case
 from app.retrieval.embedder import Embedder
 from app.retrieval.exceptions import RetrievalError
 
+logger = logging.getLogger(__name__)
+
 
 class IndexSummary(BaseModel):
     cases_indexed: int
@@ -27,6 +30,8 @@ class IndexSummary(BaseModel):
     embedding_model: str
     embedding_dim: int
     chunker_name: str
+    embedder_max_seq_length: int | None = None
+    chunks_exceeding_max_length: int = 0
 
 
 def load_case_from_snapshot(snapshot_path: Path) -> IngestedCase:
@@ -102,16 +107,42 @@ class IndexService:
             )
 
         dim = self._embedder.dimension
+        max_seq_len = self._embedder.max_seq_length
+
+        docs = [doc for case in cases for doc in documents_from_ingested_case(case)]
+        chunks = self._chunker.chunk_many(docs)
+
+        exceeding = 0
+        max_observed_tokens = 0
+        if max_seq_len is not None and chunks:
+            for chunk in chunks:
+                tok_count = self._embedder.count_tokens(chunk.content)
+                if tok_count > max_observed_tokens:
+                    max_observed_tokens = tok_count
+                if tok_count > max_seq_len:
+                    exceeding += 1
+            if exceeding > 0:
+                logger.warning(
+                    "Index %r: %d/%d chunks exceed embedder %r max_seq_length (%d tokens; "
+                    "max observed=%d) and will be truncated at embedding time.",
+                    self._index_name,
+                    exceeding,
+                    len(chunks),
+                    self._embedder.model_name,
+                    max_seq_len,
+                    max_observed_tokens,
+                )
+
         self._chunk_store.ensure_index(
             embedding_model=self._embedder.model_name,
             embedding_dim=dim,
             chunker_name=self._chunker.name,
+            embedder_max_seq_length=max_seq_len,
+            chunks_exceeding_max_length=exceeding,
             rebuild=rebuild,
             index_name=self._index_name,
         )
 
-        docs = [doc for case in cases for doc in documents_from_ingested_case(case)]
-        chunks = self._chunker.chunk_many(docs)
         if chunks:
             embeddings = self._embedder.embed_texts([chunk.content for chunk in chunks])
             self._chunk_store.upsert_chunks(
@@ -128,4 +159,6 @@ class IndexService:
             embedding_model=self._embedder.model_name,
             embedding_dim=dim,
             chunker_name=self._chunker.name,
+            embedder_max_seq_length=max_seq_len,
+            chunks_exceeding_max_length=exceeding,
         )

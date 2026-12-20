@@ -239,13 +239,19 @@ def index(
         typer.Option("--model", help="Sentence-transformers embedding model name."),
     ] = DEFAULT_EMBEDDING_MODEL,
     chunk_size: Annotated[
-        int,
-        typer.Option("--chunk-size", min=1, help="Fixed chunk size in tokens."),
-    ] = 600,
+        int | None,
+        typer.Option(
+            "--chunk-size", min=1, help="Fixed chunk size in tokens (defaults to config)."
+        ),
+    ] = None,
     chunk_overlap: Annotated[
-        int,
-        typer.Option("--chunk-overlap", min=0, help="Token overlap between consecutive chunks."),
-    ] = 100,
+        int | None,
+        typer.Option(
+            "--chunk-overlap",
+            min=0,
+            help="Token overlap between consecutive chunks (defaults to config).",
+        ),
+    ] = None,
     batch_size: Annotated[
         int,
         typer.Option("--batch-size", min=1, help="Embedding batch size."),
@@ -265,8 +271,8 @@ def index(
             from_version=from_version,
             to_version=to_version,
             model_name=model,
-            chunk_size=chunk_size,
-            chunk_overlap=chunk_overlap,
+            chunk_size=chunk_size if chunk_size is not None else settings.chunk_size,
+            chunk_overlap=chunk_overlap if chunk_overlap is not None else settings.chunk_overlap,
             batch_size=batch_size,
             rebuild=rebuild,
         )
@@ -282,3 +288,9 @@ def index(
         f"Index config: model={summary.embedding_model} (dim={summary.embedding_dim}), "
         f"chunker={summary.chunker_name}"
     )
+    if summary.chunks_exceeding_max_length > 0:
+        typer.secho(
+            f"Warning: {summary.chunks_exceeding_max_length}/{summary.chunks_count} chunks "
+            f"exceed embedder max_seq_length ({summary.embedder_max_seq_length}).",
+            fg=typer.colors.YELLOW,
+        )

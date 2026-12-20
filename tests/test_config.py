@@ -37,6 +37,8 @@ def test_defaults_without_env_file(monkeypatch: pytest.MonkeyPatch) -> None:
         settings.database_url
         == "postgresql://repo_analyst:repo_analyst@localhost:5432/repo_analyst"
     )
+    assert settings.chunk_size == 300
+    assert settings.chunk_overlap == 50
     assert settings.langfuse_host is None
     assert settings.langfuse_public_key is None
     assert settings.langfuse_secret_key is None
@@ -81,5 +83,12 @@ def test_secrets_are_masked(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_invalid_cache_mode_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("LLM_CACHE_MODE", "invalid")
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None)
+
+
+def test_invalid_chunk_overlap_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CHUNK_SIZE", "100")
+    monkeypatch.setenv("CHUNK_OVERLAP", "100")
     with pytest.raises(ValidationError):
         Settings(_env_file=None)

@@ -8,6 +8,7 @@ from app.retrieval.exceptions import RetrievalError
 
 DEFAULT_EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5"
 _WORD_RE = re.compile(r"\w+", re.UNICODE)
+_MAX_REASONABLE_SEQ_LEN = 1_000_000
 
 
 def normalize_vector(vector: Sequence[float]) -> list[float]:
@@ -25,6 +26,11 @@ class Embedder(Protocol):
     @property
     def dimension(self) -> int: ...
 
+    @property
+    def max_seq_length(self) -> int | None: ...
+
+    def count_tokens(self, text: str) -> int: ...
+
     def embed_texts(self, texts: Sequence[str]) -> list[list[float]]: ...
 
     def embed_query(self, query: str) -> list[float]: ...
@@ -34,6 +40,27 @@ def _default_st_factory(model_name: str, device: str) -> Any:
     from sentence_transformers import SentenceTransformer
 
     return SentenceTransformer(model_name, device=device)
+
+
+def _read_model_dimension(model: Any) -> int | None:
+    getter = getattr(model, "get_embedding_dimension", None) or getattr(
+        model, "get_sentence_embedding_dimension", None
+    )
+    if getter is None:
+        return None
+    dim = getter()
+    return dim if isinstance(dim, int) and dim >= 1 else None
+
+
+def _read_model_max_seq_length(model: Any) -> int | None:
+    raw = getattr(model, "max_seq_length", None)
+    if isinstance(raw, int) and 1 <= raw < _MAX_REASONABLE_SEQ_LEN:
+        return raw
+    tokenizer = getattr(model, "tokenizer", None)
+    tok_max = getattr(tokenizer, "model_max_length", None)
+    if isinstance(tok_max, int) and 1 <= tok_max < _MAX_REASONABLE_SEQ_LEN:
+        return tok_max
+    return None
 
 
 class SentenceTransformerEmbedder:
@@ -55,6 +82,7 @@ class SentenceTransformerEmbedder:
         self._model_factory = model_factory or _default_st_factory
         self._model: Any | None = None
         self._dimension: int | None = None
+        self._max_seq_length: int | None = None
 
     @property
     def model_name(self) -> str:
@@ -63,12 +91,13 @@ class SentenceTransformerEmbedder:
     def _load(self) -> Any:
         if self._model is None:
             self._model = self._model_factory(self._model_name, self.device)
-            dim = self._model.get_sentence_embedding_dimension()
-            if not isinstance(dim, int) or dim < 1:
+            dim = _read_model_dimension(self._model)
+            if dim is None:
                 raise RetrievalError(
-                    f"Embedding model {self._model_name!r} returned invalid dimension: {dim!r}"
+                    f"Embedding model {self._model_name!r} returned an invalid dimension."
                 )
             self._dimension = dim
+            self._max_seq_length = _read_model_max_seq_length(self._model)
         return self._model
 
     @property
@@ -77,6 +106,22 @@ class SentenceTransformerEmbedder:
             self._load()
         assert self._dimension is not None
         return self._dimension
+
+    @property
+    def max_seq_length(self) -> int | None:
+        if self._model is None:
+            self._load()
+        return self._max_seq_length
+
+    def count_tokens(self, text: str) -> int:
+        if not text:
+            return 0
+        model = self._load()
+        tokenizer = getattr(model, "tokenizer", None)
+        if tokenizer is not None and hasattr(tokenizer, "encode"):
+            encoded = tokenizer.encode(text, add_special_tokens=True, truncation=False)
+            return len(encoded)
+        return len(_WORD_RE.findall(text))
 
     def embed_texts(self, texts: Sequence[str]) -> list[list[float]]:
         if not texts:
@@ -108,11 +153,18 @@ class SentenceTransformerEmbedder:
 class HashEmbedder:
     """Deterministic local unit-vector embedder for fast offline tests."""
 
-    def __init__(self, *, model_name: str = "test/hash-embedder", dimension: int = 16) -> None:
+    def __init__(
+        self,
+        *,
+        model_name: str = "test/hash-embedder",
+        dimension: int = 16,
+        max_seq_length: int | None = 512,
+    ) -> None:
         if dimension < 1:
             raise ValueError("dimension must be >= 1")
         self._model_name = model_name
         self._dimension = dimension
+        self._max_seq_length = max_seq_length
 
     @property
     def model_name(self) -> str:
@@ -121,6 +173,13 @@ class HashEmbedder:
     @property
     def dimension(self) -> int:
         return self._dimension
+
+    @property
+    def max_seq_length(self) -> int | None:
+        return self._max_seq_length
+
+    def count_tokens(self, text: str) -> int:
+        return len(_WORD_RE.findall(text))
 
     def _encode_one(self, text: str) -> list[float]:
         buckets = [0.0] * self._dimension

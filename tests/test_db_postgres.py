@@ -237,9 +237,15 @@ def test_chunk_store_hnsw_search_and_model_mismatch_against_postgres() -> None:
         store.ensure_index(
             embedding_model=embedder.model_name,
             embedding_dim=embedder.dimension,
-            chunker_name="fixed_600_100",
+            chunker_name="fixed_300_50",
+            embedder_max_seq_length=512,
+            chunks_exceeding_max_length=1,
             rebuild=True,
         )
+        meta = store.get_index_metadata()
+        assert meta is not None
+        assert meta.embedder_max_seq_length == 512
+        assert meta.chunks_exceeding_max_length == 1
         # Idempotent upsert twice produces no duplicates.
         store.upsert_chunks(
             chunks,

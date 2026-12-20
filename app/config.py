@@ -1,6 +1,6 @@
 from typing import Annotated, Literal
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
@@ -20,6 +20,8 @@ class Settings(BaseSettings):
     llm_rpm_limit: int = Field(default=20, ge=1)
     llm_cache_mode: Literal["off", "readwrite", "replay"] = "readwrite"
     database_url: str = "postgresql://repo_analyst:repo_analyst@localhost:5432/repo_analyst"
+    chunk_size: int = Field(default=300, ge=1)
+    chunk_overlap: int = Field(default=50, ge=0)
     langfuse_host: str | None = None
     langfuse_public_key: str | None = None
     langfuse_secret_key: SecretStr | None = None
@@ -48,6 +50,12 @@ class Settings(BaseSettings):
         if isinstance(value, str):
             return [item.strip() for item in value.split(",") if item.strip()]
         return value
+
+    @model_validator(mode="after")
+    def _validate_chunk_overlap(self) -> "Settings":
+        if self.chunk_overlap >= self.chunk_size:
+            raise ValueError("chunk_overlap must be smaller than chunk_size")
+        return self
 
 
 def get_settings() -> Settings:
