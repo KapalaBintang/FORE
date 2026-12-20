@@ -11,6 +11,8 @@ from app.db.repository import InMemoryIngestionStore
 from app.ingestion.exceptions import PackageNotFoundError
 from app.ingestion.models import RepoRef, SyncState, TagMatch
 from app.ingestion.sync import SyncSummary
+from app.llm.base import LLMResponse, LLMUsage
+from app.llm.exceptions import QuotaExceeded
 
 runner = CliRunner()
 
@@ -22,6 +24,7 @@ def test_help_lists_commands() -> None:
     assert "version" in result.stdout
     assert "ingest" in result.stdout
     assert "snapshot" in result.stdout
+    assert "llm-check" in result.stdout
 
 
 def test_version_command_outputs_version() -> None:
@@ -110,3 +113,36 @@ def test_snapshot_command_writes_file(
     assert "Snapshot written to" in result.stdout
     written = list(out_dir.glob("*.jsonl"))
     assert len(written) == 1
+
+
+def test_llm_check_command_prints_model_tokens_and_quota(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_llm_check(_settings: object) -> tuple[LLMResponse, int]:
+        return (
+            LLMResponse(
+                text="OK",
+                usage=LLMUsage(prompt_tokens=9, completion_tokens=2),
+                model="demo/model:free",
+                latency=0.35,
+                cache_hit=False,
+            ),
+            49,
+        )
+
+    monkeypatch.setattr(cli_module, "_execute_llm_check", fake_llm_check)
+    result = runner.invoke(app, ["llm-check"])
+    assert result.exit_code == 0
+    assert "Model: demo/model:free" in result.stdout
+    assert "Tokens: prompt=9, completion=2, total=11" in result.stdout
+    assert "Remaining local quota: 49/50" in result.stdout
+
+
+def test_llm_check_command_handles_quota_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_llm_check(_settings: object) -> tuple[LLMResponse, int]:
+        raise QuotaExceeded("Daily LLM quota exceeded (50/50).")
+
+    monkeypatch.setattr(cli_module, "_execute_llm_check", fake_llm_check)
+    result = runner.invoke(app, ["llm-check"])
+    assert result.exit_code == 1
+    assert "Daily LLM quota exceeded" in result.output

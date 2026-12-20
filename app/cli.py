@@ -7,6 +7,7 @@ import typer
 
 from app import __version__
 from app.config import Settings, get_settings
+from app.db.llm_store import PostgresLLMStore
 from app.db.migrations import run_migrations
 from app.db.repository import PostgresIngestionStore
 from app.ingestion.exceptions import IngestionError
@@ -14,6 +15,9 @@ from app.ingestion.github_client import GitHubClient
 from app.ingestion.pypi_client import PyPIClient
 from app.ingestion.snapshot import export_snapshot
 from app.ingestion.sync import SyncLimits, SyncService, SyncSummary
+from app.llm.base import LLMResponse
+from app.llm.exceptions import LLMError
+from app.llm.openrouter import OpenRouterClient
 
 app = typer.Typer(
     name="repo-analyst",
@@ -133,3 +137,32 @@ def snapshot(
         raise typer.Exit(code=1) from exc
 
     typer.echo(f"Snapshot written to {output_path}")
+
+
+def _execute_llm_check(settings: Settings) -> tuple[LLMResponse, int]:
+    run_migrations(settings.database_url)
+    store = PostgresLLMStore(settings.database_url)
+    client = OpenRouterClient.from_settings(settings, store=store, cache_mode="off")
+    response = client.chat([{"role": "user", "content": "Reply with OK."}])
+    return response, client.remaining_quota()
+
+
+@app.command(name="llm-check")
+def llm_check() -> None:
+    """Make one live check against the configured OpenRouter model."""
+    settings = get_settings()
+    try:
+        response, remaining = _execute_llm_check(settings)
+    except (LLMError, psycopg.OperationalError) as exc:
+        typer.secho(f"Error: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(f"Model: {response.model}")
+    typer.echo(
+        f"Tokens: prompt={response.usage.prompt_tokens}, "
+        f"completion={response.usage.completion_tokens}, "
+        f"total={response.usage.total_tokens}"
+    )
+    typer.echo(f"Latency: {response.latency:.2f}s")
+    typer.echo(f"Remaining local quota: {remaining}/{settings.llm_daily_quota}")
+    typer.echo(f"Response: {response.text.strip()}")
