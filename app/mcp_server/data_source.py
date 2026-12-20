@@ -322,16 +322,15 @@ class EvidenceDataSource:
                     notes=notes,
                 )
 
-            tags_res = await github.list_tags(repo.owner, repo.name)
+            tag_names, _ = await github.list_tags(repo.owner, repo.name)
             releases_res = await github.list_releases(repo.owner, repo.name)
-            tag_names = [str(t["name"]) for t in tags_res.items if t.get("name")]
             release_tags = [str(r["tag_name"]) for r in releases_res.items if r.get("tag_name")]
             from_tag, to_tag = map_version_window(
+                pkg,
                 v_from,
                 v_to,
                 tag_names,
                 release_tags=release_tags,
-                package_name=pkg,
             )
 
         return ResolvedPackageData(
@@ -369,52 +368,64 @@ class EvidenceDataSource:
 
         # In db/snapshot mode, look for stored changelog files or compare file patches first.
         if self.mode in ("db", "snapshot"):
-            case, used = await self.get_case(pkg, v_from, v_to, repo_override=repo_override)
-            matching_changelogs = [
-                sec
-                for sec in case.changelog_sections
-                if sec.source_path.strip("/").lower() == clean_path.lower()
-            ]
-            if matching_changelogs:
-                combined = "\n\n".join(
-                    f"{sec.heading}\n{sec.body}".strip() for sec in matching_changelogs
+            local_case: IngestedCase | None
+            used: DataSourceMode
+            if self.mode == "snapshot":
+                local_case, used = await self.get_case(
+                    pkg, v_from, v_to, repo_override=repo_override
                 )
-                return FileAtTagData(
-                    package=pkg,
-                    version_window=window,
-                    ref=clean_ref,
-                    path=clean_path,
-                    url=matching_changelogs[0].url,
-                    content=sanitize_upstream_text(combined),
-                    source_mode_used=used,
-                    note="Returned stored changelog sections for this file from local evidence.",
-                )
+            else:
+                local_case = self._load_db_case(pkg, window)
+                used = "db"
 
-            if case.compare_result is not None:
-                for changed in case.compare_result.files:
-                    if changed.filename.strip("/").lower() == clean_path.lower():
-                        repo_owner = case.sync_state.repo_owner or ""
-                        repo_name = case.sync_state.repo_name or ""
-                        url = (
-                            f"https://github.com/{repo_owner}/{repo_name}/blob/{clean_ref}/{clean_path}"
-                            if repo_owner and repo_name
-                            else case.compare_result.url
-                        )
-                        patch_text = sanitize_upstream_text(changed.patch)
-                        if patch_text:
-                            return FileAtTagData(
-                                package=pkg,
-                                version_window=window,
-                                ref=clean_ref,
-                                path=clean_path,
-                                url=url,
-                                content=patch_text,
-                                source_mode_used=used,
-                                note=(
-                                    "Full file content is not cached locally; returned stored "
-                                    "compare patch from local evidence."
-                                ),
+            if local_case is not None:
+                matching_changelogs = [
+                    sec
+                    for sec in local_case.changelog_sections
+                    if sec.source_path.strip("/").lower() == clean_path.lower()
+                ]
+                if matching_changelogs:
+                    combined = "\n\n".join(
+                        f"{sec.heading}\n{sec.body}".strip() for sec in matching_changelogs
+                    )
+                    return FileAtTagData(
+                        package=pkg,
+                        version_window=window,
+                        ref=clean_ref,
+                        path=clean_path,
+                        url=matching_changelogs[0].url,
+                        content=sanitize_upstream_text(combined),
+                        source_mode_used=used,
+                        note=(
+                            "Returned stored changelog sections for this file from local evidence."
+                        ),
+                    )
+
+                if local_case.compare_result is not None:
+                    for changed in local_case.compare_result.files:
+                        if changed.filename.strip("/").lower() == clean_path.lower():
+                            repo_owner = local_case.sync_state.repo_owner or ""
+                            repo_name = local_case.sync_state.repo_name or ""
+                            url = (
+                                f"https://github.com/{repo_owner}/{repo_name}/blob/{clean_ref}/{clean_path}"
+                                if repo_owner and repo_name
+                                else local_case.compare_result.url
                             )
+                            patch_text = sanitize_upstream_text(changed.patch)
+                            if patch_text:
+                                return FileAtTagData(
+                                    package=pkg,
+                                    version_window=window,
+                                    ref=clean_ref,
+                                    path=clean_path,
+                                    url=url,
+                                    content=patch_text,
+                                    source_mode_used=used,
+                                    note=(
+                                        "Full file content is not cached locally; returned stored "
+                                        "compare patch from local evidence."
+                                    ),
+                                )
 
             if self.mode == "snapshot" or not self.allow_live_fallback:
                 raise MCPToolError(
