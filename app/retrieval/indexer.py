@@ -1,0 +1,131 @@
+from collections.abc import Sequence
+from pathlib import Path
+
+from pydantic import BaseModel
+
+from app.db.chunk_store import ChunkStore
+from app.ingestion.models import (
+    ChangelogSection,
+    CompareResult,
+    IngestedCase,
+    Issue,
+    PackageVersion,
+    PullRequest,
+    Release,
+    SyncState,
+)
+from app.ingestion.snapshot import load_snapshot
+from app.retrieval.chunker import Chunker, documents_from_ingested_case
+from app.retrieval.embedder import Embedder
+from app.retrieval.exceptions import RetrievalError
+
+
+class IndexSummary(BaseModel):
+    cases_indexed: int
+    documents_count: int
+    chunks_count: int
+    embedding_model: str
+    embedding_dim: int
+    chunker_name: str
+
+
+def load_case_from_snapshot(snapshot_path: Path) -> IngestedCase:
+    if not snapshot_path.is_file():
+        raise RetrievalError(f"Snapshot file not found: {snapshot_path}")
+
+    records = load_snapshot(snapshot_path)
+    sync_state: SyncState | None = None
+    versions: list[PackageVersion] = []
+    releases: list[Release] = []
+    changelog_sections: list[ChangelogSection] = []
+    compare_result: CompareResult | None = None
+    pull_requests: list[PullRequest] = []
+    issues: list[Issue] = []
+
+    for entry in records:
+        record_type = entry.get("record_type")
+        data = entry.get("data")
+        if not isinstance(data, dict):
+            continue
+        if record_type == "sync_state":
+            sync_state = SyncState.model_validate(data)
+        elif record_type == "version":
+            versions.append(PackageVersion.model_validate(data))
+        elif record_type == "release":
+            releases.append(Release.model_validate(data))
+        elif record_type == "changelog_section":
+            changelog_sections.append(ChangelogSection.model_validate(data))
+        elif record_type == "compare_result":
+            compare_result = CompareResult.model_validate(data)
+        elif record_type == "pull_request":
+            pull_requests.append(PullRequest.model_validate(data))
+        elif record_type == "issue":
+            issues.append(Issue.model_validate(data))
+
+    if sync_state is None:
+        raise RetrievalError(f"Snapshot file {snapshot_path} is missing a sync_state record.")
+
+    return IngestedCase(
+        sync_state=sync_state,
+        versions=versions,
+        releases=releases,
+        changelog_sections=changelog_sections,
+        compare_result=compare_result,
+        pull_requests=pull_requests,
+        issues=issues,
+    )
+
+
+class IndexService:
+    def __init__(
+        self,
+        *,
+        chunker: Chunker,
+        embedder: Embedder,
+        chunk_store: ChunkStore,
+        index_name: str = "default",
+    ) -> None:
+        self._chunker = chunker
+        self._embedder = embedder
+        self._chunk_store = chunk_store
+        self._index_name = index_name
+
+    def index_cases(
+        self,
+        cases: Sequence[IngestedCase],
+        *,
+        rebuild: bool = False,
+    ) -> IndexSummary:
+        if not cases:
+            raise RetrievalError(
+                "No ingested cases found to index. Run 'repo-analyst ingest' or pass --snapshot."
+            )
+
+        dim = self._embedder.dimension
+        self._chunk_store.ensure_index(
+            embedding_model=self._embedder.model_name,
+            embedding_dim=dim,
+            chunker_name=self._chunker.name,
+            rebuild=rebuild,
+            index_name=self._index_name,
+        )
+
+        docs = [doc for case in cases for doc in documents_from_ingested_case(case)]
+        chunks = self._chunker.chunk_many(docs)
+        if chunks:
+            embeddings = self._embedder.embed_texts([chunk.content for chunk in chunks])
+            self._chunk_store.upsert_chunks(
+                chunks,
+                embeddings,
+                embedding_model=self._embedder.model_name,
+                embedding_dim=dim,
+            )
+
+        return IndexSummary(
+            cases_indexed=len(cases),
+            documents_count=len(docs),
+            chunks_count=len(chunks),
+            embedding_model=self._embedder.model_name,
+            embedding_dim=dim,
+            chunker_name=self._chunker.name,
+        )

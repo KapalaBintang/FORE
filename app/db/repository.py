@@ -30,6 +30,7 @@ class IngestionStore(Protocol):
     def upsert_issues(self, issues: Sequence[Issue]) -> None: ...
     def upsert_sync_state(self, state: SyncState) -> None: ...
     def get_sync_state(self, package: str, version_window: str) -> SyncState | None: ...
+    def list_cases(self, package: str | None = None) -> list[tuple[str, str]]: ...
     def load_case_data(self, package: str, version_window: str) -> IngestedCase | None: ...
 
 
@@ -78,6 +79,12 @@ class InMemoryIngestionStore:
 
     def get_sync_state(self, package: str, version_window: str) -> SyncState | None:
         return self.sync_states.get((package, version_window))
+
+    def list_cases(self, package: str | None = None) -> list[tuple[str, str]]:
+        keys = [
+            (pkg, window) for (pkg, window) in self.sync_states if package is None or pkg == package
+        ]
+        return sorted(keys)
 
     def load_case_data(self, package: str, version_window: str) -> IngestedCase | None:
         state = self.get_sync_state(package, version_window)
@@ -424,6 +431,29 @@ class PostgresIngestionStore:
             )
             row = cur.fetchone()
         return SyncState.model_validate(row) if row is not None else None
+
+    def list_cases(self, package: str | None = None) -> list[tuple[str, str]]:
+        with self._connect() as conn, conn.cursor() as cur:
+            if package is not None:
+                cur.execute(
+                    """
+                    SELECT package, version_window
+                    FROM sync_state
+                    WHERE package = %s
+                    ORDER BY package, version_window
+                    """,
+                    (package,),
+                )
+            else:
+                cur.execute(
+                    """
+                    SELECT package, version_window
+                    FROM sync_state
+                    ORDER BY package, version_window
+                    """
+                )
+            rows = cur.fetchall()
+        return [(str(row["package"]), str(row["version_window"])) for row in rows]
 
     def load_case_data(self, package: str, version_window: str) -> IngestedCase | None:
         state = self.get_sync_state(package, version_window)

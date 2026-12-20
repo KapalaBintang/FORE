@@ -13,6 +13,8 @@ from app.ingestion.models import RepoRef, SyncState, TagMatch
 from app.ingestion.sync import SyncSummary
 from app.llm.base import LLMResponse, LLMUsage
 from app.llm.exceptions import QuotaExceeded
+from app.retrieval.exceptions import EmbeddingModelMismatchError
+from app.retrieval.indexer import IndexSummary
 
 runner = CliRunner()
 
@@ -25,6 +27,7 @@ def test_help_lists_commands() -> None:
     assert "ingest" in result.stdout
     assert "snapshot" in result.stdout
     assert "llm-check" in result.stdout
+    assert "index" in result.stdout
 
 
 def test_version_command_outputs_version() -> None:
@@ -146,3 +149,31 @@ def test_llm_check_command_handles_quota_error(monkeypatch: pytest.MonkeyPatch) 
     result = runner.invoke(app, ["llm-check"])
     assert result.exit_code == 1
     assert "Daily LLM quota exceeded" in result.output
+
+
+def test_index_command_prints_summary(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_index(*_args: object, **_kwargs: object) -> IndexSummary:
+        return IndexSummary(
+            cases_indexed=1,
+            documents_count=5,
+            chunks_count=12,
+            embedding_model="BAAI/bge-small-en-v1.5",
+            embedding_dim=384,
+            chunker_name="fixed_600_100",
+        )
+
+    monkeypatch.setattr(cli_module, "_execute_index", fake_index)
+    result = runner.invoke(app, ["index"])
+    assert result.exit_code == 0
+    assert "Indexed 12 chunks from 5 documents across 1 case(s)" in result.stdout
+    assert "BAAI/bge-small-en-v1.5 (dim=384)" in result.stdout
+
+
+def test_index_command_handles_model_mismatch_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_index(*_args: object, **_kwargs: object) -> IndexSummary:
+        raise EmbeddingModelMismatchError("Index model mismatch. Pass --rebuild.")
+
+    monkeypatch.setattr(cli_module, "_execute_index", fake_index)
+    result = runner.invoke(app, ["index"])
+    assert result.exit_code == 1
+    assert "Index model mismatch" in result.output
