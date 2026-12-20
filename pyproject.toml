@@ -11,6 +11,7 @@ dependencies = [
     "psycopg[binary]>=3.2",
     "pydantic>=2.10",
     "pydantic-settings>=2.7",
+    "pyyaml>=6.0",
     "sentence-transformers>=3.0",
     "torch>=2.5",
     "typer>=0.15",
