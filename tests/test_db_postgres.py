@@ -4,6 +4,7 @@ import psycopg
 import pytest
 
 from app.config import Settings
+from app.db.chunk_store import PostgresChunkStore
 from app.db.llm_store import LLMUsageRecord, PostgresLLMStore
 from app.db.migrations import run_migrations
 from app.db.repository import PostgresIngestionStore
@@ -19,6 +20,9 @@ from app.ingestion.models import (
     RepoRef,
     SyncState,
 )
+from app.retrieval.embedder import HashEmbedder
+from app.retrieval.exceptions import EmbeddingModelMismatchError
+from app.retrieval.models import Chunk
 
 
 def _postgres_url_or_skip() -> str:
@@ -189,4 +193,89 @@ def test_llm_store_quota_cache_and_usage_against_postgres() -> None:
             cur.execute("DELETE FROM llm_daily_quota WHERE utc_date = %s", (test_day,))
             cur.execute("DELETE FROM llm_cache WHERE cache_key = %s", (test_key,))
             cur.execute("DELETE FROM llm_usage WHERE model = %s", (test_model,))
+            conn.commit()
+
+
+def test_chunk_store_hnsw_search_and_model_mismatch_against_postgres() -> None:
+    url = _postgres_url_or_skip()
+    run_migrations(url)
+
+    store = PostgresChunkStore(url)
+    embedder = HashEmbedder(model_name="test/hash-8", dimension=8)
+    pkg = "__test_chunk_pkg__"
+    window = "1.0.0..2.0.0"
+
+    chunks = [
+        Chunk(
+            chunk_id="__test_chunk_1__",
+            package=pkg,
+            version_window=window,
+            source_type="changelog",
+            source_id="CHANGELOG.md#2.0.0",
+            url="https://github.com/org/demo/blob/v2.0.0/CHANGELOG.md",
+            normalized_url="https://github.com/org/demo/blob/v2.0.0/CHANGELOG.md",
+            content="Removed proxies argument from Client constructor.",
+            token_count=6,
+            chunk_index=0,
+        ),
+        Chunk(
+            chunk_id="__test_chunk_2__",
+            package=pkg,
+            version_window=window,
+            source_type="issue",
+            source_id="issue-42",
+            url="https://github.com/org/demo/issues/42",
+            normalized_url="https://github.com/org/demo/issues/42",
+            content="Documentation typo in quickstart README.",
+            token_count=5,
+            chunk_index=0,
+        ),
+    ]
+    embeddings = embedder.embed_texts([c.content for c in chunks])
+
+    try:
+        store.ensure_index(
+            embedding_model=embedder.model_name,
+            embedding_dim=embedder.dimension,
+            chunker_name="fixed_600_100",
+            rebuild=True,
+        )
+        # Idempotent upsert twice produces no duplicates.
+        store.upsert_chunks(
+            chunks,
+            embeddings,
+            embedding_model=embedder.model_name,
+            embedding_dim=embedder.dimension,
+        )
+        store.upsert_chunks(
+            chunks,
+            embeddings,
+            embedding_model=embedder.model_name,
+            embedding_dim=embedder.dimension,
+        )
+        assert store.count_chunks(package=pkg, version_window=window) == 2
+
+        q_vec = embedder.embed_query("Removed proxies argument from Client")
+        hits = store.search_vector(
+            q_vec,
+            embedding_model=embedder.model_name,
+            embedding_dim=embedder.dimension,
+            top_k=2,
+            package=pkg,
+            version_window=window,
+        )
+        assert len(hits) == 2
+        assert hits[0].chunk.chunk_id == "__test_chunk_1__"
+        assert hits[0].score >= hits[1].score
+
+        with pytest.raises(EmbeddingModelMismatchError):
+            store.search_vector(
+                q_vec,
+                embedding_model="different/model",
+                embedding_dim=embedder.dimension,
+            )
+    finally:
+        with psycopg.connect(url) as conn, conn.cursor() as cur:
+            cur.execute("DELETE FROM chunks WHERE package = %s", (pkg,))
+            cur.execute("DELETE FROM chunk_indexes WHERE index_name = 'default'")
             conn.commit()
