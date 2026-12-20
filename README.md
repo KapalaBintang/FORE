@@ -134,6 +134,8 @@ All tools are read-only.
 
 **Prerequisites:** Python 3.12, [`uv`](https://github.com/astral-sh/uv), Docker, a GitHub token (read-only scope), an OpenRouter API key.
 
+> **CPU-only embeddings:** `pyproject.toml` pins `torch` to the official CPU wheel index (`https://download.pytorch.org/whl/cpu`), so `uv sync` installs CPU-only PyTorch for `sentence-transformers` without CUDA downloads. To install manually outside `uv`, use `pip install torch --index-url https://download.pytorch.org/whl/cpu`.
+
 ```bash
 # 1. Clone and install
 git clone https://github.com/<your-username>/repo-analyst.git
