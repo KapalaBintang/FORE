@@ -23,5 +23,6 @@ evals/results/
 .vscode/
 
 # Local docs and prompts
-docs/
+docs/*
+!docs/mcp-tools.md
 prompts/
