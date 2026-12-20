@@ -4,7 +4,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.agent.context import estimate_tokens_conservative
-from app.mcp_server.data_source import DataSourceMode
+from app.mcp_server.data_source import DataSourceMode, RetrievalMode
 from app.mcp_server.errors import MCPToolError
 from app.mcp_server.models import (
     EvidenceItem,
@@ -17,11 +17,14 @@ from app.mcp_server.models import (
 )
 from app.mcp_server.security import sanitize_upstream_text, validate_repo_file_path
 from app.mcp_server.server import MCPServerContext, ToolSpec
+from app.retrieval.models import SourceType
 from app.retrieval.urls import normalize_url
 
 _MAX_RELEASE_BODY_TOKENS = 450
 _MAX_CHANGELOG_BODY_TOKENS = 600
 _MAX_PR_ISSUE_BODY_TOKENS = 320
+_MAX_CHUNK_CONTENT_TOKENS = 350
+_MAX_RETRIEVAL_FETCH = 100
 _DIFF_CHUNK_LINES = 40
 
 
@@ -1224,13 +1227,154 @@ def _make_search_issues_spec(context: MCPServerContext) -> ToolSpec:
     )
 
 
+class SearchCodeContextInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    package: str = Field(description="Bare PyPI package name.")
+    from_version: str = Field(description="Start version of the upgrade window.")
+    to_version: str = Field(description="Target version of the upgrade window.")
+    query: str = Field(
+        min_length=1,
+        description="Natural-language or symbol query (e.g. 'Client proxies removed').",
+    )
+    source_types: list[SourceType] | None = Field(
+        default=None,
+        description=(
+            "Optional filter restricting chunk source types "
+            "(release, changelog, compare, pr, issue)."
+        ),
+    )
+    limit: int = Field(
+        default=8,
+        ge=1,
+        le=30,
+        description="Maximum number of ranked context chunks to return per page.",
+    )
+    cursor: str | None = Field(
+        default=None,
+        description="Opaque pagination cursor returned in next_cursor from a previous call.",
+    )
+
+
+class ContextChunkEvidenceItem(EvidenceItem):
+    source_type: Literal["chunk"] = "chunk"
+    chunk_id: str
+    origin_source_type: SourceType
+    title: str | None = None
+    score: float
+    content: str
+
+
+class SearchCodeContextOutput(BaseModel):
+    ok: Literal[True] = True
+    package: str
+    version_window: str
+    retrieval_mode: RetrievalMode
+    index_name: str
+    items: list[ContextChunkEvidenceItem] = Field(default_factory=list)
+    total_items: int = Field(default=0, ge=0)
+    truncated: bool = False
+    next_cursor: str | None = None
+    next_page_hint: str | None = None
+    estimated_tokens: int = Field(default=0, ge=0)
+
+
+SEARCH_CODE_CONTEXT_DESCRIPTION = (
+    "Run retrieval-backed search (default: hybrid vector + Postgres simple FTS with RRF, "
+    "optionally reranked) over indexed evidence chunks filtered strictly to a package and "
+    "version window.\n"
+    "When to use: Use when searching across releases, changelogs, compares, PRs, and issues "
+    "for a specific symbol, error message, deprecation, or behavioral topic.\n"
+    "When NOT to use: Do not use this to resolve package metadata or tag mappings (use "
+    "resolve_package), to list every changed file between tags (use compare_versions), or to "
+    "read an exact source file at a tag (use get_file_at_tag).\n"
+    "Output fields: retrieval_mode, index_name, paginated items (each with evidence_id, "
+    "source_type='chunk', origin_source_type, normalized url, snippet, untrusted=true, chunk_id, "
+    "score, bounded content), total_items, truncated, next_cursor, and next_page_hint."
+)
+
+
+def _clip_chunk_item(
+    item: ContextChunkEvidenceItem,
+    budget_tokens: int,
+) -> ContextChunkEvidenceItem:
+    content_budget = max(40, budget_tokens - 120)
+    clipped, _ = clip_text_to_tokens(item.content, content_budget)
+    return item.model_copy(update={"content": clipped})
+
+
+def _make_search_code_context_spec(context: MCPServerContext) -> ToolSpec:
+    async def _handler(raw: BaseModel) -> SearchCodeContextOutput:
+        assert isinstance(raw, SearchCodeContextInput)
+        offset = decode_cursor(raw.cursor)
+        fetch_k = min(_MAX_RETRIEVAL_FETCH, max(offset + raw.limit + 1, 20))
+
+        hits = context.data_source.search_code_context(
+            raw.query,
+            package=raw.package,
+            from_version=raw.from_version,
+            to_version=raw.to_version,
+            top_k=fetch_k,
+            source_types=raw.source_types,
+        )
+        window = f"{raw.from_version.strip()}..{raw.to_version.strip()}"
+
+        items: list[ContextChunkEvidenceItem] = []
+        for hit in hits:
+            chunk = hit.chunk
+            norm_url = normalize_url(chunk.url)
+            clean_content, _ = clip_text_to_tokens(chunk.content, _MAX_CHUNK_CONTENT_TOKENS)
+            items.append(
+                ContextChunkEvidenceItem(
+                    evidence_id=make_evidence_id("chunk", norm_url, window),
+                    url=norm_url,
+                    snippet=make_snippet(chunk.content),
+                    untrusted=True,
+                    chunk_id=chunk.chunk_id,
+                    origin_source_type=chunk.source_type,
+                    title=sanitize_upstream_text(chunk.title) if chunk.title else None,
+                    score=round(float(hit.score), 6),
+                    content=clean_content,
+                )
+            )
+
+        selected, truncated, next_cursor, next_hint, _ = pack_bounded_items(
+            items,
+            limit=raw.limit,
+            offset=offset,
+            max_tokens=context.max_response_tokens,
+            clip_oversized_first=_clip_chunk_item,
+        )
+        out = SearchCodeContextOutput(
+            package=raw.package.strip(),
+            version_window=window,
+            retrieval_mode=context.data_source.retrieval_mode,
+            index_name=context.data_source.index_name,
+            items=selected,
+            total_items=len(items),
+            truncated=truncated,
+            next_cursor=next_cursor,
+            next_page_hint=next_hint,
+        )
+        out.estimated_tokens = estimate_tokens_conservative(out.model_dump_json())
+        return out
+
+    return ToolSpec(
+        name="search_code_context",
+        description=SEARCH_CODE_CONTEXT_DESCRIPTION,
+        input_model=SearchCodeContextInput,
+        handler=_handler,
+    )
+
+
 def build_all_tools(context: MCPServerContext) -> list[ToolSpec]:
     return [
         _make_resolve_package_spec(context),
         _make_list_releases_spec(context),
         _make_get_changelog_section_spec(context),
         _make_compare_versions_spec(context),
-        _make_get_file_at_tag_spec(context),
         _make_search_prs_spec(context),
         _make_search_issues_spec(context),
+        _make_search_code_context_spec(context),
+        _make_get_file_at_tag_spec(context),
     ]

@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 from mcp.client import Client
 
+from app.db.chunk_store import InMemoryChunkStore
 from app.db.repository import InMemoryIngestionStore
 from app.ingestion.models import (
     ChangedFile,
@@ -22,6 +23,9 @@ from app.ingestion.snapshot import export_snapshot
 from app.mcp_server.data_source import EvidenceDataSource
 from app.mcp_server.models import make_evidence_id
 from app.mcp_server.server import MCPServerContext, create_mcp_server
+from app.retrieval.chunker import FixedSizeChunker
+from app.retrieval.embedder import HashEmbedder
+from app.retrieval.indexer import IndexService
 
 
 def make_fixture_case() -> IngestedCase:
@@ -473,3 +477,83 @@ async def test_search_prs_and_search_issues_filtering_and_post_release_cutoff() 
         )
         fdata = json.loads(filtered.content[0].text)
         assert [it["number"] for it in fdata["items"]] == [3401]
+
+
+@pytest.mark.asyncio
+async def test_search_code_context_uses_hybrid_retriever_and_filters_by_package_window() -> None:
+    httpx_case = make_fixture_case()
+    other_case = IngestedCase(
+        sync_state=SyncState(
+            package="otherpkg",
+            from_version="1.0.0",
+            to_version="2.0.0",
+            version_window="1.0.0..2.0.0",
+            status="complete",
+            synced_at=datetime(2026, 2, 1, tzinfo=UTC),
+        ),
+        releases=[
+            Release(
+                package="otherpkg",
+                version_window="1.0.0..2.0.0",
+                tag_name="2.0.0",
+                body="otherpkg also mentions proxies removed in 2.0.0",
+                url="https://github.com/org/otherpkg/releases/tag/2.0.0",
+            )
+        ],
+    )
+
+    chunk_store = InMemoryChunkStore()
+    embedder = HashEmbedder(dimension=16)
+    IndexService(
+        chunker=FixedSizeChunker(chunk_size=120, chunk_overlap=20),
+        embedder=embedder,
+        chunk_store=chunk_store,
+        index_name="exp_hybrid",
+    ).index_cases([httpx_case, other_case], rebuild=True)
+
+    ds = EvidenceDataSource(
+        mode="db",
+        ingestion_store=populate_memory_store(httpx_case),
+        chunk_store=chunk_store,
+        retrieval_mode="hybrid",
+        index_name="exp_hybrid",
+        embedder=embedder,
+    )
+    server = create_mcp_server(MCPServerContext(data_source=ds, max_response_tokens=2000))
+
+    async with Client(server) as session:
+        res = await session.call_tool(
+            "search_code_context",
+            {
+                "package": "httpx",
+                "from_version": "0.27.0",
+                "to_version": "0.28.0",
+                "query": "proxies argument removed",
+                "limit": 3,
+            },
+        )
+        assert res.is_error is False
+        data = json.loads(res.content[0].text)
+        assert data["retrieval_mode"] == "hybrid"
+        assert data["index_name"] == "exp_hybrid"
+        assert len(data["items"]) >= 1
+        assert all("otherpkg" not in item["url"] for item in data["items"])
+        assert all(
+            item["source_type"] == "chunk" and item["untrusted"] is True for item in data["items"]
+        )
+
+        # Restricting source_types=['pr'] returns only PR chunks
+        pr_only = await session.call_tool(
+            "search_code_context",
+            {
+                "package": "httpx",
+                "from_version": "0.27.0",
+                "to_version": "0.28.0",
+                "query": "proxies",
+                "source_types": ["pr"],
+                "limit": 5,
+            },
+        )
+        pr_data = json.loads(pr_only.content[0].text)
+        assert len(pr_data["items"]) >= 1
+        assert all(item["origin_source_type"] == "pr" for item in pr_data["items"])
