@@ -398,3 +398,78 @@ async def test_changelog_compare_and_file_at_tag_in_snapshot_mode(tmp_path: Path
         assert fdata["end_line"] == 2
         assert fdata["truncated"] is True
         assert fdata["next_cursor"] is not None
+
+
+@pytest.mark.asyncio
+async def test_search_prs_and_search_issues_filtering_and_post_release_cutoff() -> None:
+    case = make_fixture_case()
+    # Add a pre-release issue that must be excluded by default after_release_only=True.
+    case.issues.append(
+        Issue(
+            package="httpx",
+            version_window="0.27.0..0.28.0",
+            number=3200,
+            title="Old issue before 0.28.0 release",
+            body="Filed before target release shipped.",
+            url="https://github.com/encode/httpx/issues/3200",
+            state="closed",
+            created_at=datetime(2024, 10, 1, tzinfo=UTC),
+            labels=["bug"],
+            comments=5,
+        )
+    )
+    store = populate_memory_store(case)
+    ds = EvidenceDataSource(mode="db", ingestion_store=store)
+    server = create_mcp_server(MCPServerContext(data_source=ds, max_response_tokens=2000))
+
+    async with Client(server) as session:
+        pr_res = await session.call_tool(
+            "search_prs",
+            {
+                "package": "httpx",
+                "from_version": "0.27.0",
+                "to_version": "0.28.0",
+                "query": "proxies",
+                "label": "breaking",
+            },
+        )
+        assert pr_res.is_error is False
+        pr_data = json.loads(pr_res.content[0].text)
+        assert pr_data["total_items"] == 1
+        assert pr_data["items"][0]["number"] == 3301
+        assert pr_data["items"][0]["source_type"] == "pr"
+        assert pr_data["items"][0]["untrusted"] is True
+
+        issue_res = await session.call_tool(
+            "search_issues",
+            {
+                "package": "httpx",
+                "from_version": "0.27.0",
+                "to_version": "0.28.0",
+            },
+        )
+        assert issue_res.is_error is False
+        issue_data = json.loads(issue_res.content[0].text)
+        numbers = [it["number"] for it in issue_data["items"]]
+        assert numbers == [
+            3401,
+            3405,
+        ]  # #3200 excluded by release_cutoff, #3401 first (14 comments)
+        assert issue_data["release_cutoff"] is not None
+        assert all(
+            it["source_type"] == "issue" and it["untrusted"] is True for it in issue_data["items"]
+        )
+
+        # Query + state filter
+        filtered = await session.call_tool(
+            "search_issues",
+            {
+                "package": "httpx",
+                "from_version": "0.27.0",
+                "to_version": "0.28.0",
+                "query": "proxies",
+                "state": "closed",
+            },
+        )
+        fdata = json.loads(filtered.content[0].text)
+        assert [it["number"] for it in fdata["items"]] == [3401]

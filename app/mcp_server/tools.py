@@ -21,6 +21,7 @@ from app.retrieval.urls import normalize_url
 
 _MAX_RELEASE_BODY_TOKENS = 450
 _MAX_CHANGELOG_BODY_TOKENS = 600
+_MAX_PR_ISSUE_BODY_TOKENS = 320
 _DIFF_CHUNK_LINES = 40
 
 
@@ -893,6 +894,336 @@ def _make_get_file_at_tag_spec(context: MCPServerContext) -> ToolSpec:
     )
 
 
+class SearchPRsInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    package: str = Field(description="Bare PyPI package name.")
+    from_version: str = Field(description="Start version of the upgrade window.")
+    to_version: str = Field(description="Target version of the upgrade window.")
+    query: str | None = Field(
+        default=None,
+        description="Optional keyword filter matched against PR title, body, and labels.",
+    )
+    label: str | None = Field(
+        default=None,
+        description="Optional case-insensitive GitHub label filter (e.g. 'breaking').",
+    )
+    repo_override: str | None = Field(
+        default=None,
+        description="Optional bare GitHub 'owner/repo' slug for live mode.",
+    )
+    limit: int = Field(
+        default=10,
+        ge=1,
+        le=50,
+        description="Maximum number of merged PR items to return per page.",
+    )
+    cursor: str | None = Field(
+        default=None,
+        description="Opaque pagination cursor returned in next_cursor from a previous call.",
+    )
+
+
+class PREvidenceItem(EvidenceItem):
+    source_type: Literal["pr"] = "pr"
+    number: int
+    title: str
+    body: str = ""
+    merged_at: datetime | None = None
+    labels: list[str] = Field(default_factory=list)
+    author: str | None = None
+
+
+class SearchPRsOutput(BaseModel):
+    ok: Literal[True] = True
+    package: str
+    version_window: str
+    source_mode: DataSourceMode
+    items: list[PREvidenceItem] = Field(default_factory=list)
+    total_items: int = Field(default=0, ge=0)
+    truncated: bool = False
+    next_cursor: str | None = None
+    next_page_hint: str | None = None
+    estimated_tokens: int = Field(default=0, ge=0)
+
+
+class SearchIssuesInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    package: str = Field(description="Bare PyPI package name.")
+    from_version: str = Field(description="Start version of the upgrade window.")
+    to_version: str = Field(description="Target version of the upgrade window.")
+    query: str | None = Field(
+        default=None,
+        description="Optional keyword filter matched against issue title, body, and labels.",
+    )
+    label: str | None = Field(
+        default=None,
+        description="Optional case-insensitive GitHub label filter (e.g. 'regression').",
+    )
+    state: Literal["all", "open", "closed"] = Field(
+        default="all",
+        description="Filter issues by GitHub state ('all', 'open', or 'closed').",
+    )
+    since: datetime | None = Field(
+        default=None,
+        description="Optional ISO-8601 UTC timestamp cutoff for issue creation time.",
+    )
+    after_release_only: bool = Field(
+        default=True,
+        description=(
+            "When true and 'since' is omitted, return only issues created on or after the "
+            "target release date (if known) to surface post-release regressions."
+        ),
+    )
+    repo_override: str | None = Field(
+        default=None,
+        description="Optional bare GitHub 'owner/repo' slug for live mode.",
+    )
+    limit: int = Field(
+        default=10,
+        ge=1,
+        le=50,
+        description="Maximum number of issue items to return per page.",
+    )
+    cursor: str | None = Field(
+        default=None,
+        description="Opaque pagination cursor returned in next_cursor from a previous call.",
+    )
+
+
+class IssueEvidenceItem(EvidenceItem):
+    source_type: Literal["issue"] = "issue"
+    number: int
+    title: str
+    body: str = ""
+    state: str
+    created_at: datetime | None = None
+    labels: list[str] = Field(default_factory=list)
+    comments: int = 0
+
+
+class SearchIssuesOutput(BaseModel):
+    ok: Literal[True] = True
+    package: str
+    version_window: str
+    source_mode: DataSourceMode
+    release_cutoff: datetime | None = None
+    items: list[IssueEvidenceItem] = Field(default_factory=list)
+    total_items: int = Field(default=0, ge=0)
+    truncated: bool = False
+    next_cursor: str | None = None
+    next_page_hint: str | None = None
+    estimated_tokens: int = Field(default=0, ge=0)
+
+
+SEARCH_PRS_DESCRIPTION = (
+    "Search merged GitHub pull requests within a package upgrade window by optional keywords or "
+    "labels.\n"
+    "When to use: Use to uncover breaking changes, deprecations, or behavioral changes merged "
+    "between from_version and to_version that may be missing from the changelog.\n"
+    "When NOT to use: Do not use this for post-release user bug reports (use search_issues), "
+    "official release notes (use list_releases), or semantic search across all sources (use "
+    "search_code_context).\n"
+    "Output fields: paginated items (each with evidence_id, source_type='pr', normalized url, "
+    "snippet, untrusted=true, number, title, bounded body, merged_at, labels), total_items, "
+    "truncated, next_cursor, and next_page_hint."
+)
+
+SEARCH_ISSUES_DESCRIPTION = (
+    "Search GitHub issues opened after the target release to detect post-release regressions "
+    "and upgrade breakage reported by users.\n"
+    "When to use: Use to check for regressions, runtime errors, or compatibility issues reported "
+    "after to_version shipped.\n"
+    "When NOT to use: Do not use this to inspect merged code changes before the release (use "
+    "search_prs or compare_versions) or official release notes (use list_releases).\n"
+    "Output fields: release_cutoff, paginated items (each with evidence_id, source_type='issue', "
+    "normalized url, snippet, untrusted=true, number, title, bounded body, state, created_at, "
+    "labels, comments), total_items, truncated, next_cursor, and next_page_hint."
+)
+
+
+def _keyword_match_score(query: str | None, text: str) -> int:
+    if not query or not query.strip():
+        return 1
+    terms = [t.lower() for t in query.split() if t.strip()]
+    if not terms:
+        return 1
+    haystack = text.lower()
+    return sum(1 for term in terms if term in haystack)
+
+
+def _clip_pr_item(item: PREvidenceItem, budget_tokens: int) -> PREvidenceItem:
+    body_budget = max(40, budget_tokens - 120)
+    clipped, _ = clip_text_to_tokens(item.body, body_budget)
+    return item.model_copy(update={"body": clipped})
+
+
+def _clip_issue_item(item: IssueEvidenceItem, budget_tokens: int) -> IssueEvidenceItem:
+    body_budget = max(40, budget_tokens - 120)
+    clipped, _ = clip_text_to_tokens(item.body, body_budget)
+    return item.model_copy(update={"body": clipped})
+
+
+def _make_search_prs_spec(context: MCPServerContext) -> ToolSpec:
+    async def _handler(raw: BaseModel) -> SearchPRsOutput:
+        assert isinstance(raw, SearchPRsInput)
+        offset = decode_cursor(raw.cursor)
+        label_filter = raw.label.strip().lower() if raw.label else None
+
+        case, used = await context.data_source.get_case(
+            raw.package,
+            raw.from_version,
+            raw.to_version,
+            repo_override=raw.repo_override,
+        )
+        window = case.sync_state.version_window
+
+        scored: list[tuple[int, float, int, PREvidenceItem]] = []
+        for pr in case.pull_requests:
+            if label_filter and label_filter not in {lb.lower() for lb in pr.labels}:
+                continue
+            combined = f"{pr.title} {pr.body} {' '.join(pr.labels)}"
+            match_score = _keyword_match_score(raw.query, combined)
+            if match_score == 0:
+                continue
+            norm_url = normalize_url(pr.url)
+            clean_body, _ = clip_text_to_tokens(pr.body, _MAX_PR_ISSUE_BODY_TOKENS)
+            item = PREvidenceItem(
+                evidence_id=make_evidence_id("pr", norm_url, window),
+                url=norm_url,
+                snippet=make_snippet(f"PR #{pr.number}: {pr.title} {pr.body}"),
+                untrusted=True,
+                number=pr.number,
+                title=sanitize_upstream_text(pr.title),
+                body=clean_body,
+                merged_at=pr.merged_at,
+                labels=[sanitize_upstream_text(lb) for lb in pr.labels],
+                author=sanitize_upstream_text(pr.author) if pr.author else None,
+            )
+            ts = pr.merged_at.timestamp() if pr.merged_at else 0.0
+            scored.append((match_score, ts, pr.number, item))
+
+        scored.sort(key=lambda row: (-row[0], -row[1], -row[2]))
+        ordered_items = [row[3] for row in scored]
+
+        selected, truncated, next_cursor, next_hint, _ = pack_bounded_items(
+            ordered_items,
+            limit=raw.limit,
+            offset=offset,
+            max_tokens=context.max_response_tokens,
+            clip_oversized_first=_clip_pr_item,
+        )
+        out = SearchPRsOutput(
+            package=case.sync_state.package,
+            version_window=window,
+            source_mode=used,
+            items=selected,
+            total_items=len(ordered_items),
+            truncated=truncated,
+            next_cursor=next_cursor,
+            next_page_hint=next_hint,
+        )
+        out.estimated_tokens = estimate_tokens_conservative(out.model_dump_json())
+        return out
+
+    return ToolSpec(
+        name="search_prs",
+        description=SEARCH_PRS_DESCRIPTION,
+        input_model=SearchPRsInput,
+        handler=_handler,
+    )
+
+
+def _make_search_issues_spec(context: MCPServerContext) -> ToolSpec:
+    async def _handler(raw: BaseModel) -> SearchIssuesOutput:
+        assert isinstance(raw, SearchIssuesInput)
+        offset = decode_cursor(raw.cursor)
+        label_filter = raw.label.strip().lower() if raw.label else None
+
+        case, used = await context.data_source.get_case(
+            raw.package,
+            raw.from_version,
+            raw.to_version,
+            repo_override=raw.repo_override,
+        )
+        window = case.sync_state.version_window
+
+        cutoff = raw.since
+        if cutoff is None and raw.after_release_only:
+            to_tag = case.sync_state.to_tag
+            for rel in case.releases:
+                if to_tag and rel.tag_name == to_tag and rel.published_at is not None:
+                    cutoff = rel.published_at
+                    break
+            if cutoff is None:
+                for ver in case.versions:
+                    if ver.version == case.sync_state.to_version and ver.upload_time is not None:
+                        cutoff = ver.upload_time
+                        break
+
+        scored: list[tuple[int, int, float, int, IssueEvidenceItem]] = []
+        for issue in case.issues:
+            if raw.state != "all" and issue.state.lower() != raw.state:
+                continue
+            if label_filter and label_filter not in {lb.lower() for lb in issue.labels}:
+                continue
+            if cutoff is not None and issue.created_at is not None and issue.created_at < cutoff:
+                continue
+            combined = f"{issue.title} {issue.body} {' '.join(issue.labels)}"
+            match_score = _keyword_match_score(raw.query, combined)
+            if match_score == 0:
+                continue
+            norm_url = normalize_url(issue.url)
+            clean_body, _ = clip_text_to_tokens(issue.body, _MAX_PR_ISSUE_BODY_TOKENS)
+            item = IssueEvidenceItem(
+                evidence_id=make_evidence_id("issue", norm_url, window),
+                url=norm_url,
+                snippet=make_snippet(f"Issue #{issue.number}: {issue.title} {issue.body}"),
+                untrusted=True,
+                number=issue.number,
+                title=sanitize_upstream_text(issue.title),
+                body=clean_body,
+                state=issue.state,
+                created_at=issue.created_at,
+                labels=[sanitize_upstream_text(lb) for lb in issue.labels],
+                comments=issue.comments,
+            )
+            ts = issue.created_at.timestamp() if issue.created_at else 0.0
+            scored.append((match_score, issue.comments, ts, issue.number, item))
+
+        scored.sort(key=lambda row: (-row[0], -row[1], -row[2], -row[3]))
+        ordered_items = [row[4] for row in scored]
+
+        selected, truncated, next_cursor, next_hint, _ = pack_bounded_items(
+            ordered_items,
+            limit=raw.limit,
+            offset=offset,
+            max_tokens=context.max_response_tokens,
+            clip_oversized_first=_clip_issue_item,
+        )
+        out = SearchIssuesOutput(
+            package=case.sync_state.package,
+            version_window=window,
+            source_mode=used,
+            release_cutoff=cutoff,
+            items=selected,
+            total_items=len(ordered_items),
+            truncated=truncated,
+            next_cursor=next_cursor,
+            next_page_hint=next_hint,
+        )
+        out.estimated_tokens = estimate_tokens_conservative(out.model_dump_json())
+        return out
+
+    return ToolSpec(
+        name="search_issues",
+        description=SEARCH_ISSUES_DESCRIPTION,
+        input_model=SearchIssuesInput,
+        handler=_handler,
+    )
+
+
 def build_all_tools(context: MCPServerContext) -> list[ToolSpec]:
     return [
         _make_resolve_package_spec(context),
@@ -900,4 +1231,6 @@ def build_all_tools(context: MCPServerContext) -> list[ToolSpec]:
         _make_get_changelog_section_spec(context),
         _make_compare_versions_spec(context),
         _make_get_file_at_tag_spec(context),
+        _make_search_prs_spec(context),
+        _make_search_issues_spec(context),
     ]
