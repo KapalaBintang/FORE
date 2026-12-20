@@ -1,19 +1,112 @@
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
 from typer.testing import CliRunner
 
 from app import __version__
+from app import cli as cli_module
 from app.cli import app
+from app.db.repository import InMemoryIngestionStore
+from app.ingestion.exceptions import PackageNotFoundError
+from app.ingestion.models import RepoRef, SyncState, TagMatch
+from app.ingestion.sync import SyncSummary
 
 runner = CliRunner()
 
 
-def test_help_lists_version_command() -> None:
+def test_help_lists_commands() -> None:
     result = runner.invoke(app, ["--help"])
     assert result.exit_code == 0
     assert "repo-analyst" in result.stdout
     assert "version" in result.stdout
+    assert "ingest" in result.stdout
+    assert "snapshot" in result.stdout
 
 
 def test_version_command_outputs_version() -> None:
     result = runner.invoke(app, ["version"])
     assert result.exit_code == 0
     assert result.stdout.strip() == f"repo-analyst {__version__}"
+
+
+def test_ingest_command_prints_summary(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def fake_execute(*_args: object, **_kwargs: object) -> SyncSummary:
+        return SyncSummary(
+            package="httpx",
+            from_version="0.27.0",
+            to_version="0.28.0",
+            version_window="0.27.0..0.28.0",
+            repo=RepoRef(
+                owner="encode",
+                name="httpx",
+                source="project_urls",
+                url="https://github.com/encode/httpx",
+            ),
+            from_tag=TagMatch(
+                version="0.27.0",
+                tag="0.27.0",
+                matched=True,
+                confidence="high",
+                strategy="exact",
+            ),
+            to_tag=TagMatch(
+                version="0.28.0",
+                tag="0.28.0",
+                matched=True,
+                confidence="high",
+                strategy="exact",
+            ),
+            status="complete",
+            releases_count=1,
+            changelog_sections_count=1,
+            commits_count=5,
+            files_count=3,
+            prs_count=2,
+            issues_count=1,
+            not_modified_hits=0,
+        )
+
+    monkeypatch.setattr(cli_module, "_execute_ingest", fake_execute)
+    result = runner.invoke(app, ["ingest", "httpx", "--from", "0.27.0", "--to", "0.28.0"])
+    assert result.exit_code == 0
+    assert "Ingested httpx 0.27.0..0.28.0 (encode/httpx) [complete]" in result.stdout
+    assert "2 PRs, 1 issues" in result.stdout
+
+
+def test_ingest_command_handles_ingestion_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def fake_execute(*_args: object, **_kwargs: object) -> SyncSummary:
+        raise PackageNotFoundError("Package 'missing' was not found on PyPI.")
+
+    monkeypatch.setattr(cli_module, "_execute_ingest", fake_execute)
+    result = runner.invoke(app, ["ingest", "missing", "--from", "1.0.0", "--to", "2.0.0"])
+    assert result.exit_code == 1
+    assert "Package 'missing' was not found on PyPI." in result.output
+
+
+def test_snapshot_command_writes_file(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    store = InMemoryIngestionStore()
+    store.upsert_sync_state(
+        SyncState(
+            package="demo",
+            from_version="1.0.0",
+            to_version="2.0.0",
+            version_window="1.0.0..2.0.0",
+            status="complete",
+            synced_at=datetime(2026, 2, 1, tzinfo=UTC),
+        )
+    )
+    monkeypatch.setattr(cli_module, "PostgresIngestionStore", lambda _url: store)
+
+    out_dir = tmp_path / "snap"
+    result = runner.invoke(
+        app,
+        ["snapshot", "demo", "--from", "1.0.0", "--to", "2.0.0", "--out", str(out_dir)],
+    )
+    assert result.exit_code == 0
+    assert "Snapshot written to" in result.stdout
+    written = list(out_dir.glob("*.jsonl"))
+    assert len(written) == 1
