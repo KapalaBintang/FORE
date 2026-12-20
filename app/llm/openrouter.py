@@ -1,0 +1,345 @@
+import json
+import re
+import time
+from collections.abc import Callable, Sequence
+from typing import Any
+
+import httpx
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_openai import ChatOpenAI
+from pydantic import BaseModel, SecretStr, ValidationError
+
+from app.config import Settings
+from app.db.llm_store import InMemoryLLMStore, LLMStore, LLMUsageRecord
+from app.llm.base import ChatMessage, LLMResponse, LLMUsage, ToolCall, normalize_messages
+from app.llm.cache import CacheMode, LLMResponseCache, build_cache_key
+from app.llm.exceptions import LLMConfigError, StructuredOutputError
+from app.llm.quota import DailyQuotaGuard, RPMLimiter
+
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+AUTO_ROUTER_MODEL_ID = "openrouter/free"
+_CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*(.*?)\s*```$", re.DOTALL | re.IGNORECASE)
+
+
+def validate_model_id(model: str | None, *, allow_paid_models: bool = False) -> str:
+    cleaned = (model or "").strip()
+    if not cleaned:
+        raise LLMConfigError(
+            "OPENROUTER_MODEL is not set. Pick a free model with "
+            "'uv run python scripts/list_free_models.py'."
+        )
+    if cleaned == AUTO_ROUTER_MODEL_ID:
+        raise LLMConfigError(
+            "Refusing 'openrouter/free' auto-router because the underlying model changes "
+            "between requests. Pin an explicit ':free' model id."
+        )
+    if not allow_paid_models and not cleaned.endswith(":free"):
+        raise LLMConfigError(
+            f"Model {cleaned!r} does not end in ':free'. "
+            "Set ALLOW_PAID_MODELS=true to allow paid models."
+        )
+    return cleaned
+
+
+def _to_langchain_messages(
+    messages: Sequence[ChatMessage],
+    response_schema: type[BaseModel] | None,
+) -> list[BaseMessage]:
+    converted: list[BaseMessage] = []
+    if response_schema is not None:
+        schema_json = json.dumps(response_schema.model_json_schema(), sort_keys=True)
+        converted.append(
+            SystemMessage(
+                content=(
+                    "Return ONLY valid JSON matching this JSON schema with no extra prose:\n"
+                    f"{schema_json}"
+                )
+            )
+        )
+
+    for msg in messages:
+        if msg.role == "system":
+            converted.append(SystemMessage(content=msg.content))
+        elif msg.role == "user":
+            converted.append(HumanMessage(content=msg.content))
+        elif msg.role == "assistant":
+            converted.append(AIMessage(content=msg.content))
+        elif msg.role == "tool":
+            converted.append(
+                ToolMessage(
+                    content=msg.content,
+                    tool_call_id=msg.tool_call_id or "",
+                    name=msg.name,
+                )
+            )
+    return converted
+
+
+def _extract_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+        return "".join(parts)
+    return str(content)
+
+
+def _extract_usage(ai_message: AIMessage) -> LLMUsage:
+    usage_meta = getattr(ai_message, "usage_metadata", None)
+    if isinstance(usage_meta, dict):
+        return LLMUsage(
+            prompt_tokens=int(usage_meta.get("input_tokens") or 0),
+            completion_tokens=int(usage_meta.get("output_tokens") or 0),
+        )
+    token_usage = (ai_message.response_metadata or {}).get("token_usage") or {}
+    return LLMUsage(
+        prompt_tokens=int(token_usage.get("prompt_tokens") or 0),
+        completion_tokens=int(token_usage.get("completion_tokens") or 0),
+    )
+
+
+def _extract_tool_calls(ai_message: AIMessage) -> list[ToolCall]:
+    raw_calls = getattr(ai_message, "tool_calls", None) or []
+    calls: list[ToolCall] = []
+    for call in raw_calls:
+        if isinstance(call, dict):
+            calls.append(
+                ToolCall(
+                    id=str(call.get("id") or ""),
+                    name=str(call.get("name") or ""),
+                    args=dict(call.get("args") or {}),
+                )
+            )
+    return calls
+
+
+def _parse_structured_output(text: str, schema: type[BaseModel]) -> BaseModel:
+    cleaned = text.strip()
+    fence_match = _CODE_FENCE_RE.match(cleaned)
+    if fence_match:
+        cleaned = fence_match.group(1).strip()
+    data = json.loads(cleaned)
+    return schema.model_validate(data)
+
+
+class OpenRouterClient:
+    def __init__(
+        self,
+        *,
+        api_key: str | None,
+        model: str | None,
+        fallback_models: Sequence[str] = (),
+        allow_paid_models: bool = False,
+        store: LLMStore | None = None,
+        daily_quota: int = 50,
+        rpm_limit: int = 20,
+        cache_mode: CacheMode = "readwrite",
+        timeout: float = 60.0,
+        http_client: httpx.Client | None = None,
+        quota_guard: DailyQuotaGuard | None = None,
+        rpm_limiter: RPMLimiter | None = None,
+        clock_fn: Callable[[], float] = time.perf_counter,
+    ) -> None:
+        self.model = validate_model_id(model, allow_paid_models=allow_paid_models)
+        self.fallback_models = [
+            validate_model_id(fb, allow_paid_models=allow_paid_models) for fb in fallback_models
+        ]
+        self._api_key = SecretStr(api_key) if api_key else None
+        self._store: LLMStore = store if store is not None else InMemoryLLMStore()
+        self.quota_guard = quota_guard or DailyQuotaGuard(self._store, daily_limit=daily_quota)
+        self.rpm_limiter = rpm_limiter or RPMLimiter(rpm_limit=rpm_limit)
+        self.cache = LLMResponseCache(self._store, mode=cache_mode)
+        self._timeout = timeout
+        self._http_client = http_client
+        self._clock = clock_fn
+
+    @classmethod
+    def from_settings(
+        cls,
+        settings: Settings,
+        *,
+        store: LLMStore,
+        cache_mode: CacheMode | None = None,
+        http_client: httpx.Client | None = None,
+    ) -> "OpenRouterClient":
+        api_key = (
+            settings.openrouter_api_key.get_secret_value()
+            if settings.openrouter_api_key is not None
+            else None
+        )
+        return cls(
+            api_key=api_key,
+            model=settings.openrouter_model,
+            fallback_models=settings.openrouter_fallback_models,
+            allow_paid_models=settings.allow_paid_models,
+            store=store,
+            daily_quota=settings.llm_daily_quota,
+            rpm_limit=settings.llm_rpm_limit,
+            cache_mode=cache_mode or settings.llm_cache_mode,
+            http_client=http_client,
+        )
+
+    def remaining_quota(self) -> int:
+        return self.quota_guard.remaining_today()
+
+    def _build_chat_model(self, model_id: str, *, temperature: float) -> ChatOpenAI:
+        if self._api_key is None or not self._api_key.get_secret_value().strip():
+            raise LLMConfigError("OPENROUTER_API_KEY is not set.")
+        return ChatOpenAI(
+            model=model_id,
+            api_key=self._api_key,
+            base_url=OPENROUTER_BASE_URL,
+            temperature=temperature,
+            timeout=self._timeout,
+            max_retries=0,
+            http_client=self._http_client,
+            http_socket_options=(),
+        )
+
+    def _invoke_once(
+        self,
+        model_id: str,
+        lc_messages: list[BaseMessage],
+        *,
+        tools: Sequence[dict[str, Any]] | None,
+        temperature: float,
+    ) -> tuple[AIMessage, float]:
+        self.quota_guard.check_and_consume()
+        self.rpm_limiter.acquire()
+        llm = self._build_chat_model(model_id, temperature=temperature)
+        runnable: Any = llm.bind_tools(list(tools)) if tools else llm
+        start = self._clock()
+        ai_message = runnable.invoke(lc_messages)
+        latency = max(0.0, self._clock() - start)
+        return ai_message, latency
+
+    def _record_usage(
+        self,
+        *,
+        model: str,
+        usage: LLMUsage,
+        latency: float,
+        cache_hit: bool,
+        success: bool = True,
+        error_type: str | None = None,
+    ) -> None:
+        self._store.record_usage(
+            LLMUsageRecord(
+                utc_date=self.quota_guard.today(),
+                model=model,
+                prompt_tokens=usage.prompt_tokens,
+                completion_tokens=usage.completion_tokens,
+                latency_ms=round(latency * 1000.0, 2),
+                cache_hit=cache_hit,
+                success=success,
+                error_type=error_type,
+            )
+        )
+
+    def chat(
+        self,
+        messages: Sequence[ChatMessage | dict[str, Any]],
+        *,
+        tools: Sequence[dict[str, Any]] | None = None,
+        response_schema: type[BaseModel] | None = None,
+        temperature: float = 0.0,
+    ) -> LLMResponse:
+        normalized = normalize_messages(messages)
+        cache_key = build_cache_key(
+            model=self.model,
+            messages=normalized,
+            tools=tools,
+            response_schema=response_schema,
+            temperature=temperature,
+        )
+
+        cached = self.cache.get(cache_key, response_schema=response_schema)
+        if cached is not None:
+            self._record_usage(
+                model=cached.model,
+                usage=cached.usage,
+                latency=0.0,
+                cache_hit=True,
+            )
+            return cached
+
+        lc_messages = _to_langchain_messages(normalized, response_schema)
+        ai_message, latency = self._invoke_once(
+            self.model,
+            lc_messages,
+            tools=tools,
+            temperature=temperature,
+        )
+        text = _extract_text(ai_message.content)
+        usage = _extract_usage(ai_message)
+        tool_calls = _extract_tool_calls(ai_message)
+        used_model = str((ai_message.response_metadata or {}).get("model_name") or self.model)
+
+        parsed: BaseModel | None = None
+        if response_schema is not None:
+            try:
+                parsed = _parse_structured_output(text, response_schema)
+            except (json.JSONDecodeError, ValidationError) as first_err:
+                repair_messages = [
+                    *lc_messages,
+                    AIMessage(content=text),
+                    HumanMessage(
+                        content=(
+                            "Your previous output failed validation:\n"
+                            f"{first_err}\n"
+                            "Return ONLY valid JSON matching the required schema."
+                        )
+                    ),
+                ]
+                ai_retry, retry_latency = self._invoke_once(
+                    self.model,
+                    repair_messages,
+                    tools=tools,
+                    temperature=temperature,
+                )
+                text = _extract_text(ai_retry.content)
+                retry_usage = _extract_usage(ai_retry)
+                usage = LLMUsage(
+                    prompt_tokens=usage.prompt_tokens + retry_usage.prompt_tokens,
+                    completion_tokens=usage.completion_tokens + retry_usage.completion_tokens,
+                )
+                latency += retry_latency
+                tool_calls = _extract_tool_calls(ai_retry)
+                used_model = str((ai_retry.response_metadata or {}).get("model_name") or used_model)
+                try:
+                    parsed = _parse_structured_output(text, response_schema)
+                except (json.JSONDecodeError, ValidationError) as second_err:
+                    self._record_usage(
+                        model=used_model,
+                        usage=usage,
+                        latency=latency,
+                        cache_hit=False,
+                        success=False,
+                        error_type="StructuredOutputError",
+                    )
+                    raise StructuredOutputError(
+                        f"Structured output validation failed after retry: {second_err}"
+                    ) from second_err
+
+        response = LLMResponse(
+            text=text,
+            tool_calls=tool_calls,
+            usage=usage,
+            model=used_model,
+            latency=latency,
+            cache_hit=False,
+            parsed=parsed,
+        )
+        self._record_usage(
+            model=response.model,
+            usage=response.usage,
+            latency=response.latency,
+            cache_hit=False,
+        )
+        self.cache.put(cache_key, response)
+        return response
