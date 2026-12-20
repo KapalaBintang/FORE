@@ -1,9 +1,12 @@
+import asyncio
 import base64
 import re
+import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, urlencode, urlparse
 
 import httpx
 
@@ -12,6 +15,9 @@ from app.ingestion.exceptions import GitHubAPIError
 
 GITHUB_API_BASE = "https://api.github.com"
 _LINK_RE = re.compile(r'<([^>]+)>;\s*rel="([^"]+)"')
+
+SleepFn = Callable[[float], Awaitable[None]]
+TimeFn = Callable[[], float]
 
 
 @dataclass(slots=True)
@@ -51,15 +57,37 @@ def parse_github_datetime(raw: str | None) -> datetime | None:
     return dt
 
 
+def _canonical_cache_key(url: str, params: dict[str, Any] | None) -> str:
+    if not params:
+        return url
+    encoded = urlencode(sorted((str(k), str(v)) for k, v in params.items()))
+    sep = "&" if "?" in url else "?"
+    return f"{url}{sep}{encoded}"
+
+
 class GitHubClient:
     def __init__(
         self,
         *,
         token: str | None = None,
         http_client: httpx.AsyncClient | None = None,
+        etags: dict[str, str] | None = None,
+        sleep_fn: SleepFn = asyncio.sleep,
+        time_fn: TimeFn = time.time,
+        max_retries: int = 3,
+        backoff_base: float = 1.0,
+        max_rate_limit_wait: float = 120.0,
         timeout: float = 30.0,
     ) -> None:
         self._owns_client = http_client is None
+        self.etags: dict[str, str] = dict(etags) if etags is not None else {}
+        self.not_modified_hits: int = 0
+        self._sleep = sleep_fn
+        self._time = time_fn
+        self._max_retries = max_retries
+        self._backoff_base = backoff_base
+        self._max_rate_limit_wait = max_rate_limit_wait
+
         headers = {
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28",
@@ -92,20 +120,84 @@ class GitHubClient:
             return path_or_url
         return f"{GITHUB_API_BASE}/{path_or_url.lstrip('/')}"
 
+    def _rate_limit_delay(self, response: httpx.Response) -> float | None:
+        retry_after = response.headers.get("retry-after")
+        if retry_after is not None:
+            try:
+                return max(0.0, min(float(retry_after), self._max_rate_limit_wait))
+            except ValueError:
+                return min(self._backoff_base, self._max_rate_limit_wait)
+
+        remaining = response.headers.get("x-ratelimit-remaining")
+        if response.status_code == 429 or remaining == "0":
+            reset_raw = response.headers.get("x-ratelimit-reset")
+            if reset_raw is not None:
+                try:
+                    wait = float(reset_raw) - self._time()
+                    return max(0.0, min(wait, self._max_rate_limit_wait))
+                except ValueError:
+                    pass
+            return min(self._backoff_base, self._max_rate_limit_wait)
+        return None
+
     async def _request(
         self,
         path_or_url: str,
         *,
         params: dict[str, Any] | None = None,
+        use_etag: bool = True,
     ) -> httpx.Response:
         url = self._build_url(path_or_url)
-        response = await self._client.get(url, params=params, headers=self._headers)
-        if response.status_code >= 400:
-            raise GitHubAPIError(
-                f"GitHub API returned HTTP {response.status_code} for {url}",
-                status_code=response.status_code,
-            )
-        return response
+        cache_key = _canonical_cache_key(url, params)
+        headers = dict(self._headers)
+        if use_etag and cache_key in self.etags:
+            headers["If-None-Match"] = self.etags[cache_key]
+
+        for attempt in range(self._max_retries + 1):
+            try:
+                response = await self._client.get(url, params=params, headers=headers)
+            except httpx.TransportError as exc:
+                if attempt < self._max_retries:
+                    await self._sleep(self._backoff_base * (2**attempt))
+                    continue
+                raise GitHubAPIError(f"Network error requesting {url}: {exc}") from exc
+
+            if response.status_code == 304:
+                self.not_modified_hits += 1
+                return response
+
+            if response.status_code in {403, 429}:
+                delay = self._rate_limit_delay(response)
+                if delay is not None:
+                    if attempt < self._max_retries:
+                        await self._sleep(delay)
+                        continue
+                    raise GitHubAPIError(
+                        f"GitHub API rate limit exceeded for {url}",
+                        status_code=response.status_code,
+                    )
+
+            if 500 <= response.status_code < 600:
+                if attempt < self._max_retries:
+                    await self._sleep(self._backoff_base * (2**attempt))
+                    continue
+                raise GitHubAPIError(
+                    f"GitHub API returned HTTP {response.status_code} for {url} after retries",
+                    status_code=response.status_code,
+                )
+
+            if response.status_code >= 400:
+                raise GitHubAPIError(
+                    f"GitHub API returned HTTP {response.status_code} for {url}",
+                    status_code=response.status_code,
+                )
+
+            etag = response.headers.get("etag")
+            if use_etag and etag:
+                self.etags[cache_key] = etag
+            return response
+
+        raise GitHubAPIError(f"Exhausted retries requesting {url}")
 
     async def _paginate(
         self,
@@ -113,15 +205,25 @@ class GitHubClient:
         *,
         params: dict[str, Any] | None = None,
         max_items: int,
+        use_etag: bool = True,
     ) -> ListFetchResult:
         items: list[dict[str, Any]] = []
         truncated = False
         next_url: str | None = path
         next_params: dict[str, Any] | None = dict(params) if params else None
+        is_first_page = True
 
         while next_url is not None:
-            response = await self._request(next_url, params=next_params)
+            response = await self._request(
+                next_url,
+                params=next_params,
+                use_etag=use_etag and is_first_page,
+            )
             next_params = None
+            if response.status_code == 304 and is_first_page:
+                return ListFetchResult(items=[], truncated=False, not_modified=True)
+            is_first_page = False
+
             page = response.json()
             if not isinstance(page, list):
                 raise GitHubAPIError(f"Expected list response from GitHub endpoint {next_url}")
@@ -147,10 +249,12 @@ class GitHubClient:
         *,
         max_tags: int = 500,
     ) -> tuple[list[str], bool]:
+        # Tags are always needed in memory to map version strings reliably.
         result = await self._paginate(
             f"/repos/{quote(owner, safe='')}/{quote(repo, safe='')}/tags",
             params={"per_page": 100},
             max_items=max_tags,
+            use_etag=False,
         )
         tags = [str(item["name"]) for item in result.items if item.get("name")]
         return tags, result.truncated
@@ -161,11 +265,13 @@ class GitHubClient:
         repo: str,
         *,
         max_releases: int = 200,
+        use_etag: bool = True,
     ) -> ListFetchResult:
         return await self._paginate(
             f"/repos/{quote(owner, safe='')}/{quote(repo, safe='')}/releases",
             params={"per_page": 100},
             max_items=max_releases,
+            use_etag=use_etag,
         )
 
     async def compare_tags(
@@ -184,8 +290,10 @@ class GitHubClient:
             f"/repos/{quote(owner, safe='')}/{quote(repo, safe='')}/compare/{base_enc}...{head_enc}"
         )
         response = await self._request(path)
-        payload: dict[str, Any] = response.json()
+        if response.status_code == 304:
+            return CompareFetchResult(data=None, not_modified=True)
 
+        payload: dict[str, Any] = response.json()
         commits: list[dict[str, Any]] = payload.get("commits") or []
         files: list[dict[str, Any]] = payload.get("files") or []
         total_commits = int(payload.get("total_commits", len(commits)))
@@ -220,10 +328,19 @@ class GitHubClient:
             "direction": "desc",
             "per_page": 100,
         }
+        is_first_page = True
 
         while next_url is not None:
-            response = await self._request(next_url, params=next_params)
+            response = await self._request(
+                next_url,
+                params=next_params,
+                use_etag=is_first_page,
+            )
             next_params = None
+            if response.status_code == 304 and is_first_page:
+                return ListFetchResult(items=[], truncated=False, not_modified=True)
+            is_first_page = False
+
             page = response.json()
             if not isinstance(page, list):
                 raise GitHubAPIError(f"Expected list response from GitHub endpoint {next_url}")
@@ -273,10 +390,19 @@ class GitHubClient:
         }
         if since is not None:
             next_params["since"] = since.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        is_first_page = True
 
         while next_url is not None:
-            response = await self._request(next_url, params=next_params)
+            response = await self._request(
+                next_url,
+                params=next_params,
+                use_etag=is_first_page,
+            )
             next_params = None
+            if response.status_code == 304 and is_first_page:
+                return ListFetchResult(items=[], truncated=False, not_modified=True)
+            is_first_page = False
+
             page = response.json()
             if not isinstance(page, list):
                 raise GitHubAPIError(f"Expected list response from GitHub endpoint {next_url}")
@@ -314,7 +440,7 @@ class GitHubClient:
         if clean_path:
             endpoint = f"{endpoint}/{clean_path}"
         try:
-            response = await self._request(endpoint, params={"ref": ref})
+            response = await self._request(endpoint, params={"ref": ref}, use_etag=False)
         except GitHubAPIError as exc:
             if exc.status_code == 404:
                 return []
@@ -334,7 +460,7 @@ class GitHubClient:
         clean_path = "/".join(quote(seg, safe="") for seg in path.strip("/").split("/") if seg)
         endpoint = f"/repos/{quote(owner, safe='')}/{quote(repo, safe='')}/contents/{clean_path}"
         try:
-            response = await self._request(endpoint, params={"ref": ref})
+            response = await self._request(endpoint, params={"ref": ref}, use_etag=False)
         except GitHubAPIError as exc:
             if exc.status_code == 404:
                 return None

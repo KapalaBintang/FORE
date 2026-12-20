@@ -206,3 +206,112 @@ async def test_get_file_at_tag_decodes_base64_and_handles_404() -> None:
         "https://github.com/org/pkg/blob/v2.0.0/CHANGELOG.md",
     )
     assert missing is None
+
+
+@respx.mock
+async def test_etag_caching_sends_if_none_match_and_handles_304() -> None:
+    route = respx.get("https://api.github.com/repos/org/pkg/releases?per_page=100").mock(
+        side_effect=[
+            httpx.Response(
+                200,
+                json=[{"tag_name": "v2.0.0", "html_url": "https://github.com/org/pkg/releases/1"}],
+                headers={"ETag": '"etag-releases-1"'},
+            ),
+            httpx.Response(304),
+        ]
+    )
+
+    async with _mock_client() as raw, GitHubClient(http_client=raw) as client:
+        first = await client.list_releases("org", "pkg")
+        second = await client.list_releases("org", "pkg")
+
+    assert first.not_modified is False
+    assert len(first.items) == 1
+    assert second.not_modified is True
+    assert client.not_modified_hits == 1
+    assert route.calls[1].request.headers["If-None-Match"] == '"etag-releases-1"'
+
+
+@respx.mock
+async def test_rate_limit_sleeps_until_reset_then_retries() -> None:
+    slept: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        slept.append(seconds)
+
+    respx.get("https://api.github.com/repos/org/pkg/releases?per_page=100").mock(
+        side_effect=[
+            httpx.Response(
+                403,
+                headers={"x-ratelimit-remaining": "0", "x-ratelimit-reset": "1015"},
+            ),
+            httpx.Response(200, json=[{"tag_name": "v1.0.0"}]),
+        ]
+    )
+
+    async with (
+        _mock_client() as raw,
+        GitHubClient(http_client=raw, sleep_fn=fake_sleep, time_fn=lambda: 1000.0) as client,
+    ):
+        result = await client.list_releases("org", "pkg")
+
+    assert slept == [15.0]
+    assert [item["tag_name"] for item in result.items] == ["v1.0.0"]
+
+
+@respx.mock
+async def test_retry_after_and_5xx_exponential_backoff() -> None:
+    slept: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        slept.append(seconds)
+
+    respx.get("https://api.github.com/repos/org/pkg/compare/v1.0.0...v2.0.0").mock(
+        side_effect=[
+            httpx.Response(502),
+            httpx.Response(503),
+            httpx.Response(429, headers={"Retry-After": "4"}),
+            httpx.Response(200, json={"total_commits": 0, "commits": [], "files": []}),
+        ]
+    )
+
+    async with (
+        _mock_client() as raw,
+        GitHubClient(
+            http_client=raw,
+            sleep_fn=fake_sleep,
+            backoff_base=1.0,
+            max_retries=3,
+        ) as client,
+    ):
+        result = await client.compare_tags("org", "pkg", "v1.0.0", "v2.0.0")
+
+    assert slept == [1.0, 2.0, 4.0]
+    assert result.data is not None
+
+
+@respx.mock
+async def test_5xx_exhausted_retries_raises_github_api_error() -> None:
+    slept: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        slept.append(seconds)
+
+    respx.get("https://api.github.com/repos/org/pkg/compare/v1.0.0...v2.0.0").mock(
+        return_value=httpx.Response(500)
+    )
+
+    async with (
+        _mock_client() as raw,
+        GitHubClient(
+            http_client=raw,
+            sleep_fn=fake_sleep,
+            backoff_base=0.5,
+            max_retries=2,
+        ) as client,
+    ):
+        with pytest.raises(GitHubAPIError) as exc_info:
+            await client.compare_tags("org", "pkg", "v1.0.0", "v2.0.0")
+
+    assert exc_info.value.status_code == 500
+    assert slept == [0.5, 1.0]
