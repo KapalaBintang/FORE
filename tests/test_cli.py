@@ -17,6 +17,14 @@ from app.llm.exceptions import QuotaExceeded
 from app.report.schema import Coverage, Finding, UpgradeReport
 from app.retrieval.exceptions import EmbeddingModelMismatchError
 from app.retrieval.indexer import IndexSummary
+from evals.experiments.config import load_experiment_configs
+from evals.experiments.runner import (
+    DEFAULT_EXPERIMENTS_DIR,
+    ExperimentComparisonReport,
+    ExperimentIndexInfo,
+    ExperimentRunResult,
+    LatencyStats,
+)
 from evals.retrieval_metrics import RetrievalCaseMetrics, RetrievalSummaryMetrics
 from evals.runner import RetrievalEvalOutput
 
@@ -34,6 +42,7 @@ def test_help_lists_commands() -> None:
     assert "index" in result.stdout
     assert "check" in result.stdout
     assert "eval" in result.stdout
+    assert "experiments" in result.stdout
 
 
 def test_version_command_outputs_version() -> None:
@@ -319,3 +328,72 @@ def test_eval_command_prints_table_and_result_path(
     assert "EXAMPLE-01-major" in result.stdout
     assert "Mean Hit@5: 1.000" in result.stdout
     assert str(result_file) in result.stdout
+
+
+def test_experiments_command_reports_missing_dataset(tmp_path: Path) -> None:
+    missing = tmp_path / "missing_cases.jsonl"
+    result = runner.invoke(app, ["experiments", "--dataset", str(missing)])
+    assert result.exit_code == 1
+    assert "Evaluation dataset not found" in result.output
+
+
+def test_experiments_command_prints_markdown_table(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    cfg = load_experiment_configs(DEFAULT_EXPERIMENTS_DIR)[0]
+    json_out = tmp_path / "experiments.json"
+    md_out = tmp_path / "experiments.md"
+    curated = tmp_path / "curated.md"
+
+    def fake_run(
+        *_args: object, **_kwargs: object
+    ) -> tuple[ExperimentComparisonReport, Path, Path]:
+        report = ExperimentComparisonReport(
+            run_at=datetime(2026, 3, 1, tzinfo=UTC),
+            dataset_path=str(tmp_path / "cases.jsonl"),
+            dataset_size=2,
+            results=[
+                ExperimentRunResult(
+                    name=cfg.name,
+                    description=cfg.description,
+                    index_name=cfg.index_name,
+                    embedding_model=cfg.embedder.model_name,
+                    config=cfg,
+                    index_info=ExperimentIndexInfo(
+                        index_name=cfg.index_name,
+                        chunker_name="fixed_300_50",
+                        chunks_count=12,
+                        rebuilt=True,
+                    ),
+                    summary=RetrievalSummaryMetrics(
+                        k=5,
+                        total_cases=2,
+                        evaluated_cases=2,
+                        skipped_no_gold_cases=0,
+                        mean_hit_rate_at_k=1.0,
+                        mean_mrr=0.75,
+                    ),
+                    retrieval_latency=LatencyStats(p50_ms=8.5, p95_ms=11.2, mean_ms=9.0),
+                )
+            ],
+        )
+        return report, json_out, md_out
+
+    monkeypatch.setattr(cli_module, "_execute_experiments", fake_run)
+    result = runner.invoke(
+        app,
+        [
+            "experiments",
+            "--dataset",
+            str(tmp_path / "cases.jsonl"),
+            "--report-out",
+            str(curated),
+        ],
+    )
+    assert result.exit_code == 0
+    assert "# Retrieval Experiment Comparison" in result.stdout
+    assert "`fixed_vector`" in result.stdout
+    assert str(json_out) in result.stdout
+    assert str(md_out) in result.stdout
+    assert str(curated) in result.stdout
