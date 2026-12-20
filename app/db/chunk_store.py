@@ -374,35 +374,17 @@ class PostgresChunkStore:
             conn.commit()
         return len(rows)
 
-    def search_vector(
-        self,
+    @staticmethod
+    def build_vector_search_query(
         query_embedding: Sequence[float],
         *,
-        embedding_model: str,
         embedding_dim: int,
         top_k: int = 5,
         package: str | None = None,
         version_window: str | None = None,
         source_types: Sequence[str] | None = None,
-        index_name: str = "default",
-    ) -> list[RetrievedChunk]:
-        meta = self.get_index_metadata(index_name)
-        if meta is None:
-            raise IndexNotBuiltError(
-                f"Vector index {index_name!r} has not been built yet. Run 'repo-analyst index'."
-            )
+    ) -> tuple[sql.Composed, list[Any]]:
         dim = _validate_dim(embedding_dim)
-        if meta.embedding_model != embedding_model or meta.embedding_dim != dim:
-            raise EmbeddingModelMismatchError(
-                f"Index {index_name!r} was built with model {meta.embedding_model!r} "
-                f"(dim={meta.embedding_dim}), refusing to query with {embedding_model!r} "
-                f"(dim={dim})."
-            )
-        if len(query_embedding) != dim:
-            raise RetrievalError(
-                f"Query embedding dimension {len(query_embedding)} does not match {dim}."
-            )
-
         vec_literal = format_pgvector(query_embedding)
         where_clauses: list[sql.Composed] = []
         params: list[Any] = [vec_literal]
@@ -436,6 +418,45 @@ class PostgresChunkStore:
             LIMIT %s
             """
         ).format(dim=sql.Literal(dim), where_sql=where_sql)
+        return query, params
+
+    def search_vector(
+        self,
+        query_embedding: Sequence[float],
+        *,
+        embedding_model: str,
+        embedding_dim: int,
+        top_k: int = 5,
+        package: str | None = None,
+        version_window: str | None = None,
+        source_types: Sequence[str] | None = None,
+        index_name: str = "default",
+    ) -> list[RetrievedChunk]:
+        meta = self.get_index_metadata(index_name)
+        if meta is None:
+            raise IndexNotBuiltError(
+                f"Vector index {index_name!r} has not been built yet. Run 'repo-analyst index'."
+            )
+        dim = _validate_dim(embedding_dim)
+        if meta.embedding_model != embedding_model or meta.embedding_dim != dim:
+            raise EmbeddingModelMismatchError(
+                f"Index {index_name!r} was built with model {meta.embedding_model!r} "
+                f"(dim={meta.embedding_dim}), refusing to query with {embedding_model!r} "
+                f"(dim={dim})."
+            )
+        if len(query_embedding) != dim:
+            raise RetrievalError(
+                f"Query embedding dimension {len(query_embedding)} does not match {dim}."
+            )
+
+        query, params = self.build_vector_search_query(
+            query_embedding,
+            embedding_dim=dim,
+            top_k=top_k,
+            package=package,
+            version_window=version_window,
+            source_types=source_types,
+        )
 
         with self._connect() as conn, conn.cursor() as cur:
             cur.execute(query, params)

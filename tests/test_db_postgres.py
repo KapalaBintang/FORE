@@ -2,6 +2,7 @@ from datetime import UTC, date, datetime
 
 import psycopg
 import pytest
+from psycopg import sql
 
 from app.config import Settings
 from app.db.chunk_store import PostgresChunkStore
@@ -280,6 +281,82 @@ def test_chunk_store_hnsw_search_and_model_mismatch_against_postgres() -> None:
                 embedding_model="different/model",
                 embedding_dim=embedder.dimension,
             )
+    finally:
+        with psycopg.connect(url) as conn, conn.cursor() as cur:
+            cur.execute("DELETE FROM chunks WHERE package = %s", (pkg,))
+            cur.execute("DELETE FROM chunk_indexes WHERE index_name = 'default'")
+            conn.commit()
+
+
+def test_vector_query_explain_matches_hnsw_index_expression() -> None:
+    url = _postgres_url_or_skip()
+    run_migrations(url)
+
+    store = PostgresChunkStore(url)
+    embedder = HashEmbedder(model_name="test/explain-8", dimension=8)
+    pkg = "__test_explain_pkg__"
+    window = "1.0.0..2.0.0"
+    chunks = [
+        Chunk(
+            chunk_id=f"__test_explain_{i}__",
+            package=pkg,
+            version_window=window,
+            source_type="changelog",
+            source_id=f"sec-{i}",
+            url=f"https://github.com/org/demo/issues/{i}",
+            normalized_url=f"https://github.com/org/demo/issues/{i}",
+            content=f"Breaking change number {i} removing API symbol_{i}",
+            token_count=7,
+            chunk_index=0,
+        )
+        for i in range(10)
+    ]
+    embeddings = embedder.embed_texts([c.content for c in chunks])
+
+    try:
+        store.ensure_index(
+            embedding_model=embedder.model_name,
+            embedding_dim=embedder.dimension,
+            chunker_name="fixed_300_50",
+            rebuild=True,
+        )
+        store.upsert_chunks(
+            chunks,
+            embeddings,
+            embedding_model=embedder.model_name,
+            embedding_dim=embedder.dimension,
+        )
+
+        q_vec = embedder.embed_query("Breaking change removing API")
+        query, params = store.build_vector_search_query(
+            q_vec,
+            embedding_dim=embedder.dimension,
+            top_k=5,
+        )
+
+        with psycopg.connect(url) as conn, conn.cursor() as cur:
+            cur.execute("ANALYZE chunks")
+            cur.execute(
+                "SELECT indexdef FROM pg_indexes WHERE indexname = 'idx_chunks_embedding_hnsw'"
+            )
+            idx_row = cur.fetchone()
+            assert idx_row is not None
+            indexdef = str(idx_row[0])
+            assert "USING hnsw" in indexdef
+            assert "vector(8)" in indexdef
+            assert "vector_cosine_ops" in indexdef
+
+            # On tiny corpora Postgres's cost planner may prefer a sequential scan over
+            # traversing the HNSW graph; disabling seqscan proves the query expression is
+            # structurally eligible for the cosine HNSW expression index.
+            cur.execute("SET LOCAL enable_seqscan = off")
+            explain_sql = sql.SQL("EXPLAIN ") + query
+            cur.execute(explain_sql, params)
+            plan_lines = [str(row[0]) for row in cur.fetchall()]
+            plan_text = "\n".join(plan_lines)
+
+        assert "Index Scan using idx_chunks_embedding_hnsw" in plan_text
+        assert "((embedding)::vector(8) <=>" in plan_text
     finally:
         with psycopg.connect(url) as conn, conn.cursor() as cur:
             cur.execute("DELETE FROM chunks WHERE package = %s", (pkg,))
