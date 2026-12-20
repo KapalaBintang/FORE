@@ -1,0 +1,150 @@
+from datetime import UTC, datetime
+
+import psycopg
+import pytest
+
+from app.config import Settings
+from app.db.migrations import run_migrations
+from app.db.repository import PostgresIngestionStore
+from app.ingestion.models import (
+    ChangedFile,
+    ChangelogSection,
+    CommitSummary,
+    CompareResult,
+    Issue,
+    PackageVersion,
+    PullRequest,
+    Release,
+    RepoRef,
+    SyncState,
+)
+
+
+def _postgres_url_or_skip() -> str:
+    url = Settings(_env_file=None).database_url
+    try:
+        with psycopg.connect(url, connect_timeout=2):
+            return url
+    except psycopg.OperationalError:
+        pytest.skip("Postgres is not reachable at DATABASE_URL")
+
+
+def test_migrations_and_idempotent_upserts_against_postgres() -> None:
+    url = _postgres_url_or_skip()
+
+    run_migrations(url)
+    assert run_migrations(url) == []
+
+    store = PostgresIngestionStore(url)
+    pkg = "__test_idempotent_pkg__"
+    window = "1.0.0..2.0.0"
+    now = datetime(2026, 2, 1, 12, 0, tzinfo=UTC)
+
+    repo = RepoRef(
+        owner="org",
+        name="demo",
+        source="project_urls",
+        url="https://github.com/org/demo",
+    )
+    v1 = PackageVersion(
+        package=pkg,
+        version="1.0.0",
+        requires_python=">=3.10",
+        requires_dist=["httpx>=0.27"],
+        upload_time=now,
+        pypi_url=f"https://pypi.org/project/{pkg}/1.0.0/",
+    )
+    rel = Release(
+        package=pkg,
+        version_window=window,
+        tag_name="v2.0.0",
+        name="2.0.0",
+        body="Breaking release",
+        url="https://github.com/org/demo/releases/tag/v2.0.0",
+        published_at=now,
+    )
+    sec = ChangelogSection(
+        package=pkg,
+        version_window=window,
+        source_path="CHANGELOG.md",
+        heading="2.0.0",
+        version="2.0.0",
+        body="Removed old API",
+        url="https://github.com/org/demo/blob/v2.0.0/CHANGELOG.md",
+    )
+    cmp_res = CompareResult(
+        package=pkg,
+        version_window=window,
+        base_tag="v1.0.0",
+        head_tag="v2.0.0",
+        url="https://github.com/org/demo/compare/v1.0.0...v2.0.0",
+        total_commits=1,
+        commits=[
+            CommitSummary(
+                sha="deadbeef",
+                message="Break it",
+                url="https://github.com/org/demo/commit/deadbeef",
+            )
+        ],
+        files=[ChangedFile(filename="demo.py", status="modified", changes=5)],
+    )
+    pr = PullRequest(
+        package=pkg,
+        version_window=window,
+        number=11,
+        title="Breaking PR",
+        url="https://github.com/org/demo/pull/11",
+        merged_at=now,
+        labels=["breaking"],
+    )
+    issue = Issue(
+        package=pkg,
+        version_window=window,
+        number=22,
+        title="Regression report",
+        url="https://github.com/org/demo/issues/22",
+        state="open",
+        created_at=now,
+    )
+    state = SyncState(
+        package=pkg,
+        from_version="1.0.0",
+        to_version="2.0.0",
+        version_window=window,
+        repo_owner="org",
+        repo_name="demo",
+        from_tag="v1.0.0",
+        to_tag="v2.0.0",
+        from_tag_confidence="high",
+        to_tag_confidence="high",
+        status="complete",
+        truncated={"commits": False},
+        etags={"https://api.github.com/repos/org/demo/releases": '"e1"'},
+        synced_at=now,
+    )
+
+    try:
+        for _ in range(2):
+            store.upsert_package(pkg, repo)
+            store.upsert_version(v1, window)
+            store.upsert_releases([rel])
+            store.upsert_changelog_sections([sec])
+            store.upsert_compare_result(cmp_res)
+            store.upsert_pull_requests([pr])
+            store.upsert_issues([issue])
+            store.upsert_sync_state(state)
+
+        loaded = store.load_case_data(pkg, window)
+        assert loaded is not None
+        assert len(loaded.versions) == 1
+        assert len(loaded.releases) == 1
+        assert len(loaded.changelog_sections) == 1
+        assert loaded.compare_result is not None
+        assert loaded.compare_result.total_commits == 1
+        assert len(loaded.pull_requests) == 1
+        assert len(loaded.issues) == 1
+        assert loaded.sync_state.etags == state.etags
+    finally:
+        with psycopg.connect(url) as conn, conn.cursor() as cur:
+            cur.execute("DELETE FROM packages WHERE name = %s", (pkg,))
+            conn.commit()
