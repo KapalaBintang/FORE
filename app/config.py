@@ -1,3 +1,4 @@
+from pathlib import Path
 from typing import Annotated, Literal
 
 from pydantic import Field, SecretStr, field_validator, model_validator
@@ -23,6 +24,16 @@ class Settings(BaseSettings):
     database_url: str = "postgresql://repo_analyst:repo_analyst@localhost:5432/repo_analyst"
     chunk_size: int = Field(default=300, ge=1)
     chunk_overlap: int = Field(default=50, ge=0)
+    data_source: Literal["db", "snapshot", "live"] = "db"
+    mcp_allow_live_fallback: bool = False
+    mcp_snapshot_dir: Path | None = None
+    mcp_retrieval_mode: Literal["vector", "keyword", "hybrid"] = "hybrid"
+    mcp_index_name: str = "default"
+    mcp_embedding_model: str = "BAAI/bge-small-en-v1.5"
+    mcp_reranker_enabled: bool = False
+    mcp_reranker_model: str = "BAAI/bge-reranker-v2-m3"
+    mcp_reranker_top_n: int = Field(default=20, ge=1)
+    mcp_max_response_tokens: int = Field(default=2500, ge=200)
     langfuse_host: str | None = None
     langfuse_public_key: str | None = None
     langfuse_secret_key: SecretStr | None = None
@@ -31,6 +42,7 @@ class Settings(BaseSettings):
         "github_token",
         "openrouter_api_key",
         "openrouter_model",
+        "mcp_snapshot_dir",
         "langfuse_host",
         "langfuse_public_key",
         "langfuse_secret_key",
