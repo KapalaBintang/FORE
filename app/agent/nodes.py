@@ -3,9 +3,12 @@ from typing import Any, Literal
 
 from langgraph.types import Send
 
+from app.agent.evidence_store import EvidenceStore, StoredEvidence
 from app.agent.gateway import ToolGateway, ToolResult
 from app.agent.state import (
+    AgentBudgets,
     AgentState,
+    CollectionCaps,
     CollectionTask,
     CollectTaskInput,
     EvidenceRecord,
@@ -36,7 +39,11 @@ async def call_tool_with_retry(
     return second, True
 
 
-def make_resolve_node(gateway: ToolGateway) -> NodeFn:
+def make_resolve_node(
+    gateway: ToolGateway,
+    *,
+    evidence_store: EvidenceStore | None = None,
+) -> NodeFn:
     async def resolve_node(state: AgentState) -> dict[str, Any]:
         args: dict[str, Any] = {
             "package": state["package"],
@@ -95,6 +102,32 @@ def make_resolve_node(gateway: ToolGateway) -> NodeFn:
             snippet = str(raw_ev.get("snippet", ""))
             if not ev_id or not url:
                 continue
+            dep_summary = ""
+            if resolved.dependency_changes:
+                dep_lines = [
+                    f"{d.get('change')}: {d.get('requirement')}"
+                    for d in resolved.dependency_changes
+                ]
+                dep_summary = "\nDependency changes:\n" + "\n".join(dep_lines)
+            py_summary = (
+                f"\nrequires_python: {resolved.from_requires_python} -> "
+                f"{resolved.to_requires_python}"
+                if (resolved.from_requires_python or resolved.to_requires_python)
+                else ""
+            )
+            full_text = f"{snippet}{py_summary}{dep_summary}".strip()
+            if evidence_store is not None:
+                evidence_store.put(
+                    StoredEvidence(
+                        evidence_id=ev_id,
+                        source_group="pypi_metadata",
+                        source_type=str(raw_ev.get("source_type", "pypi_metadata")),
+                        url=url,
+                        snippet=snippet,
+                        full_text=full_text,
+                        untrusted=bool(raw_ev.get("untrusted", True)),
+                    )
+                )
             evidence.append(
                 EvidenceRecord.bounded(
                     evidence_id=ev_id,
@@ -102,7 +135,7 @@ def make_resolve_node(gateway: ToolGateway) -> NodeFn:
                     source_type=str(raw_ev.get("source_type", "pypi_metadata")),
                     url=url,
                     snippet=snippet,
-                    raw_text=snippet,
+                    raw_text=full_text,
                     untrusted=bool(raw_ev.get("untrusted", True)),
                 )
             )
@@ -177,6 +210,7 @@ def make_plan_node() -> NodeFn:
 
 def dispatch_collect(state: AgentState) -> list[Send]:
     """Fan out one parallel Send('collect', ...) branch per planned source."""
+    budgets = state.get("budgets") or AgentBudgets()
     return [
         Send(
             "collect",
@@ -186,17 +220,19 @@ def dispatch_collect(state: AgentState) -> list[Send]:
                 from_version=state["from_version"],
                 to_version=state["to_version"],
                 repo_override=state.get("repo_override"),
+                collection_caps=budgets.collection_caps,
             ),
         )
         for task in state.get("plan", [])
     ]
 
 
-def _extract_evidence_from_tool(
+def extract_evidence_from_tool(
     source: PlanSource,
     data: dict[str, Any],
-) -> list[EvidenceRecord]:
+) -> tuple[list[EvidenceRecord], list[StoredEvidence]]:
     records: list[EvidenceRecord] = []
+    stored_items: list[StoredEvidence] = []
 
     if source == "compare":
         raw_entries: list[tuple[str, dict[str, Any]]] = [
@@ -213,7 +249,7 @@ def _extract_evidence_from_tool(
             if kind == "file":
                 title = str(item.get("filename") or "")
                 raw_text = snippet
-                meta = {
+                meta: dict[str, Any] = {
                     "filename": title,
                     "status": item.get("status"),
                     "additions": item.get("additions", 0),
@@ -233,21 +269,37 @@ def _extract_evidence_from_tool(
                     "start_line": item.get("start_line"),
                     "end_line": item.get("end_line"),
                 }
+            src_type = str(item.get("source_type", "compare_file"))
+            untrusted = bool(item.get("untrusted", True))
+            stored_items.append(
+                StoredEvidence(
+                    evidence_id=ev_id,
+                    source_group="compare",
+                    source_type=src_type,
+                    url=url,
+                    title=title,
+                    snippet=snippet,
+                    full_text=raw_text,
+                    untrusted=untrusted,
+                    metadata=meta,
+                )
+            )
             records.append(
                 EvidenceRecord.bounded(
                     evidence_id=ev_id,
                     source_group="compare",
-                    source_type=str(item.get("source_type", "compare_file")),
+                    source_type=src_type,
                     url=url,
                     title=title,
                     snippet=snippet,
                     raw_text=raw_text,
-                    untrusted=bool(item.get("untrusted", True)),
+                    untrusted=untrusted,
                     metadata=meta,
                 )
             )
-        return records
+        return records, stored_items
 
+    release_cutoff = data.get("release_cutoff")
     for item in data.get("items", []):
         ev_id = str(item.get("evidence_id", ""))
         url = str(item.get("url", ""))
@@ -284,6 +336,9 @@ def _extract_evidence_from_tool(
                 "state": item.get("state"),
                 "labels": list(item.get("labels", [])),
                 "comments": item.get("comments", 0),
+                "created_at": item.get("created_at"),
+                "release_cutoff": release_cutoff,
+                "after_release": True,
             }
         else:
             title = str(item.get("title") or "") or None
@@ -294,71 +349,153 @@ def _extract_evidence_from_tool(
                 "score": item.get("score"),
             }
 
+        src_type = str(item.get("source_type", source))
+        untrusted = bool(item.get("untrusted", True))
+        stored_items.append(
+            StoredEvidence(
+                evidence_id=ev_id,
+                source_group=source,
+                source_type=src_type,
+                url=url,
+                title=title,
+                snippet=snippet,
+                full_text=raw_text,
+                untrusted=untrusted,
+                metadata=meta,
+            )
+        )
         records.append(
             EvidenceRecord.bounded(
                 evidence_id=ev_id,
                 source_group=source,
-                source_type=str(item.get("source_type", source)),
+                source_type=src_type,
                 url=url,
                 title=title,
                 snippet=snippet,
                 raw_text=raw_text,
-                untrusted=bool(item.get("untrusted", True)),
+                untrusted=untrusted,
                 metadata=meta,
             )
         )
-    return records
+    return records, stored_items
 
 
-def make_collect_node(gateway: ToolGateway) -> CollectNodeFn:
-    """Collect evidence for a single planned source (invoked in parallel via Send)."""
+def make_collect_node(
+    gateway: ToolGateway,
+    *,
+    evidence_store: EvidenceStore | None = None,
+) -> CollectNodeFn:
+    """Collect evidence for a single planned source with cursor pagination and caps."""
 
     async def collect_node(payload: CollectTaskInput) -> dict[str, Any]:
         task = payload["task"]
-        result, retried = await call_tool_with_retry(gateway, task.tool_name, task.arguments)
+        caps = payload.get("collection_caps") or CollectionCaps()
 
-        if not result.ok:
-            err = result.error
-            outcome = SourceOutcome(
-                source=task.source,
-                tool_name=task.tool_name,
-                ok=False,
-                item_count=0,
-                error_code=err.code if err is not None else "upstream_error",
-                error_message=err.message if err is not None else "Tool call failed.",
-                retried=retried,
-            )
-            return {
-                "evidence": [],
-                "source_outcomes": [outcome],
-                "steps_used": 1,
-            }
+        all_records: list[EvidenceRecord] = []
+        seen_ids: set[str] = set()
+        pages_fetched = 0
+        any_retried = False
+        available_count: int | None = None
+        upstream_truncated = False
+        next_cursor: str | None = task.arguments.get("cursor")
+        has_more_pages = False
 
-        data = result.data
-        records = _extract_evidence_from_tool(task.source, data)
+        while (
+            pages_fetched < caps.max_pages_per_source
+            and len(all_records) < caps.max_items_per_source
+        ):
+            page_args = dict(task.arguments)
+            remaining = caps.max_items_per_source - len(all_records)
+            if "limit" in page_args and isinstance(page_args["limit"], int):
+                page_args["limit"] = min(page_args["limit"], remaining)
+            if next_cursor is not None:
+                page_args["cursor"] = next_cursor
+            else:
+                page_args.pop("cursor", None)
 
-        truncated = bool(
-            data.get("truncated")
-            or data.get("upstream_commits_truncated")
-            or data.get("upstream_files_truncated")
+            result, retried = await call_tool_with_retry(gateway, task.tool_name, page_args)
+            any_retried = any_retried or retried
+
+            if not result.ok:
+                if pages_fetched == 0:
+                    err = result.error
+                    outcome = SourceOutcome(
+                        source=task.source,
+                        tool_name=task.tool_name,
+                        ok=False,
+                        item_count=0,
+                        pages_fetched=0,
+                        error_code=err.code if err is not None else "upstream_error",
+                        error_message=err.message if err is not None else "Tool call failed.",
+                        retried=any_retried,
+                    )
+                    return {
+                        "evidence": [],
+                        "source_outcomes": [outcome],
+                        "steps_used": 1,
+                    }
+                has_more_pages = True
+                break
+
+            pages_fetched += 1
+            data = result.data
+            if isinstance(data.get("total_items"), int):
+                available_count = data["total_items"]
+            if data.get("upstream_commits_truncated") or data.get("upstream_files_truncated"):
+                upstream_truncated = True
+
+            page_records, page_stored = extract_evidence_from_tool(task.source, data)
+            for rec, stored in zip(page_records, page_stored, strict=True):
+                if len(all_records) >= caps.max_items_per_source:
+                    has_more_pages = True
+                    break
+                if evidence_store is not None:
+                    evidence_store.put(stored)
+                if rec.evidence_id not in seen_ids:
+                    seen_ids.add(rec.evidence_id)
+                    all_records.append(rec)
+
+            cursor_val = data.get("next_cursor")
+            next_cursor = str(cursor_val) if isinstance(cursor_val, str) and cursor_val else None
+            if next_cursor is None:
+                if bool(data.get("truncated")):
+                    has_more_pages = True
+                break
+            if (
+                pages_fetched >= caps.max_pages_per_source
+                or len(all_records) >= caps.max_items_per_source
+            ):
+                has_more_pages = True
+                break
+
+        seen_total = len(all_records)
+        is_truncated = bool(
+            has_more_pages
+            or upstream_truncated
+            or (available_count is not None and seen_total < available_count)
         )
         trunc_note: str | None = None
-        if truncated:
+        if is_truncated:
+            avail_str = str(available_count) if available_count is not None else "unknown"
             trunc_note = (
-                f"Source '{task.source}' ({task.tool_name}) was truncated at configured tool cap."
+                f"Source '{task.source}' ({task.tool_name}) truncated: "
+                f"seen {seen_total} of {avail_str} available item(s) across "
+                f"{pages_fetched} page(s)."
             )
 
         outcome = SourceOutcome(
             source=task.source,
             tool_name=task.tool_name,
             ok=True,
-            item_count=len(records),
-            truncated=truncated,
+            item_count=seen_total,
+            available_count=available_count,
+            pages_fetched=pages_fetched,
+            truncated=is_truncated,
             truncation_note=trunc_note,
-            retried=retried,
+            retried=any_retried,
         )
         return {
-            "evidence": records,
+            "evidence": all_records,
             "source_outcomes": [outcome],
             "steps_used": 1,
         }

@@ -3,6 +3,7 @@ from typing import Any
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
+from app.agent.evidence_store import EvidenceStore
 from app.agent.gateway import ToolGateway
 from app.agent.nodes import (
     dispatch_collect,
@@ -16,13 +17,18 @@ from app.agent.nodes import (
 from app.agent.state import AgentBudgets, AgentState, initial_agent_state
 
 
-def build_agent_graph(gateway: ToolGateway) -> CompiledStateGraph[Any, Any, Any, Any]:
+def build_agent_graph(
+    gateway: ToolGateway,
+    *,
+    evidence_store: EvidenceStore | None = None,
+) -> CompiledStateGraph[Any, Any, Any, Any]:
     """Build the explicit LangGraph StateGraph for evidence collection and reporting."""
+    store = evidence_store if evidence_store is not None else EvidenceStore()
     builder: StateGraph[AgentState] = StateGraph(AgentState)
 
-    builder.add_node("resolve", make_resolve_node(gateway))
+    builder.add_node("resolve", make_resolve_node(gateway, evidence_store=store))
     builder.add_node("plan", make_plan_node())
-    builder.add_node("collect", make_collect_node(gateway))
+    builder.add_node("collect", make_collect_node(gateway, evidence_store=store))
     builder.add_node("gather", make_gather_node())
     builder.add_node("finalize", make_stub_finalize_node())
 

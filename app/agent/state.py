@@ -20,12 +20,22 @@ PlanSource = Literal["releases", "changelog", "compare", "prs", "issues", "conte
 MAX_EVIDENCE_EXCERPT_TOKENS = 350
 
 
+class CollectionCaps(BaseModel):
+    max_pages_per_source: int = Field(default=3, ge=1)
+    max_items_per_source: int = Field(default=40, ge=1)
+
+
 class AgentBudgets(BaseModel):
-    max_steps: int = Field(default=25, ge=1)
+    max_steps: int = Field(default=30, ge=1)
     max_llm_requests: int = Field(default=8, ge=1)
     max_tokens: int = Field(default=24_000, ge=500)
     max_wall_seconds: float = Field(default=120.0, gt=0.0)
-    max_replan_loops: int = Field(default=2, ge=0)
+    max_replan_loops: int = Field(default=1, ge=0)
+    max_batches_per_group: int = Field(default=2, ge=1)
+    max_followup_symbols: int = Field(default=4, ge=1)
+    max_followup_queries: int = Field(default=3, ge=1)
+    context_token_budget: int = Field(default=5500, ge=500)
+    collection_caps: CollectionCaps = Field(default_factory=CollectionCaps)
 
 
 class ResolvedMeta(BaseModel):
@@ -99,6 +109,8 @@ class SourceOutcome(BaseModel):
     tool_name: str
     ok: bool
     item_count: int = Field(default=0, ge=0)
+    available_count: int | None = Field(default=None, ge=0)
+    pages_fetched: int = Field(default=0, ge=0)
     truncated: bool = False
     truncation_note: str | None = None
     error_code: str | None = None
@@ -163,6 +175,7 @@ class CollectTaskInput(TypedDict):
     from_version: str
     to_version: str
     repo_override: str | None
+    collection_caps: CollectionCaps
 
 
 def initial_agent_state(
