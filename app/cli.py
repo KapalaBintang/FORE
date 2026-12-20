@@ -30,6 +30,16 @@ from app.retrieval.embedder import DEFAULT_EMBEDDING_MODEL, SentenceTransformerE
 from app.retrieval.exceptions import RetrievalError
 from app.retrieval.indexer import IndexService, IndexSummary, load_case_from_snapshot
 from app.retrieval.vector import VectorRetriever
+from evals.runner import (
+    ReportEvalOutput,
+    RetrievalEvalOutput,
+    format_report_table,
+    format_retrieval_table,
+    make_default_case_loader,
+    run_report_eval,
+    run_retrieval_eval,
+)
+from evals.schema import load_eval_cases
 
 app = typer.Typer(
     name="repo-analyst",
@@ -463,3 +473,123 @@ def check(
     json_path.parent.mkdir(parents=True, exist_ok=True)
     json_path.write_text(result.model_dump_json(indent=2) + "\n", encoding="utf-8")
     typer.echo(f"\nJSON report written to {json_path}")
+
+
+def _execute_eval(
+    settings: Settings,
+    *,
+    suite: Literal["retrieval", "report"],
+    dataset: Path,
+    mode: Literal["baseline-a", "baseline-b"],
+    top_k: int,
+    limit: int | None,
+    context_budget: int,
+    embedding_model: str,
+    out: Path | None,
+) -> tuple[RetrievalEvalOutput | ReportEvalOutput, Path]:
+    cases = load_eval_cases(dataset)
+    run_migrations(settings.database_url)
+
+    if suite == "retrieval":
+        chunk_store = PostgresChunkStore(settings.database_url)
+        embedder = SentenceTransformerEmbedder(model_name=embedding_model)
+        retriever = VectorRetriever(embedder=embedder, store=chunk_store)
+        return run_retrieval_eval(
+            cases,
+            retriever,
+            dataset_label=str(dataset),
+            k=top_k,
+            limit=limit,
+            out_path=out,
+        )
+
+    ingestion_store = PostgresIngestionStore(settings.database_url)
+    llm_store = PostgresLLMStore(settings.database_url)
+    llm = OpenRouterClient.from_settings(settings, store=llm_store)
+    retriever_opt: VectorRetriever | None = None
+    if mode == "baseline-b":
+        chunk_store = PostgresChunkStore(settings.database_url)
+        embedder = SentenceTransformerEmbedder(model_name=embedding_model)
+        retriever_opt = VectorRetriever(embedder=embedder, store=chunk_store)
+
+    return run_report_eval(
+        cases,
+        dataset_label=str(dataset),
+        case_loader=make_default_case_loader(ingestion_store),
+        llm=llm,
+        mode=mode,
+        retriever=retriever_opt,
+        top_k=top_k,
+        context_token_budget=context_budget,
+        limit=limit,
+        out_path=out,
+    )
+
+
+@app.command(name="eval")
+def eval_cmd(
+    suite: Annotated[
+        Literal["retrieval", "report"],
+        typer.Option("--suite", help="Evaluation suite to run: retrieval or report."),
+    ],
+    dataset: Annotated[
+        Path,
+        typer.Option("--dataset", help="Path to JSONL evaluation cases file."),
+    ],
+    mode: Annotated[
+        Literal["baseline-a", "baseline-b"],
+        typer.Option("--mode", help="Baseline mode for report suite."),
+    ] = "baseline-b",
+    top_k: Annotated[
+        int,
+        typer.Option("--top-k", min=1, help="Top-k for retrieval (default 5) or RAG."),
+    ] = 5,
+    limit: Annotated[
+        int | None,
+        typer.Option("--limit", min=1, help="Evaluate at most N cases (resumes via LLM cache)."),
+    ] = None,
+    context_budget: Annotated[
+        int | None,
+        typer.Option("--context-budget", min=500, help="Max conservative prompt token budget."),
+    ] = None,
+    embedding_model: Annotated[
+        str,
+        typer.Option("--embedding-model", help="Embedding model name for vector retrieval."),
+    ] = DEFAULT_EMBEDDING_MODEL,
+    out: Annotated[
+        Path | None,
+        typer.Option("--out", help="Output JSON path (defaults to evals/results/...)."),
+    ] = None,
+) -> None:
+    """Run retrieval or report evaluation over a JSONL dataset."""
+    settings = get_settings()
+    budget = context_budget if context_budget is not None else settings.llm_context_token_budget
+
+    try:
+        output, result_path = _execute_eval(
+            settings,
+            suite=suite,
+            dataset=dataset,
+            mode=mode,
+            top_k=top_k,
+            limit=limit,
+            context_budget=budget,
+            embedding_model=embedding_model,
+            out=out,
+        )
+    except (
+        FileNotFoundError,
+        LLMError,
+        RetrievalError,
+        IngestionError,
+        psycopg.OperationalError,
+        ValueError,
+    ) as exc:
+        typer.secho(f"Error: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from exc
+
+    if isinstance(output, RetrievalEvalOutput):
+        typer.echo(format_retrieval_table(output))
+    else:
+        typer.echo(format_report_table(output))
+    typer.echo(f"\nResults written to {result_path}")

@@ -17,6 +17,8 @@ from app.llm.exceptions import QuotaExceeded
 from app.report.schema import Coverage, Finding, UpgradeReport
 from app.retrieval.exceptions import EmbeddingModelMismatchError
 from app.retrieval.indexer import IndexSummary
+from evals.retrieval_metrics import RetrievalCaseMetrics, RetrievalSummaryMetrics
+from evals.runner import RetrievalEvalOutput
 
 runner = CliRunner()
 
@@ -31,6 +33,7 @@ def test_help_lists_commands() -> None:
     assert "llm-check" in result.stdout
     assert "index" in result.stdout
     assert "check" in result.stdout
+    assert "eval" in result.stdout
 
 
 def test_version_command_outputs_version() -> None:
@@ -270,3 +273,49 @@ def test_check_command_prints_markdown_and_writes_json(
     restored = UpgradeReport.model_validate_json(out_file.read_text(encoding="utf-8"))
     assert restored.verdict == "high"
     assert len(restored.findings) == 1
+
+
+def test_eval_command_prints_table_and_result_path(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    result_file = tmp_path / "retrieval.json"
+
+    def fake_eval(*_args: object, **_kwargs: object) -> tuple[RetrievalEvalOutput, Path]:
+        out = RetrievalEvalOutput(
+            dataset="evals/datasets/examples.jsonl",
+            run_at=datetime(2026, 3, 1, tzinfo=UTC),
+            summary=RetrievalSummaryMetrics(
+                k=5,
+                total_cases=1,
+                evaluated_cases=1,
+                skipped_no_gold_cases=0,
+                mean_hit_rate_at_k=1.0,
+                mean_mrr=0.5,
+            ),
+            cases=[
+                RetrievalCaseMetrics(
+                    case_id="EXAMPLE-01-major",
+                    package="example-pkg",
+                    version_window="1.0.0..2.0.0",
+                    category="major",
+                    k=5,
+                    gold_url_count=2,
+                    retrieved_count=5,
+                    first_hit_rank=2,
+                    hit_rate_at_k=1.0,
+                    mrr=0.5,
+                )
+            ],
+        )
+        return out, result_file
+
+    monkeypatch.setattr(cli_module, "_execute_eval", fake_eval)
+    result = runner.invoke(
+        app,
+        ["eval", "--suite", "retrieval", "--dataset", "evals/datasets/examples.jsonl"],
+    )
+    assert result.exit_code == 0
+    assert "EXAMPLE-01-major" in result.stdout
+    assert "Mean Hit@5: 1.000" in result.stdout
+    assert str(result_file) in result.stdout
