@@ -1,3 +1,4 @@
+import json
 from typing import Any
 
 import httpx
@@ -9,6 +10,7 @@ from app.db.llm_store import InMemoryLLMStore
 from app.llm.exceptions import (
     CacheMissError,
     LLMConfigError,
+    LLMUnavailable,
     QuotaExceeded,
     StructuredOutputError,
 )
@@ -192,3 +194,126 @@ def test_structured_output_raises_after_second_failure() -> None:
     assert len(store.usage_records) == 1
     assert store.usage_records[0].success is False
     assert store.usage_records[0].error_type == "StructuredOutputError"
+
+
+@respx.mock
+def test_429_honors_retry_after_and_retries() -> None:
+    slept: list[float] = []
+    respx.post(CHAT_URL).mock(
+        side_effect=[
+            httpx.Response(
+                429,
+                json={"error": {"message": "Rate limited"}},
+                headers={"Retry-After": "3"},
+            ),
+            httpx.Response(200, json=_chat_completion_json("OK")),
+        ]
+    )
+    with httpx.Client(verify=False) as http_client:
+        client = OpenRouterClient(
+            api_key="sk-or-test",
+            model="demo/model:free",
+            cache_mode="off",
+            max_retries=2,
+            http_client=http_client,
+            sleep_fn=slept.append,
+            jitter_fn=lambda _a, _b: 0.0,
+        )
+        res = client.chat([{"role": "user", "content": "hi"}])
+
+    assert res.text == "OK"
+    assert slept == [3.0]
+
+
+@respx.mock
+def test_5xx_and_timeout_use_exponential_backoff_with_jitter() -> None:
+    slept: list[float] = []
+    respx.post(CHAT_URL).mock(
+        side_effect=[
+            httpx.ReadTimeout("timed out"),
+            httpx.Response(503, json={"error": {"message": "upstream down"}}),
+            httpx.Response(200, json=_chat_completion_json("Recovered")),
+        ]
+    )
+    with httpx.Client(verify=False) as http_client:
+        client = OpenRouterClient(
+            api_key="sk-or-test",
+            model="demo/model:free",
+            cache_mode="off",
+            max_retries=2,
+            backoff_base=1.0,
+            http_client=http_client,
+            sleep_fn=slept.append,
+            jitter_fn=lambda _a, _b: 0.25,
+        )
+        res = client.chat([{"role": "user", "content": "hi"}])
+
+    assert res.text == "Recovered"
+    assert slept == [1.25, 2.25]
+
+
+@respx.mock
+def test_fallback_models_tried_in_order_when_primary_fails() -> None:
+    slept: list[float] = []
+    route = respx.post(CHAT_URL).mock(
+        side_effect=[
+            httpx.Response(503, json={"error": {"message": "down"}}),
+            httpx.Response(503, json={"error": {"message": "still down"}}),
+            httpx.Response(404, json={"error": {"message": "fallback1 gone"}}),
+            httpx.Response(
+                200,
+                json=_chat_completion_json("From fallback 2", model="demo/fb2:free"),
+            ),
+        ]
+    )
+    with httpx.Client(verify=False) as http_client:
+        client = OpenRouterClient(
+            api_key="sk-or-test",
+            model="demo/primary:free",
+            fallback_models=["demo/fb1:free", "demo/fb2:free"],
+            cache_mode="off",
+            max_retries=1,
+            backoff_base=0.5,
+            http_client=http_client,
+            sleep_fn=slept.append,
+            jitter_fn=lambda _a, _b: 0.0,
+        )
+        res = client.chat([{"role": "user", "content": "hi"}])
+
+    sent_models = [json.loads(call.request.content)["model"] for call in route.calls]
+    assert sent_models == [
+        "demo/primary:free",
+        "demo/primary:free",
+        "demo/fb1:free",
+        "demo/fb2:free",
+    ]
+    assert res.text == "From fallback 2"
+    assert res.model == "demo/fb2:free"
+    assert slept == [0.5]
+
+
+@respx.mock
+def test_all_models_failing_raises_llm_unavailable_without_leaking_key() -> None:
+    secret_key = "sk-or-very-secret-sentinel"
+    respx.post(CHAT_URL).mock(
+        return_value=httpx.Response(502, json={"error": {"message": f"bad {secret_key}"}})
+    )
+    store = InMemoryLLMStore()
+    with httpx.Client(verify=False) as http_client:
+        client = OpenRouterClient(
+            api_key=secret_key,
+            model="demo/primary:free",
+            fallback_models=["demo/fb1:free"],
+            store=store,
+            cache_mode="off",
+            max_retries=1,
+            http_client=http_client,
+            sleep_fn=lambda _s: None,
+            jitter_fn=lambda _a, _b: 0.0,
+        )
+        with pytest.raises(LLMUnavailable) as exc_info:
+            client.chat([{"role": "user", "content": "hi"}])
+
+    assert secret_key not in str(exc_info.value)
+    assert len(store.usage_records) == 2
+    assert all(rec.success is False for rec in store.usage_records)

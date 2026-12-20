@@ -1,10 +1,13 @@
 import json
+import logging
+import random
 import re
 import time
 from collections.abc import Callable, Sequence
 from typing import Any
 
 import httpx
+import openai
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_openai import ChatOpenAI
 from pydantic import BaseModel, SecretStr, ValidationError
@@ -13,12 +16,14 @@ from app.config import Settings
 from app.db.llm_store import InMemoryLLMStore, LLMStore, LLMUsageRecord
 from app.llm.base import ChatMessage, LLMResponse, LLMUsage, ToolCall, normalize_messages
 from app.llm.cache import CacheMode, LLMResponseCache, build_cache_key
-from app.llm.exceptions import LLMConfigError, StructuredOutputError
+from app.llm.exceptions import LLMConfigError, LLMUnavailable, StructuredOutputError
 from app.llm.quota import DailyQuotaGuard, RPMLimiter
 
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 AUTO_ROUTER_MODEL_ID = "openrouter/free"
 _CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*(.*?)\s*```$", re.DOTALL | re.IGNORECASE)
+
+logger = logging.getLogger(__name__)
 
 
 def validate_model_id(model: str | None, *, allow_paid_models: bool = False) -> str:
@@ -127,6 +132,45 @@ def _parse_structured_output(text: str, schema: type[BaseModel]) -> BaseModel:
     return schema.model_validate(data)
 
 
+def _parse_retry_after(exc: Exception) -> float | None:
+    response = getattr(exc, "response", None)
+    if response is None:
+        return None
+    raw = response.headers.get("retry-after")
+    if raw is None:
+        return None
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return None
+
+
+def _is_retryable_exception(exc: Exception) -> bool:
+    if isinstance(
+        exc,
+        (
+            openai.RateLimitError,
+            openai.APITimeoutError,
+            openai.APIConnectionError,
+            openai.InternalServerError,
+            httpx.TimeoutException,
+            httpx.TransportError,
+        ),
+    ):
+        return True
+    if isinstance(exc, openai.APIStatusError):
+        return exc.status_code in {408, 429} or 500 <= exc.status_code < 600
+    return False
+
+
+def _is_fallback_eligible(exc: Exception) -> bool:
+    if _is_retryable_exception(exc):
+        return True
+    if isinstance(exc, openai.NotFoundError):
+        return True
+    return isinstance(exc, openai.APIStatusError) and exc.status_code == 404
+
+
 class OpenRouterClient:
     def __init__(
         self,
@@ -140,10 +184,15 @@ class OpenRouterClient:
         rpm_limit: int = 20,
         cache_mode: CacheMode = "readwrite",
         timeout: float = 60.0,
+        max_retries: int = 2,
+        backoff_base: float = 1.0,
+        max_backoff: float = 60.0,
         http_client: httpx.Client | None = None,
         quota_guard: DailyQuotaGuard | None = None,
         rpm_limiter: RPMLimiter | None = None,
         clock_fn: Callable[[], float] = time.perf_counter,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        jitter_fn: Callable[[float, float], float] = random.uniform,
     ) -> None:
         self.model = validate_model_id(model, allow_paid_models=allow_paid_models)
         self.fallback_models = [
@@ -155,8 +204,13 @@ class OpenRouterClient:
         self.rpm_limiter = rpm_limiter or RPMLimiter(rpm_limit=rpm_limit)
         self.cache = LLMResponseCache(self._store, mode=cache_mode)
         self._timeout = timeout
+        self._max_retries = max_retries
+        self._backoff_base = backoff_base
+        self._max_backoff = max_backoff
         self._http_client = http_client
         self._clock = clock_fn
+        self._sleep = sleep_fn
+        self._jitter = jitter_fn
 
     @classmethod
     def from_settings(
@@ -201,22 +255,106 @@ class OpenRouterClient:
             http_socket_options=(),
         )
 
-    def _invoke_once(
+    def _compute_backoff(self, exc: Exception, attempt: int) -> float:
+        retry_after = _parse_retry_after(exc)
+        if retry_after is not None:
+            return min(retry_after, self._max_backoff)
+        base = self._backoff_base * (2**attempt)
+        jitter = max(0.0, self._jitter(0.0, self._backoff_base * 0.5))
+        return min(base + jitter, self._max_backoff)
+
+    def _sanitize_error_text(self, text: str) -> str:
+        if self._api_key is None:
+            return text
+        secret = self._api_key.get_secret_value()
+        return text.replace(secret, "[REDACTED]") if secret else text
+
+    def _invoke_with_resilience(
         self,
-        model_id: str,
         lc_messages: list[BaseMessage],
         *,
         tools: Sequence[dict[str, Any]] | None,
         temperature: float,
-    ) -> tuple[AIMessage, float]:
-        self.quota_guard.check_and_consume()
-        self.rpm_limiter.acquire()
-        llm = self._build_chat_model(model_id, temperature=temperature)
-        runnable: Any = llm.bind_tools(list(tools)) if tools else llm
-        start = self._clock()
-        ai_message = runnable.invoke(lc_messages)
-        latency = max(0.0, self._clock() - start)
-        return ai_message, latency
+        preferred_model: str | None = None,
+    ) -> tuple[AIMessage, float, str]:
+        if preferred_model is not None:
+            models_to_try = [preferred_model]
+        else:
+            models_to_try = [self.model, *self.fallback_models]
+
+        last_exc: Exception | None = None
+        for model_id in models_to_try:
+            for attempt in range(self._max_retries + 1):
+                self.quota_guard.check_and_consume()
+                self.rpm_limiter.acquire()
+                llm = self._build_chat_model(model_id, temperature=temperature)
+                runnable: Any = llm.bind_tools(list(tools)) if tools else llm
+                start = self._clock()
+                try:
+                    ai_message = runnable.invoke(lc_messages)
+                    latency = max(0.0, self._clock() - start)
+                    used_model = str(
+                        (ai_message.response_metadata or {}).get("model_name") or model_id
+                    )
+                    return ai_message, latency, used_model
+                except (
+                    openai.APIError,
+                    httpx.TimeoutException,
+                    httpx.TransportError,
+                ) as exc:
+                    latency = max(0.0, self._clock() - start)
+                    last_exc = exc
+                    if isinstance(exc, (openai.AuthenticationError, openai.PermissionDeniedError)):
+                        self._record_usage(
+                            model=model_id,
+                            usage=LLMUsage(),
+                            latency=latency,
+                            cache_hit=False,
+                            success=False,
+                            error_type=type(exc).__name__,
+                        )
+                        raise LLMUnavailable(
+                            "OpenRouter authentication or permission error "
+                            f"(HTTP {getattr(exc, 'status_code', 'unknown')}). "
+                            "Check OPENROUTER_API_KEY."
+                        ) from exc
+
+                    if _is_retryable_exception(exc) and attempt < self._max_retries:
+                        delay = self._compute_backoff(exc, attempt)
+                        logger.warning(
+                            "Transient LLM failure on %s (%s); retrying in %.2fs",
+                            model_id,
+                            type(exc).__name__,
+                            delay,
+                        )
+                        self._sleep(delay)
+                        continue
+
+                    self._record_usage(
+                        model=model_id,
+                        usage=LLMUsage(),
+                        latency=latency,
+                        cache_hit=False,
+                        success=False,
+                        error_type=type(exc).__name__,
+                    )
+                    if _is_fallback_eligible(exc):
+                        logger.warning(
+                            "Model %s failed (%s); trying next fallback if available.",
+                            model_id,
+                            type(exc).__name__,
+                        )
+                        break
+
+                    raise LLMUnavailable(
+                        f"OpenRouter request failed for {model_id}: "
+                        f"{self._sanitize_error_text(str(exc))}"
+                    ) from exc
+
+        detail = self._sanitize_error_text(str(last_exc)) if last_exc else "unknown error"
+        raise LLMUnavailable(
+            f"All configured models failed ({', '.join(models_to_try)}): {detail}"
+        ) from last_exc
 
     def _record_usage(
         self,
@@ -269,8 +407,7 @@ class OpenRouterClient:
             return cached
 
         lc_messages = _to_langchain_messages(normalized, response_schema)
-        ai_message, latency = self._invoke_once(
-            self.model,
+        ai_message, latency, used_model = self._invoke_with_resilience(
             lc_messages,
             tools=tools,
             temperature=temperature,
@@ -278,7 +415,6 @@ class OpenRouterClient:
         text = _extract_text(ai_message.content)
         usage = _extract_usage(ai_message)
         tool_calls = _extract_tool_calls(ai_message)
-        used_model = str((ai_message.response_metadata or {}).get("model_name") or self.model)
 
         parsed: BaseModel | None = None
         if response_schema is not None:
@@ -296,11 +432,11 @@ class OpenRouterClient:
                         )
                     ),
                 ]
-                ai_retry, retry_latency = self._invoke_once(
-                    self.model,
+                ai_retry, retry_latency, used_model = self._invoke_with_resilience(
                     repair_messages,
                     tools=tools,
                     temperature=temperature,
+                    preferred_model=used_model,
                 )
                 text = _extract_text(ai_retry.content)
                 retry_usage = _extract_usage(ai_retry)
@@ -310,7 +446,6 @@ class OpenRouterClient:
                 )
                 latency += retry_latency
                 tool_calls = _extract_tool_calls(ai_retry)
-                used_model = str((ai_retry.response_metadata or {}).get("model_name") or used_model)
                 try:
                     parsed = _parse_structured_output(text, response_schema)
                 except (json.JSONDecodeError, ValidationError) as second_err:
