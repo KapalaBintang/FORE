@@ -14,7 +14,11 @@ def test_pgvector_migration_exists_and_enables_extension() -> None:
 
 def test_ingestion_schema_migration_defines_required_tables() -> None:
     files = [p.name for p in list_migration_files(MIGRATION_DIR)]
-    assert files[:2] == ["0001_enable_pgvector.sql", "0002_ingestion_schema.sql"]
+    assert files[:3] == [
+        "0001_enable_pgvector.sql",
+        "0002_ingestion_schema.sql",
+        "0003_llm_tables.sql",
+    ]
 
     sql = (MIGRATION_DIR / "0002_ingestion_schema.sql").read_text(encoding="utf-8")
     for table in (
@@ -29,3 +33,9 @@ def test_ingestion_schema_migration_defines_required_tables() -> None:
     ):
         assert f"CREATE TABLE IF NOT EXISTS {table}" in sql
     assert sql.count("version_window TEXT NOT NULL") >= 7
+
+
+def test_llm_tables_migration_defines_quota_cache_and_usage() -> None:
+    sql = (MIGRATION_DIR / "0003_llm_tables.sql").read_text(encoding="utf-8")
+    for table in ("llm_daily_quota", "llm_cache", "llm_usage"):
+        assert f"CREATE TABLE IF NOT EXISTS {table}" in sql

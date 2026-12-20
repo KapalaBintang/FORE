@@ -1,9 +1,10 @@
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 
 import psycopg
 import pytest
 
 from app.config import Settings
+from app.db.llm_store import LLMUsageRecord, PostgresLLMStore
 from app.db.migrations import run_migrations
 from app.db.repository import PostgresIngestionStore
 from app.ingestion.models import (
@@ -147,4 +148,45 @@ def test_migrations_and_idempotent_upserts_against_postgres() -> None:
     finally:
         with psycopg.connect(url) as conn, conn.cursor() as cur:
             cur.execute("DELETE FROM packages WHERE name = %s", (pkg,))
+            conn.commit()
+
+
+def test_llm_store_quota_cache_and_usage_against_postgres() -> None:
+    url = _postgres_url_or_skip()
+    run_migrations(url)
+
+    store = PostgresLLMStore(url)
+    test_day = date(2099, 12, 31)
+    test_key = "__test_llm_cache_key__"
+    test_model = "__test_model__:free"
+
+    try:
+        assert store.get_daily_count(test_day) == 0
+        assert store.increment_daily_count(test_day) == 1
+        assert store.increment_daily_count(test_day) == 2
+        assert store.get_daily_count(test_day) == 2
+
+        assert store.get_cached_response(test_key) is None
+        store.put_cached_response(test_key, test_model, {"text": "OK", "model": test_model})
+        assert store.get_cached_response(test_key) == {"text": "OK", "model": test_model}
+
+        store.record_usage(
+            LLMUsageRecord(
+                utc_date=test_day,
+                model=test_model,
+                prompt_tokens=10,
+                completion_tokens=4,
+                latency_ms=123.4,
+                cache_hit=False,
+            )
+        )
+        with psycopg.connect(url) as conn, conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) FROM llm_usage WHERE model = %s", (test_model,))
+            row = cur.fetchone()
+            assert row is not None and row[0] == 1
+    finally:
+        with psycopg.connect(url) as conn, conn.cursor() as cur:
+            cur.execute("DELETE FROM llm_daily_quota WHERE utc_date = %s", (test_day,))
+            cur.execute("DELETE FROM llm_cache WHERE cache_key = %s", (test_key,))
+            cur.execute("DELETE FROM llm_usage WHERE model = %s", (test_model,))
             conn.commit()
