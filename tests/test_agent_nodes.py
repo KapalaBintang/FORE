@@ -5,11 +5,12 @@ import pytest
 from app.agent.gateway import ToolResult
 from app.agent.nodes import (
     dispatch_collect,
+    make_collect_node,
     make_plan_node,
     make_resolve_node,
     route_after_resolve,
 )
-from app.agent.state import initial_agent_state
+from app.agent.state import CollectionTask, CollectTaskInput, initial_agent_state
 from app.mcp_server.errors import MCPErrorPayload
 
 
@@ -110,3 +111,90 @@ async def test_resolve_and_plan_nodes_happy_path_and_tag_failure_route() -> None
     bad_state["resolved"] = bad_update["resolved"]
     assert bad_update["stop_reason"] == "tag_mapping_failed"
     assert route_after_resolve(bad_state) == "finalize"
+
+
+@pytest.mark.asyncio
+async def test_collect_node_retries_once_and_handles_persistent_failure() -> None:
+    transient_gw = _StubGateway(
+        {
+            "search_prs": [
+                ToolResult(
+                    tool_name="search_prs",
+                    ok=False,
+                    error=MCPErrorPayload(
+                        code="upstream_error", message="temp 503", retryable=True
+                    ),
+                ),
+                ToolResult(
+                    tool_name="search_prs",
+                    ok=True,
+                    data={
+                        "items": [
+                            {
+                                "evidence_id": "ev_pr_3301",
+                                "source_type": "pr",
+                                "url": "https://github.com/encode/httpx/pull/3301",
+                                "snippet": "Drop proxies",
+                                "number": 3301,
+                                "title": "Drop deprecated proxies kwarg",
+                                "body": "Removes proxies argument.",
+                                "untrusted": True,
+                            }
+                        ],
+                        "truncated": True,
+                    },
+                ),
+            ]
+        }
+    )
+
+    pr_task = CollectionTask(
+        source="prs",
+        tool_name="search_prs",
+        arguments={"package": "httpx", "from_version": "0.27.0", "to_version": "0.28.0"},
+    )
+    payload = CollectTaskInput(
+        task=pr_task,
+        package="httpx",
+        from_version="0.27.0",
+        to_version="0.28.0",
+        repo_override=None,
+    )
+    out = await make_collect_node(transient_gw)(payload)
+    assert len(transient_gw.calls) == 2
+    assert len(out["evidence"]) == 1
+    assert out["evidence"][0].evidence_id == "ev_pr_3301"
+    assert out["source_outcomes"][0].ok is True
+    assert out["source_outcomes"][0].retried is True
+    assert out["source_outcomes"][0].truncated is True
+
+    # Persistent failure retries once then records error outcome without raising.
+    failing_gw = _StubGateway(
+        {
+            "compare_versions": [
+                ToolResult(
+                    tool_name="compare_versions",
+                    ok=False,
+                    error=MCPErrorPayload(code="not_found", message="compare missing"),
+                )
+            ]
+        }
+    )
+    comp_task = CollectionTask(
+        source="compare",
+        tool_name="compare_versions",
+        arguments={"package": "httpx", "from_version": "0.27.0", "to_version": "0.28.0"},
+    )
+    fail_out = await make_collect_node(failing_gw)(
+        CollectTaskInput(
+            task=comp_task,
+            package="httpx",
+            from_version="0.27.0",
+            to_version="0.28.0",
+            repo_override=None,
+        )
+    )
+    assert len(failing_gw.calls) == 2
+    assert fail_out["evidence"] == []
+    assert fail_out["source_outcomes"][0].ok is False
+    assert fail_out["source_outcomes"][0].error_code == "not_found"

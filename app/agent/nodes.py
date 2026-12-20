@@ -9,10 +9,13 @@ from app.agent.state import (
     CollectionTask,
     CollectTaskInput,
     EvidenceRecord,
+    PlanSource,
     ResolvedMeta,
+    SourceOutcome,
 )
 
 NodeFn = Callable[[AgentState], Awaitable[dict[str, Any]]]
+CollectNodeFn = Callable[[CollectTaskInput], Awaitable[dict[str, Any]]]
 
 
 async def call_tool_with_retry(
@@ -182,3 +185,177 @@ def dispatch_collect(state: AgentState) -> list[Send]:
         )
         for task in state.get("plan", [])
     ]
+
+
+def _extract_evidence_from_tool(
+    source: PlanSource,
+    data: dict[str, Any],
+) -> list[EvidenceRecord]:
+    records: list[EvidenceRecord] = []
+
+    if source == "compare":
+        raw_entries: list[tuple[str, dict[str, Any]]] = [
+            ("file", item) for item in data.get("files", [])
+        ]
+        raw_entries.extend(("commit", item) for item in data.get("commits", []))
+        raw_entries.extend(("diff", item) for item in data.get("diff_chunks", []))
+        for kind, item in raw_entries:
+            ev_id = str(item.get("evidence_id", ""))
+            url = str(item.get("url", ""))
+            if not ev_id or not url:
+                continue
+            snippet = str(item.get("snippet", ""))
+            if kind == "file":
+                title = str(item.get("filename") or "")
+                raw_text = snippet
+                meta = {
+                    "filename": title,
+                    "status": item.get("status"),
+                    "additions": item.get("additions", 0),
+                    "deletions": item.get("deletions", 0),
+                    "has_patch": bool(item.get("has_patch", False)),
+                }
+            elif kind == "commit":
+                sha = str(item.get("sha") or "")[:10]
+                title = f"Commit {sha}" if sha else None
+                raw_text = str(item.get("message") or snippet)
+                meta = {"sha": item.get("sha"), "author": item.get("author")}
+            else:
+                title = str(item.get("filename") or "")
+                raw_text = str(item.get("diff_chunk") or snippet)
+                meta = {
+                    "filename": title,
+                    "start_line": item.get("start_line"),
+                    "end_line": item.get("end_line"),
+                }
+            records.append(
+                EvidenceRecord.bounded(
+                    evidence_id=ev_id,
+                    source_group="compare",
+                    source_type=str(item.get("source_type", "compare_file")),
+                    url=url,
+                    title=title,
+                    snippet=snippet,
+                    raw_text=raw_text,
+                    untrusted=bool(item.get("untrusted", True)),
+                    metadata=meta,
+                )
+            )
+        return records
+
+    for item in data.get("items", []):
+        ev_id = str(item.get("evidence_id", ""))
+        url = str(item.get("url", ""))
+        if not ev_id or not url:
+            continue
+        snippet = str(item.get("snippet", ""))
+        if source == "releases":
+            title = str(item.get("name") or item.get("tag_name") or "") or None
+            raw_text = str(item.get("body") or snippet)
+            meta = {"tag_name": item.get("tag_name"), "published_at": item.get("published_at")}
+        elif source == "changelog":
+            title = str(item.get("heading") or item.get("source_path") or "") or None
+            raw_text = str(item.get("body") or snippet)
+            meta = {"source_path": item.get("source_path"), "version": item.get("version")}
+        elif source == "prs":
+            num = item.get("number")
+            pr_title = str(item.get("title") or "")
+            title = f"PR #{num}: {pr_title}" if num is not None else pr_title or None
+            body = str(item.get("body") or "")
+            raw_text = f"{pr_title}\n{body}".strip() if body else (pr_title or snippet)
+            meta = {
+                "number": num,
+                "labels": list(item.get("labels", [])),
+                "merged_at": item.get("merged_at"),
+            }
+        elif source == "issues":
+            num = item.get("number")
+            iss_title = str(item.get("title") or "")
+            title = f"Issue #{num}: {iss_title}" if num is not None else iss_title or None
+            body = str(item.get("body") or "")
+            raw_text = f"{iss_title}\n{body}".strip() if body else (iss_title or snippet)
+            meta = {
+                "number": num,
+                "state": item.get("state"),
+                "labels": list(item.get("labels", [])),
+                "comments": item.get("comments", 0),
+            }
+        else:
+            title = str(item.get("title") or "") or None
+            raw_text = str(item.get("content") or snippet)
+            meta = {
+                "chunk_id": item.get("chunk_id"),
+                "origin_source_type": item.get("origin_source_type"),
+                "score": item.get("score"),
+            }
+
+        records.append(
+            EvidenceRecord.bounded(
+                evidence_id=ev_id,
+                source_group=source,
+                source_type=str(item.get("source_type", source)),
+                url=url,
+                title=title,
+                snippet=snippet,
+                raw_text=raw_text,
+                untrusted=bool(item.get("untrusted", True)),
+                metadata=meta,
+            )
+        )
+    return records
+
+
+def make_collect_node(gateway: ToolGateway) -> CollectNodeFn:
+    """Collect evidence for a single planned source (invoked in parallel via Send)."""
+
+    async def collect_node(payload: CollectTaskInput) -> dict[str, Any]:
+        task = payload["task"]
+        result, retried = await call_tool_with_retry(gateway, task.tool_name, task.arguments)
+
+        if not result.ok:
+            err = result.error
+            outcome = SourceOutcome(
+                source=task.source,
+                tool_name=task.tool_name,
+                ok=False,
+                item_count=0,
+                error_code=err.code if err is not None else "upstream_error",
+                error_message=err.message if err is not None else "Tool call failed.",
+                retried=retried,
+            )
+            return {
+                "evidence": [],
+                "source_outcomes": [outcome],
+                "steps_used": 1,
+            }
+
+        data = result.data
+        records = _extract_evidence_from_tool(task.source, data)
+
+        truncated = bool(
+            data.get("truncated")
+            or data.get("upstream_commits_truncated")
+            or data.get("upstream_files_truncated")
+        )
+        trunc_note: str | None = None
+        if truncated:
+            trunc_note = (
+                f"Source '{task.source}' ({task.tool_name}) was truncated at configured tool cap."
+            )
+
+        outcome = SourceOutcome(
+            source=task.source,
+            tool_name=task.tool_name,
+            ok=True,
+            item_count=len(records),
+            truncated=truncated,
+            truncation_note=trunc_note,
+            retried=retried,
+        )
+        return {
+            "evidence": records,
+            "source_outcomes": [outcome],
+            "steps_used": 1,
+        }
+
+    return collect_node
