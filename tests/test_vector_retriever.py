@@ -102,3 +102,58 @@ def test_vector_retriever_raises_when_index_not_built_and_handles_blank_query() 
         retriever.retrieve("breaking changes")
     with pytest.raises(ValueError):
         retriever.retrieve("breaking changes", top_k=0)
+
+
+def test_filtered_search_returns_k_results_when_filter_drops_most_candidates() -> None:
+    embedder = HashEmbedder(model_name="test/filter-16", dimension=16)
+    chunker = FixedSizeChunker(chunk_size=100, chunk_overlap=20)
+    store = InMemoryChunkStore()
+
+    docs = [
+        SourceDocument(
+            package="other-pkg",
+            version_window="1.0.0..2.0.0",
+            source_type="changelog",
+            source_id=f"other-{i}",
+            url=f"https://github.com/org/other/issues/{i}",
+            text=f"Removed proxies argument breaking change {i}",
+        )
+        for i in range(90)
+    ]
+    docs.extend(
+        SourceDocument(
+            package="target-pkg",
+            version_window="1.0.0..2.0.0",
+            source_type="changelog",
+            source_id=f"target-{i}",
+            url=f"https://github.com/org/target/blob/v2.0.0/CHANGELOG.md#{i}",
+            text=f"Target release note entry {i} changed config defaults",
+        )
+        for i in range(7)
+    )
+    chunks = chunker.chunk_many(docs)
+    embeddings = embedder.embed_texts([c.content for c in chunks])
+    store.ensure_index(
+        embedding_model=embedder.model_name,
+        embedding_dim=embedder.dimension,
+        chunker_name=chunker.name,
+    )
+    store.upsert_chunks(
+        chunks,
+        embeddings,
+        embedding_model=embedder.model_name,
+        embedding_dim=embedder.dimension,
+    )
+
+    retriever = VectorRetriever(embedder=embedder, store=store)
+    hits = retriever.retrieve(
+        "Removed proxies argument breaking change",
+        top_k=5,
+        package="target-pkg",
+        version_window="1.0.0..2.0.0",
+        source_types=["changelog"],
+    )
+    assert len(hits) == 5
+    assert all(h.chunk.package == "target-pkg" for h in hits)
+    assert all(h.chunk.version_window == "1.0.0..2.0.0" for h in hits)
+    assert all(h.chunk.source_type == "changelog" for h in hits)

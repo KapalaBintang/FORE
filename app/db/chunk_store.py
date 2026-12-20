@@ -457,8 +457,13 @@ class PostgresChunkStore:
             version_window=version_window,
             source_types=source_types,
         )
+        has_filter = package is not None or version_window is not None or bool(source_types)
 
         with self._connect() as conn, conn.cursor() as cur:
+            if has_filter:
+                # Ensure HNSW continues scanning past ef_search when selective filters drop
+                # top unfiltered candidates (required on pgvector 0.8+ where default is 'off').
+                cur.execute("SET LOCAL hnsw.iterative_scan = strict_order")
             cur.execute(query, params)
             rows = cur.fetchall()
 

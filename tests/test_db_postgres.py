@@ -24,6 +24,7 @@ from app.ingestion.models import (
 from app.retrieval.embedder import HashEmbedder
 from app.retrieval.exceptions import EmbeddingModelMismatchError
 from app.retrieval.models import Chunk
+from app.retrieval.vector import VectorRetriever
 
 
 def _postgres_url_or_skip() -> str:
@@ -360,5 +361,129 @@ def test_vector_query_explain_matches_hnsw_index_expression() -> None:
     finally:
         with psycopg.connect(url) as conn, conn.cursor() as cur:
             cur.execute("DELETE FROM chunks WHERE package = %s", (pkg,))
+            cur.execute("DELETE FROM chunk_indexes WHERE index_name = 'default'")
+            conn.commit()
+
+
+def test_filtered_search_returns_k_results_when_filter_drops_most_candidates() -> None:
+    url = _postgres_url_or_skip()
+    run_migrations(url)
+
+    store = PostgresChunkStore(url)
+    target_pkg = "__test_filter_pkg__"
+    distractor_pkg = "__test_distractor_pkg__"
+    target_window = "1.0.0..2.0.0"
+
+    class _FixedDimEmbedder:
+        model_name = "test/filter-8"
+        dimension = 8
+        max_seq_length = 512
+
+        def count_tokens(self, text: str) -> int:
+            return len(text.split())
+
+        def embed_texts(self, texts: list[str]) -> list[list[float]]:
+            return [[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] for _ in texts]
+
+        def embed_query(self, query: str) -> list[float]:
+            _ = query
+            return [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+    chunks: list[Chunk] = []
+    vectors: list[list[float]] = []
+
+    # 153 distractors clustered near the query vector (far beyond hnsw.ef_search = 40).
+    for i in range(153):
+        pkg_name = distractor_pkg if i % 3 != 0 else target_pkg
+        window = target_window if i % 3 != 1 else "0.9.0..1.0.0"
+        src_type = "issue" if pkg_name == target_pkg and window == target_window else "changelog"
+        chunks.append(
+            Chunk(
+                chunk_id=f"__test_filt_dist_{i}__",
+                package=pkg_name,
+                version_window=window,
+                source_type=src_type,
+                source_id=f"dist-{i}",
+                url=f"https://github.com/org/other/issues/{i}",
+                normalized_url=f"https://github.com/org/other/issues/{i}",
+                content=f"Distractor chunk {i}",
+                token_count=3,
+                chunk_index=0,
+            )
+        )
+        vectors.append([1.0, 0.001 * (i + 1), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+
+    # 7 matching targets farther from the query than all 153 distractors.
+    for i in range(7):
+        chunks.append(
+            Chunk(
+                chunk_id=f"__test_filt_target_{i}__",
+                package=target_pkg,
+                version_window=target_window,
+                source_type="changelog",
+                source_id=f"target-{i}",
+                url=f"https://github.com/org/demo/blob/v2.0.0/CHANGELOG.md#{i}",
+                normalized_url="https://github.com/org/demo/blob/v2.0.0/CHANGELOG.md",
+                content=f"Target breaking change {i}",
+                token_count=4,
+                chunk_index=i,
+            )
+        )
+        vectors.append([0.3, 0.9 - 0.05 * i, 0.1 * i, 0.0, 0.0, 0.0, 0.0, 0.0])
+
+    try:
+        store.ensure_index(
+            embedding_model=_FixedDimEmbedder.model_name,
+            embedding_dim=_FixedDimEmbedder.dimension,
+            chunker_name="fixed_300_50",
+            rebuild=True,
+        )
+        store.upsert_chunks(
+            chunks,
+            vectors,
+            embedding_model=_FixedDimEmbedder.model_name,
+            embedding_dim=_FixedDimEmbedder.dimension,
+        )
+
+        # Verify retriever returns all k=5 filtered results in descending score order.
+        retriever = VectorRetriever(embedder=_FixedDimEmbedder(), store=store)
+        hits = retriever.retrieve(
+            "breaking",
+            top_k=5,
+            package=target_pkg,
+            version_window=target_window,
+            source_types=["changelog"],
+        )
+        assert len(hits) == 5
+        assert all(h.chunk.package == target_pkg for h in hits)
+        assert all(h.chunk.version_window == target_window for h in hits)
+        assert all(h.chunk.source_type == "changelog" for h in hits)
+        assert [h.score for h in hits] == sorted((h.score for h in hits), reverse=True)
+
+        # Also verify the forced HNSW path (ef_search=10 < 153 distractors) still returns k=5
+        # when hnsw.iterative_scan = strict_order is active.
+        q_vec = _FixedDimEmbedder().embed_query("breaking")
+        query, params = store.build_vector_search_query(
+            q_vec,
+            embedding_dim=8,
+            top_k=5,
+            package=target_pkg,
+            version_window=target_window,
+            source_types=["changelog"],
+        )
+        with psycopg.connect(url) as conn, conn.cursor() as cur:
+            cur.execute("ANALYZE chunks")
+            cur.execute("SET LOCAL enable_seqscan = off")
+            cur.execute("SET LOCAL enable_bitmapscan = off")
+            cur.execute("SET LOCAL hnsw.ef_search = 10")
+            cur.execute("SET LOCAL hnsw.iterative_scan = strict_order")
+            cur.execute(query, params)
+            iterative_rows = cur.fetchall()
+        assert len(iterative_rows) == 5
+    finally:
+        with psycopg.connect(url) as conn, conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM chunks WHERE package IN (%s, %s)", (target_pkg, distractor_pkg)
+            )
             cur.execute("DELETE FROM chunk_indexes WHERE index_name = 'default'")
             conn.commit()
