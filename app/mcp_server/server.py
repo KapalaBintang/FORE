@@ -9,6 +9,7 @@ from mcp.server.stdio import stdio_server
 from pydantic import BaseModel
 
 from app import __version__
+from app.agent.context import estimate_tokens_conservative
 from app.mcp_server.data_source import EvidenceDataSource
 from app.mcp_server.errors import MCPToolError, map_exception_to_error
 
@@ -100,6 +101,16 @@ def create_mcp_server(
             output = await spec.handler(validated)
             payload_dict = output.model_dump(mode="json")
             payload_json = output.model_dump_json()
+            if estimate_tokens_conservative(payload_json) > context.max_response_tokens + 250:
+                raise MCPToolError(
+                    "truncated",
+                    (
+                        f"Response from {params.name!r} exceeded hard token cap "
+                        f"({context.max_response_tokens} tokens)."
+                    ),
+                    retryable=False,
+                    hint="Retry with a smaller limit or narrower filter.",
+                )
             return types.CallToolResult(
                 content=[types.TextContent(type="text", text=payload_json)],
                 structured_content=payload_dict,

@@ -1,6 +1,8 @@
 import re
 from typing import Literal
 
+import httpx
+import psycopg
 from pydantic import BaseModel, ValidationError
 
 from app.ingestion.exceptions import (
@@ -27,9 +29,11 @@ ErrorCode = Literal[
 ]
 
 _HTML_DOC_RE = re.compile(r"(?is)<!doctype\s+html|<html\b|<head\b|<body\b")
+_TRACEBACK_RE = re.compile(r"(?is)traceback\s*\(most recent call last\)")
 _SECRET_RE = re.compile(
     r"(?i)(?:ghp_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|sk-or-[A-Za-z0-9_-]+"
-    r"|Bearer\s+[A-Za-z0-9._\-]+|postgresql://[^/\s]+@)"
+    r"|Bearer\s+[A-Za-z0-9._\-]+|postgresql://[^/\s]+@"
+    r"|(?:api_key|token|password|secret)\s*[=:]\s*[^\s,;\"']+)"
 )
 _MAX_ERROR_MESSAGE_LEN = 400
 
@@ -62,6 +66,8 @@ def sanitize_error_message(message: str) -> str:
     cleaned = message.replace("\x00", "").strip()
     if _HTML_DOC_RE.search(cleaned):
         return "Upstream service returned an HTML error response."
+    if _TRACEBACK_RE.search(cleaned):
+        return "Internal error while executing the tool."
     cleaned = _SECRET_RE.sub("[REDACTED]", cleaned)
     # Collapse newlines so multi-line tracebacks or raw payloads never leak.
     cleaned = " ".join(cleaned.splitlines()).strip()
@@ -155,6 +161,22 @@ def map_exception_to_error(exc: Exception) -> MCPErrorPayload:
             message=sanitize_error_message(str(exc)),
             retryable=bool(exc.status_code is None or exc.status_code >= 500),
             hint="Upstream GitHub API request failed; retry or switch DATA_SOURCE=db.",
+        )
+
+    if isinstance(exc, psycopg.OperationalError):
+        return MCPErrorPayload(
+            code="upstream_error",
+            message="Database is currently unreachable.",
+            retryable=True,
+            hint="Verify Postgres is running or switch DATA_SOURCE=snapshot.",
+        )
+
+    if isinstance(exc, httpx.HTTPError):
+        return MCPErrorPayload(
+            code="upstream_error",
+            message="Network error while contacting allowlisted upstream API.",
+            retryable=True,
+            hint="Retry shortly or switch DATA_SOURCE=db / snapshot.",
         )
 
     if isinstance(exc, (IngestionError, RetrievalError)):
