@@ -1,0 +1,251 @@
+from collections.abc import Sequence
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+from app.agent.context import estimate_messages_tokens
+from app.agent.nodes import NodeFn, compute_state_coverage
+from app.agent.prompts import SYNTHESIZE_PROMPT_VERSION, load_agent_prompt
+from app.agent.state import AgentBudgets, AgentState
+from app.llm.base import ChatMessage, LLMClient
+from app.report.schema import (
+    Coverage,
+    Finding,
+    LLMReportDraft,
+    Regression,
+    UpgradeReport,
+    Verdict,
+    enforce_coverage_rule,
+)
+
+
+class SynthesisDraft(BaseModel):
+    verdict: Verdict
+    summary: str
+    recommended_steps: list[str] = Field(default_factory=list)
+    not_found: list[str] = Field(default_factory=list)
+
+
+def derive_verdict_from_findings(
+    findings: Sequence[Finding],
+    coverage: Coverage,
+) -> Verdict:
+    """Deterministically derive verdict from supported findings and coverage."""
+    if coverage.is_low_coverage:
+        return "unknown"
+    supported = [f for f in findings if not f.unsupported]
+    if any(f.severity == "high" for f in supported):
+        return "high"
+    if any(f.severity == "medium" for f in supported):
+        return "medium"
+    if not supported:
+        return "low"
+    return "low"
+
+
+def _render_findings_only_prompt(
+    *,
+    package: str,
+    from_version: str,
+    to_version: str,
+    supported_findings: Sequence[Finding],
+    unsupported_findings: Sequence[Finding],
+    regressions: Sequence[Regression],
+    coverage: Coverage,
+) -> str:
+    lines = [
+        f"Package: {package}",
+        f"Upgrade: {from_version} -> {to_version}",
+        f"Coverage low: {coverage.is_low_coverage}",
+        f"Sources found: {', '.join(coverage.sources_found) or 'none'}",
+        f"Sources missing: {', '.join(coverage.sources_missing) or 'none'}",
+    ]
+    if coverage.low_coverage_reason:
+        lines.append(f"Low coverage reason: {coverage.low_coverage_reason}")
+    if coverage.truncation_notes:
+        lines.append("Truncation notes: " + "; ".join(coverage.truncation_notes))
+
+    lines.append("\n=== VERIFIED FINDINGS ===")
+    if not supported_findings:
+        lines.append("(None)")
+    else:
+        for f in supported_findings:
+            syms = ", ".join(f.affected_symbols) or "none"
+            ids = ", ".join(f.evidence_ids) or "none"
+            lines.append(
+                f"- [{f.severity.upper()}] {f.id} ({f.category}, confidence={f.confidence}, "
+                f"symbols={syms}, evidence_ids={ids}): {f.description}"
+            )
+
+    if unsupported_findings:
+        lines.append("\n=== FLAGGED UNSUPPORTED FINDINGS (EXCLUDED FROM VERDICT) ===")
+        for f in unsupported_findings:
+            reason = f.verification_note or "citation check failed"
+            lines.append(f"- {f.id}: {f.description} [excluded: {reason}]")
+
+    lines.append("\n=== POST-RELEASE REGRESSIONS ===")
+    if not regressions:
+        lines.append("(None)")
+    else:
+        for reg in regressions:
+            lines.append(f"- [{reg.status}] {reg.summary} ({reg.url})")
+
+    return "\n".join(lines)
+
+
+def build_deterministic_report(
+    state: AgentState,
+    *,
+    caveat: str | None = None,
+    mode: str = "agent",
+) -> UpgradeReport:
+    """Build a deterministic report from findings + coverage without calling the LLM."""
+    coverage = state.get("coverage") or compute_state_coverage(state)
+    findings = list(state.get("findings", []))
+    regressions = list(state.get("regressions", []))
+    supported = [f for f in findings if not f.unsupported]
+    unsupported = [f for f in findings if f.unsupported]
+
+    verdict = derive_verdict_from_findings(findings, coverage)
+    parts: list[str] = []
+    if caveat:
+        parts.append(caveat.strip())
+    if supported:
+        parts.append(
+            f"Identified {len(supported)} supported finding(s) for "
+            f"{state['package']} {state['from_version']} -> {state['to_version']}."
+        )
+    else:
+        parts.append(
+            f"No supported breaking findings identified for "
+            f"{state['package']} {state['from_version']} -> {state['to_version']}."
+        )
+    if unsupported:
+        parts.append(
+            f"{len(unsupported)} finding(s) failed citation verification and were excluded "
+            "from the verdict."
+        )
+
+    not_found = list(coverage.sources_missing)
+    for f in unsupported:
+        note = f"unsupported_finding:{f.id} ({f.verification_note or 'unverified citation'})"
+        if note not in not_found:
+            not_found.append(note)
+
+    draft = LLMReportDraft(
+        verdict=verdict,
+        summary=" ".join(parts).strip(),
+        findings=findings,
+        regressions=regressions,
+        recommended_steps=(
+            [f"Review {f.id} ({f.category}): {f.description}" for f in supported[:5]]
+            or ["Review cited release notes and run your test suite before upgrading."]
+        ),
+        not_found=not_found,
+    )
+    return enforce_coverage_rule(
+        draft,
+        package=state["package"],
+        from_version=state["from_version"],
+        to_version=state["to_version"],
+        mode=mode,
+        coverage=coverage,
+    )
+
+
+def make_synthesize_node(
+    llm: LLMClient,
+    *,
+    temperature: float = 0.0,
+) -> NodeFn:
+    """Write summary, verdict, and recommended steps from findings only, enforcing coverage."""
+
+    async def synthesize_node(state: AgentState) -> dict[str, Any]:
+        budgets = state.get("budgets") or AgentBudgets()
+        coverage = state.get("coverage") or compute_state_coverage(state)
+        findings = list(state.get("findings", []))
+        regressions = list(state.get("regressions", []))
+        supported = [f for f in findings if not f.unsupported]
+        unsupported = [f for f in findings if f.unsupported]
+
+        requests_used = state.get("requests_used", 0)
+        tokens_used = state.get("tokens_used", 0)
+
+        # If budget is already exhausted, synthesize deterministically with an explicit caveat.
+        if requests_used >= budgets.max_llm_requests or tokens_used >= budgets.max_tokens:
+            caveat = (
+                "Synthesized deterministically with partial budget because the LLM budget was "
+                "exhausted before synthesis."
+            )
+            report = build_deterministic_report(state, caveat=caveat, mode="agent")
+            return {
+                "report": report,
+                "steps_used": 1,
+            }
+
+        system_prompt = load_agent_prompt(SYNTHESIZE_PROMPT_VERSION)
+        user_prompt = _render_findings_only_prompt(
+            package=state["package"],
+            from_version=state["from_version"],
+            to_version=state["to_version"],
+            supported_findings=supported,
+            unsupported_findings=unsupported,
+            regressions=regressions,
+            coverage=coverage,
+        )
+        messages = [
+            ChatMessage(role="system", content=system_prompt),
+            ChatMessage(role="user", content=user_prompt),
+        ]
+        response = llm.chat(
+            messages,
+            response_schema=SynthesisDraft,
+            temperature=temperature,
+        )
+        parsed = (
+            response.parsed
+            if isinstance(response.parsed, SynthesisDraft)
+            else SynthesisDraft.model_validate_json(response.text)
+        )
+        reqs = max(1, int(getattr(response, "requests_made", 1)))
+        toks = response.usage.total_tokens or estimate_messages_tokens(messages)
+
+        # Never allow verdict "low" when supported high/medium findings exist.
+        proposed_verdict = parsed.verdict
+        derived = derive_verdict_from_findings(findings, coverage)
+        if proposed_verdict == "low" and derived in ("medium", "high"):
+            proposed_verdict = derived
+
+        not_found = list(parsed.not_found)
+        for missing in coverage.sources_missing:
+            if missing not in not_found:
+                not_found.append(missing)
+        for f in unsupported:
+            note = f"unsupported_finding:{f.id} ({f.verification_note or 'unverified citation'})"
+            if note not in not_found:
+                not_found.append(note)
+
+        draft = LLMReportDraft(
+            verdict=proposed_verdict,
+            summary=parsed.summary,
+            findings=findings,
+            regressions=regressions,
+            recommended_steps=parsed.recommended_steps,
+            not_found=not_found,
+        )
+        report = enforce_coverage_rule(
+            draft,
+            package=state["package"],
+            from_version=state["from_version"],
+            to_version=state["to_version"],
+            mode="agent",
+            coverage=coverage,
+        )
+        return {
+            "report": report,
+            "requests_used": reqs,
+            "tokens_used": toks,
+            "steps_used": 1,
+        }
+
+    return synthesize_node
