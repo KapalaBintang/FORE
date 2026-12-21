@@ -48,14 +48,17 @@ from evals.experiments.runner import (
 )
 from evals.runner import (
     ReportEvalOutput,
+    ReportMode,
     RetrievalEvalOutput,
+    format_report_comparison_markdown,
     format_report_table,
     format_retrieval_table,
     make_default_case_loader,
+    run_report_comparison,
     run_report_eval,
     run_retrieval_eval,
 )
-from evals.schema import load_eval_cases
+from evals.schema import SplitFilter, load_eval_cases
 
 app = typer.Typer(
     name="repo-analyst",
@@ -605,13 +608,23 @@ def _execute_eval(
     *,
     suite: Literal["retrieval", "report"],
     dataset: Path,
-    mode: Literal["baseline-a", "baseline-b"],
+    mode: ReportMode,
+    split: SplitFilter,
     top_k: int,
     limit: int | None,
     context_budget: int,
+    max_llm_requests: int,
     embedding_model: str,
+    snapshot_dir: Path | None,
+    compare_all: bool,
     out: Path | None,
-) -> tuple[RetrievalEvalOutput | ReportEvalOutput, Path]:
+    report_out: Path | None,
+) -> tuple[RetrievalEvalOutput | ReportEvalOutput | list[ReportEvalOutput], Path]:
+    if not dataset.is_file():
+        raise FileNotFoundError(
+            f"Evaluation dataset not found: {dataset}. "
+            "Create your verified dataset (see evals/README.md) before running evaluation."
+        )
     cases = load_eval_cases(dataset)
     run_migrations(settings.database_url)
 
@@ -631,9 +644,30 @@ def _execute_eval(
     ingestion_store = PostgresIngestionStore(settings.database_url)
     llm_store = PostgresLLMStore(settings.database_url)
     llm = OpenRouterClient.from_settings(settings, store=llm_store)
+    chunk_store = PostgresChunkStore(settings.database_url)
+
+    if compare_all:
+        embedder = SentenceTransformerEmbedder(model_name=embedding_model)
+        retriever = VectorRetriever(embedder=embedder, store=chunk_store)
+        return run_report_comparison(
+            cases,
+            dataset_label=str(dataset),
+            case_loader=make_default_case_loader(ingestion_store),
+            llm=llm,
+            retriever=retriever,
+            chunk_store=chunk_store,
+            snapshot_dir=snapshot_dir or settings.mcp_snapshot_dir,
+            split=split,
+            top_k=top_k,
+            context_token_budget=context_budget,
+            max_llm_requests=max_llm_requests,
+            model_name=settings.openrouter_model,
+            limit=limit,
+            report_out=report_out,
+        )
+
     retriever_opt: VectorRetriever | None = None
-    if mode == "baseline-b":
-        chunk_store = PostgresChunkStore(settings.database_url)
+    if mode in ("baseline-b", "agent"):
         embedder = SentenceTransformerEmbedder(model_name=embedding_model)
         retriever_opt = VectorRetriever(embedder=embedder, store=chunk_store)
 
@@ -644,8 +678,13 @@ def _execute_eval(
         llm=llm,
         mode=mode,
         retriever=retriever_opt,
+        chunk_store=chunk_store,
+        snapshot_dir=snapshot_dir or settings.mcp_snapshot_dir,
+        split=split,
         top_k=top_k,
         context_token_budget=context_budget,
+        max_llm_requests=max_llm_requests,
+        model_name=settings.openrouter_model,
         limit=limit,
         out_path=out,
     )
@@ -662,9 +701,13 @@ def eval_cmd(
         typer.Option("--dataset", help="Path to JSONL evaluation cases file."),
     ],
     mode: Annotated[
-        Literal["baseline-a", "baseline-b"],
-        typer.Option("--mode", help="Baseline mode for report suite."),
+        ReportMode,
+        typer.Option("--mode", help="Report mode: baseline-a, baseline-b, or agent."),
     ] = "baseline-b",
+    split: Annotated[
+        SplitFilter,
+        typer.Option("--split", help="Dataset split filter: dev, test, or all."),
+    ] = "all",
     top_k: Annotated[
         int,
         typer.Option("--top-k", min=1, help="Top-k for retrieval (default 5) or RAG."),
@@ -677,13 +720,38 @@ def eval_cmd(
         int | None,
         typer.Option("--context-budget", min=500, help="Max conservative prompt token budget."),
     ] = None,
+    max_llm_requests: Annotated[
+        int,
+        typer.Option("--max-llm-requests", min=1, help="Max LLM requests per case in agent mode."),
+    ] = 8,
     embedding_model: Annotated[
         str,
         typer.Option("--embedding-model", help="Embedding model name for vector retrieval."),
     ] = DEFAULT_EMBEDDING_MODEL,
+    snapshot_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--snapshot-dir",
+            help="Fallback directory of frozen JSONL snapshots for agent evaluation.",
+        ),
+    ] = None,
+    compare_all: Annotated[
+        bool,
+        typer.Option(
+            "--compare-all",
+            help="Run baseline-a, baseline-b, and agent on the same cases and write comparison.",
+        ),
+    ] = False,
     out: Annotated[
         Path | None,
         typer.Option("--out", help="Output JSON path (defaults to evals/results/...)."),
+    ] = None,
+    report_out: Annotated[
+        Path | None,
+        typer.Option(
+            "--report-out",
+            help="Markdown comparison output path (defaults to evals/reports/...).",
+        ),
     ] = None,
 ) -> None:
     """Run retrieval or report evaluation over a JSONL dataset."""
@@ -696,11 +764,16 @@ def eval_cmd(
             suite=suite,
             dataset=dataset,
             mode=mode,
+            split=split,
             top_k=top_k,
             limit=limit,
             context_budget=budget,
+            max_llm_requests=max_llm_requests,
             embedding_model=embedding_model,
+            snapshot_dir=snapshot_dir,
+            compare_all=compare_all,
             out=out,
+            report_out=report_out,
         )
     except (
         FileNotFoundError,
@@ -715,9 +788,20 @@ def eval_cmd(
 
     if isinstance(output, RetrievalEvalOutput):
         typer.echo(format_retrieval_table(output))
+        typer.echo(f"\nResults written to {result_path}")
+    elif isinstance(output, list):
+        typer.echo(
+            format_report_comparison_markdown(
+                output,
+                dataset_label=str(dataset),
+                split=split,
+                model_name=settings.openrouter_model,
+            )
+        )
+        typer.echo(f"Comparison report written to {result_path}")
     else:
         typer.echo(format_report_table(output))
-    typer.echo(f"\nResults written to {result_path}")
+        typer.echo(f"\nResults written to {result_path}")
 
 
 def _execute_experiments(

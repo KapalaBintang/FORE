@@ -1,19 +1,29 @@
+import time
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
+from langgraph.checkpoint.memory import InMemorySaver
 from pydantic import BaseModel, Field
 
 from app.agent.baseline_a import run_baseline_a
 from app.agent.baseline_b import build_rag_query, run_baseline_b
+from app.agent.checkpointer import run_async
+from app.agent.gateway import InProcessToolGateway
+from app.agent.graph import run_agent_graph
+from app.agent.state import AgentBudgets
+from app.db.chunk_store import ChunkStore
 from app.db.repository import IngestionStore
 from app.ingestion.exceptions import IngestionError
 from app.ingestion.models import IngestedCase
 from app.llm.base import LLMClient
 from app.llm.exceptions import QuotaExceeded
+from app.mcp_server.data_source import EvidenceDataSource
+from app.mcp_server.server import MCPServerContext
 from app.retrieval.indexer import load_case_from_snapshot
 from app.retrieval.vector import Retriever
+from evals.judges import CITATION_CHECK_PROMPT_VERSION, FINDING_MATCH_PROMPT_VERSION
 from evals.report_metrics import (
     ReportCaseMetrics,
     ReportSummaryMetrics,
@@ -27,10 +37,12 @@ from evals.retrieval_metrics import (
     aggregate_retrieval_metrics,
     compute_case_retrieval_metrics,
 )
-from evals.schema import EvalCase
+from evals.schema import EvalCase, SplitFilter, filter_cases_by_split
 
 DEFAULT_RESULTS_DIR = Path("evals/results")
+DEFAULT_REPORTS_DIR = Path("evals/reports")
 CaseLoader = Callable[[EvalCase], IngestedCase]
+ReportMode = Literal["baseline-a", "baseline-b", "agent"]
 
 
 class RetrievalEvalOutput(BaseModel):
@@ -44,8 +56,10 @@ class RetrievalEvalOutput(BaseModel):
 
 class ReportEvalOutput(BaseModel):
     suite: Literal["report"] = "report"
-    mode: Literal["baseline-a", "baseline-b"]
+    mode: ReportMode
     dataset: str
+    split: SplitFilter = "all"
+    model_name: str | None = None
     run_at: datetime
     limit: int | None = None
     stopped_reason: str | None = None
@@ -111,23 +125,43 @@ def run_retrieval_eval(
     return output, target
 
 
+def _resolve_case_snapshot_dir(case: EvalCase, fallback_dir: Path | None) -> Path:
+    if case.snapshot_path:
+        snap = Path(case.snapshot_path)
+        if not snap.is_file():
+            raise FileNotFoundError(f"Frozen snapshot for eval case {case.id!r} not found: {snap}")
+        return snap.parent
+    if fallback_dir is not None and fallback_dir.is_dir():
+        return fallback_dir
+    raise FileNotFoundError(
+        f"Eval case {case.id!r} requires a frozen snapshot (snapshot_path or --snapshot-dir); "
+        "agent evaluation never uses live data."
+    )
+
+
 def run_report_eval(
     cases: Sequence[EvalCase],
     *,
     dataset_label: str,
     case_loader: CaseLoader,
     llm: LLMClient,
-    mode: Literal["baseline-a", "baseline-b"] = "baseline-b",
+    mode: ReportMode = "baseline-b",
     retriever: Retriever | None = None,
+    chunk_store: ChunkStore | None = None,
+    snapshot_dir: Path | None = None,
+    split: SplitFilter = "all",
     top_k: int = 12,
     context_token_budget: int = 6000,
+    max_llm_requests: int = 8,
+    model_name: str | None = None,
     limit: int | None = None,
     out_path: Path | None = None,
 ) -> tuple[ReportEvalOutput, Path]:
     if mode == "baseline-b" and retriever is None:
         raise ValueError("baseline-b report evaluation requires a retriever")
 
-    selected = list(cases[:limit]) if limit is not None else list(cases)
+    filtered = filter_cases_by_split(cases, split)
+    selected = list(filtered[:limit]) if limit is not None else list(filtered)
     now = datetime.now(UTC)
     per_case: list[ReportCaseMetrics] = []
     stopped_reason: str | None = None
@@ -135,6 +169,12 @@ def run_report_eval(
     for case in selected:
         ingested = case_loader(case)
         try:
+            t0 = time.perf_counter()
+            llm_requests = 1
+            followup_skipped = False
+            verify_skipped = False
+            case_stop_reason: str | None = None
+
             if mode == "baseline-a":
                 report = run_baseline_a(
                     ingested,
@@ -142,7 +182,7 @@ def run_report_eval(
                     context_token_budget=context_token_budget,
                     temperature=0.0,
                 )
-            else:
+            elif mode == "baseline-b":
                 assert retriever is not None
                 report = run_baseline_b(
                     ingested,
@@ -152,7 +192,46 @@ def run_report_eval(
                     context_token_budget=context_token_budget,
                     temperature=0.0,
                 )
+            else:
+                case_snap_dir = _resolve_case_snapshot_dir(case, snapshot_dir)
+                ds = EvidenceDataSource(
+                    mode="snapshot",
+                    allow_live_fallback=False,
+                    snapshot_dir=case_snap_dir,
+                    chunk_store=chunk_store,
+                    retriever_override=retriever,
+                )
+                gateway = InProcessToolGateway(MCPServerContext(data_source=ds))
+                budgets = AgentBudgets(
+                    max_llm_requests=max_llm_requests,
+                    context_token_budget=context_token_budget,
+                )
+                final = run_async(
+                    run_agent_graph(
+                        gateway,
+                        package=case.package,
+                        from_version=case.from_version,
+                        to_version=case.to_version,
+                        llm=llm,
+                        budgets=budgets,
+                        checkpointer=InMemorySaver(),
+                        thread_id=f"eval:{case.id}",
+                        temperature=0.0,
+                    )
+                )
+                case_stop_reason = final.get("stop_reason")
+                if case_stop_reason == "quota_exceeded":
+                    stopped_reason = "quota_exceeded"
+                    break
+                report = final["report"]
+                assert report is not None
+                llm_requests = int(final.get("requests_used", 0) or 0)
+                trace = final.get("trace")
+                if trace is not None:
+                    followup_skipped = "followup" in trace.skipped_optional_nodes
+                    verify_skipped = "verify" in trace.skipped_optional_nodes
 
+            elapsed_ms = round(max(0.0, (time.perf_counter() - t0) * 1000.0), 2)
             evidence_map = build_evidence_map(ingested)
             metrics = evaluate_report_case(
                 case,
@@ -160,6 +239,15 @@ def run_report_eval(
                 evidence_map,
                 llm,
                 context_token_budget=context_token_budget,
+            )
+            metrics = metrics.model_copy(
+                update={
+                    "llm_requests": llm_requests,
+                    "latency_ms": elapsed_ms,
+                    "followup_skipped": followup_skipped,
+                    "verify_skipped": verify_skipped,
+                    "stop_reason": case_stop_reason,
+                }
             )
             per_case.append(metrics)
         except QuotaExceeded:
@@ -170,6 +258,8 @@ def run_report_eval(
     output = ReportEvalOutput(
         mode=mode,
         dataset=dataset_label,
+        split=split,
+        model_name=model_name,
         run_at=now,
         limit=limit,
         stopped_reason=stopped_reason,
@@ -180,6 +270,120 @@ def run_report_eval(
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(output.model_dump_json(indent=2) + "\n", encoding="utf-8")
     return output, target
+
+
+def format_report_comparison_markdown(
+    outputs: Sequence[ReportEvalOutput],
+    *,
+    dataset_label: str,
+    split: SplitFilter,
+    model_name: str | None = None,
+) -> str:
+    now_str = (
+        outputs[0].run_at.strftime("%Y-%m-%d %H:%M:%SZ")
+        if outputs
+        else datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%SZ")
+    )
+    case_count = outputs[0].summary.total_cases if outputs else 0
+    model_display = model_name or (outputs[0].model_name if outputs else None) or "unknown"
+
+    lines = [
+        "# Baseline vs Agent Evaluation Comparison",
+        "",
+        f"- **Date (UTC):** {now_str}",
+        f"- **Dataset:** `{dataset_label}`",
+        f"- **Split:** `{split}` ({case_count} case(s))",
+        f"- **Model:** `{model_display}`",
+        (
+            f"- **Judge prompts:** `{FINDING_MATCH_PROMPT_VERSION}`, "
+            f"`{CITATION_CHECK_PROMPT_VERSION}`"
+        ),
+        "",
+        (
+            "| Mode | Recall | Precision | Hidden Recall | Citation | Verdict | "
+            "Controls | Cov. Honesty | Reqs/Report | Followup Skipped | Verify Skipped | "
+            "p50 (ms) | p95 (ms) |"
+        ),
+        (
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | "
+            "---: | ---: |"
+        ),
+    ]
+
+    for out in outputs:
+        s = out.summary
+        ctrl = f"{s.control_pass_count}/{s.control_total}"
+        cov = f"{s.coverage_honest_count}/{s.coverage_honest_total}"
+        reqs = f"{s.mean_llm_requests:.2f}" if s.mean_llm_requests is not None else "n/a"
+        p50 = f"{s.latency_p50_ms:.1f}" if s.latency_p50_ms is not None else "-"
+        p95 = f"{s.latency_p95_ms:.1f}" if s.latency_p95_ms is not None else "-"
+        lines.append(
+            f"| `{out.mode}` | {_fmt_metric(s.mean_finding_recall)} | "
+            f"{_fmt_metric(s.mean_finding_precision)} | "
+            f"{_fmt_metric(s.hidden_finding_recall)} | "
+            f"{_fmt_metric(s.mean_citation_accuracy)} | "
+            f"{_fmt_metric(s.verdict_match_rate)} | "
+            f"{ctrl} | {cov} | {reqs} | {s.followup_skipped_count} | "
+            f"{s.verify_skipped_count} | {p50} | {p95} |"
+        )
+    lines.append("")
+    return "\n".join(lines)
+
+
+def run_report_comparison(
+    cases: Sequence[EvalCase],
+    *,
+    dataset_label: str,
+    case_loader: CaseLoader,
+    llm: LLMClient,
+    retriever: Retriever,
+    chunk_store: ChunkStore | None = None,
+    snapshot_dir: Path | None = None,
+    split: SplitFilter = "all",
+    top_k: int = 12,
+    context_token_budget: int = 6000,
+    max_llm_requests: int = 8,
+    model_name: str | None = None,
+    limit: int | None = None,
+    results_dir: Path = DEFAULT_RESULTS_DIR,
+    report_out: Path | None = None,
+) -> tuple[list[ReportEvalOutput], Path]:
+    """Run baseline-a, baseline-b, and agent on the exact same cases and write comparison table."""
+    now = datetime.now(UTC)
+    stamp = now.strftime("%Y%m%dT%H%M%SZ")
+    outputs: list[ReportEvalOutput] = []
+
+    for mode in ("baseline-a", "baseline-b", "agent"):
+        mode_typed: ReportMode = mode
+        out, _ = run_report_eval(
+            cases,
+            dataset_label=dataset_label,
+            case_loader=case_loader,
+            llm=llm,
+            mode=mode_typed,
+            retriever=retriever if mode_typed in ("baseline-b", "agent") else None,
+            chunk_store=chunk_store,
+            snapshot_dir=snapshot_dir,
+            split=split,
+            top_k=top_k,
+            context_token_budget=context_token_budget,
+            max_llm_requests=max_llm_requests,
+            model_name=model_name,
+            limit=limit,
+            out_path=results_dir / f"report_{mode_typed}_{split}_{stamp}.json",
+        )
+        outputs.append(out)
+
+    markdown = format_report_comparison_markdown(
+        outputs,
+        dataset_label=dataset_label,
+        split=split,
+        model_name=model_name,
+    )
+    target_md = report_out or (DEFAULT_REPORTS_DIR / f"agent_comparison_{split}.md")
+    target_md.parent.mkdir(parents=True, exist_ok=True)
+    target_md.write_text(markdown, encoding="utf-8")
+    return outputs, target_md
 
 
 def _fmt_metric(value: float | None) -> str:
@@ -239,6 +443,14 @@ def format_report_table(output: ReportEvalOutput) -> str:
         f"Coverage honesty: {s.coverage_honest_count}/{s.coverage_honest_total} | "
         f"Judge LLM calls: {s.total_judge_llm_calls}"
     )
+    if s.mean_llm_requests is not None or s.latency_p50_ms is not None:
+        reqs_s = f"{s.mean_llm_requests:.2f}" if s.mean_llm_requests is not None else "n/a"
+        p50_s = f"{s.latency_p50_ms:.1f}ms" if s.latency_p50_ms is not None else "-"
+        p95_s = f"{s.latency_p95_ms:.1f}ms" if s.latency_p95_ms is not None else "-"
+        lines.append(
+            f"Reqs/report: {reqs_s} | Followup skipped: {s.followup_skipped_count} | "
+            f"Verify skipped: {s.verify_skipped_count} | Latency p50/p95: {p50_s}/{p95_s}"
+        )
     if output.stopped_reason:
         lines.append(f"Stopped early: {output.stopped_reason} (rerun to resume from cache)")
     return "\n".join(lines)

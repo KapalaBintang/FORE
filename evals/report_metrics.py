@@ -1,4 +1,5 @@
 import json
+import math
 from collections.abc import Mapping, Sequence
 
 from pydantic import BaseModel, Field
@@ -65,6 +66,11 @@ class ReportCaseMetrics(BaseModel):
     control_pass: bool | None = None
     coverage_honest: bool | None = None
     judge_llm_calls: int = 0
+    llm_requests: int = 0
+    latency_ms: float | None = None
+    followup_skipped: bool = False
+    verify_skipped: bool = False
+    stop_reason: str | None = None
     finding_match_prompt_version: str = FINDING_MATCH_PROMPT_VERSION
     citation_check_prompt_version: str = CITATION_CHECK_PROMPT_VERSION
     gold_matches: list[GoldMatchDecision] = Field(default_factory=list)
@@ -84,6 +90,11 @@ class ReportSummaryMetrics(BaseModel):
     coverage_honest_count: int = 0
     coverage_honest_total: int = 0
     total_judge_llm_calls: int = 0
+    mean_llm_requests: float | None = None
+    followup_skipped_count: int = 0
+    verify_skipped_count: int = 0
+    latency_p50_ms: float | None = None
+    latency_p95_ms: float | None = None
 
 
 def build_evidence_map(case: IngestedCase) -> dict[str, str]:
@@ -377,6 +388,21 @@ def _mean_or_none(values: Sequence[float]) -> float | None:
     return round(sum(values) / len(values), 4)
 
 
+def _percentile(values: Sequence[float], pct: float) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(float(v) for v in values)
+    if len(ordered) == 1:
+        return round(ordered[0], 2)
+    pos = (pct / 100.0) * (len(ordered) - 1)
+    lo = math.floor(pos)
+    hi = math.ceil(pos)
+    if lo == hi:
+        return round(ordered[lo], 2)
+    weight = pos - lo
+    return round(ordered[lo] * (1.0 - weight) + ordered[hi] * weight, 2)
+
+
 def aggregate_report_metrics(results: Sequence[ReportCaseMetrics]) -> ReportSummaryMetrics:
     recalls = [r.finding_recall for r in results if r.finding_recall is not None]
     precisions = [r.finding_precision for r in results if r.finding_precision is not None]
@@ -387,6 +413,8 @@ def aggregate_report_metrics(results: Sequence[ReportCaseMetrics]) -> ReportSumm
     verdicts = [1.0 if r.verdict_match else 0.0 for r in results]
     controls = [r.control_pass for r in results if r.control_pass is not None]
     honesty = [r.coverage_honest for r in results if r.coverage_honest is not None]
+    requests_list = [float(r.llm_requests) for r in results if r.llm_requests > 0]
+    latencies = [r.latency_ms for r in results if r.latency_ms is not None]
 
     return ReportSummaryMetrics(
         total_cases=len(results),
@@ -400,4 +428,9 @@ def aggregate_report_metrics(results: Sequence[ReportCaseMetrics]) -> ReportSumm
         coverage_honest_count=sum(1 for h in honesty if h),
         coverage_honest_total=len(honesty),
         total_judge_llm_calls=sum(r.judge_llm_calls for r in results),
+        mean_llm_requests=_mean_or_none(requests_list),
+        followup_skipped_count=sum(1 for r in results if r.followup_skipped),
+        verify_skipped_count=sum(1 for r in results if r.verify_skipped),
+        latency_p50_ms=_percentile(latencies, 50.0),
+        latency_p95_ms=_percentile(latencies, 95.0),
     )

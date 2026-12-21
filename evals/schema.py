@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal
 
@@ -6,6 +7,8 @@ from pydantic import BaseModel, Field
 from app.report.schema import FindingCategory, Verdict
 
 CaseCategory = Literal["major", "minor_control", "hidden", "low_coverage"]
+CaseSplit = Literal["dev", "test"]
+SplitFilter = Literal["dev", "test", "all"]
 
 
 class GoldFinding(BaseModel):
@@ -22,6 +25,7 @@ class EvalCase(BaseModel):
     category: CaseCategory
     gold_findings: list[GoldFinding] = Field(default_factory=list)
     expected_verdict: Verdict
+    split: CaseSplit | None = None
     notes: str = ""
     snapshot_path: str | None = None
 
@@ -51,3 +55,12 @@ def load_eval_cases(dataset_path: Path) -> list[EvalCase]:
                 f"Invalid eval case on line {line_no} of {dataset_path}: {exc}"
             ) from exc
     return cases
+
+
+def filter_cases_by_split(
+    cases: Sequence[EvalCase],
+    split: SplitFilter = "all",
+) -> list[EvalCase]:
+    if split == "all":
+        return list(cases)
+    return [case for case in cases if case.split == split]
