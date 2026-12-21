@@ -17,6 +17,22 @@ class NodeTraceEntry(BaseModel):
     elapsed_ms: float = Field(default=0.0, ge=0.0)
 
 
+class NodeStreamEvent(BaseModel):
+    """Concise per-node progress event safe for CLI output (no secrets or raw text)."""
+
+    node: str
+    status: NodeStatus
+    requests_used: int = Field(default=0, ge=0)
+    elapsed_s: float = Field(default=0.0, ge=0.0)
+
+
+def format_stream_line(event: NodeStreamEvent) -> str:
+    return (
+        f"[agent] {event.node:<18} | status={event.status:<7} | "
+        f"llm_reqs={event.requests_used} | elapsed={event.elapsed_s:.2f}s"
+    )
+
+
 class AgentRunTrace(BaseModel):
     thread_id: str | None = None
     stop_reason: str

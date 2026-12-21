@@ -1,4 +1,5 @@
 import time
+from collections.abc import Callable
 from typing import Any
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
@@ -33,7 +34,7 @@ from app.agent.nodes import (
 )
 from app.agent.state import AgentBudgets, AgentState, initial_agent_state
 from app.agent.synthesize import build_deterministic_report, make_synthesize_node
-from app.agent.trace import build_run_trace, wrap_traced_node
+from app.agent.trace import NodeStreamEvent, build_run_trace, wrap_traced_node
 from app.agent.verify import make_verify_node
 from app.llm.base import LLMClient
 
@@ -261,6 +262,7 @@ async def run_agent_graph(
     recursion_limit: int | None = None,
     clock_fn: ClockFn = time.monotonic,
     temperature: float = 0.0,
+    on_node_event: Callable[[NodeStreamEvent], None] | None = None,
 ) -> AgentState:
     resolved_budgets = budgets or AgentBudgets()
     limit = (
@@ -275,13 +277,14 @@ async def run_agent_graph(
         temperature=temperature,
     )
     resolved_tid = thread_id or make_thread_id(package, from_version, to_version)
+    started_at = clock_fn()
     init = initial_agent_state(
         package,
         from_version,
         to_version,
         repo_override=repo_override,
         budgets=resolved_budgets,
-        started_at=clock_fn(),
+        started_at=started_at,
         thread_id=resolved_tid,
     )
     config = build_run_config(
@@ -289,5 +292,41 @@ async def run_agent_graph(
         checkpointer=checkpointer,
         thread_id=resolved_tid,
     )
-    result = await compiled.ainvoke(init, config=config)
-    return result  # type: ignore[return-value]
+
+    if on_node_event is None:
+        result = await compiled.ainvoke(init, config=config)
+        return result  # type: ignore[return-value]
+
+    cumulative_reqs = 0
+    final_state: AgentState = init
+    async for mode, chunk in compiled.astream(
+        init,
+        config=config,
+        stream_mode=["updates", "values"],
+    ):
+        if mode == "values" and isinstance(chunk, dict):
+            final_state = chunk  # type: ignore[assignment]
+            cumulative_reqs = int(chunk.get("requests_used", cumulative_reqs) or 0)
+        elif mode == "updates" and isinstance(chunk, dict):
+            for node_name, delta in chunk.items():
+                if not isinstance(delta, dict):
+                    continue
+                delta_reqs = int(delta.get("requests_used", 0) or 0)
+                cumulative_reqs += delta_reqs
+                traces = delta.get("node_traces") or []
+                if traces:
+                    entry = traces[-1]
+                    label = entry.node
+                    status = entry.status
+                else:
+                    label = node_name
+                    status = "failed" if delta.get("failure_reason") else "ran"
+                event = NodeStreamEvent(
+                    node=label,
+                    status=status,
+                    requests_used=cumulative_reqs,
+                    elapsed_s=round(max(0.0, clock_fn() - started_at), 2),
+                )
+                on_node_event(event)
+
+    return final_state
