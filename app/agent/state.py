@@ -8,6 +8,7 @@ from app.report.schema import Coverage, Finding, Regression, UpgradeReport
 
 SourceGroup = Literal[
     "pypi_metadata",
+    "signals",
     "releases",
     "changelog",
     "compare",

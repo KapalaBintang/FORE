@@ -31,6 +31,7 @@ class Finding(BaseModel):
     evidence: list[str] = Field(default_factory=list)
     evidence_ids: list[str] = Field(default_factory=list)
     confidence: Confidence = "medium"
+    deterministic: bool = False
     unsupported: bool = False
     verification_note: str | None = None
 
