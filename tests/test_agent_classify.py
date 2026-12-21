@@ -12,10 +12,11 @@ from app.agent.classify import (
     make_assess_regressions_node,
     make_classify_node,
 )
+from app.agent.dedup import deduplicate_findings
 from app.agent.evidence_store import EvidenceStore, StoredEvidence
 from app.agent.state import AgentBudgets, initial_agent_state
 from app.llm.base import ChatMessage, LLMResponse, LLMUsage
-from app.report.schema import Coverage
+from app.report.schema import Coverage, Finding
 
 
 class ScriptedLLM:
@@ -186,3 +187,47 @@ async def test_classify_batches_large_group_drops_unknown_ids_and_counts_repair_
     reg_out = await make_assess_regressions_node(store)(state)
     assert len(reg_out["regressions"]) == 1
     assert reg_out["regressions"][0].evidence_id == "ev_iss_post"
+
+
+def test_deduplicate_findings_merges_overlapping_symbols_and_keeps_higher_severity() -> None:
+    f1 = Finding(
+        id="NOT-001",
+        category="api_removed",
+        severity="medium",
+        description="Removed proxies kwarg from Client.",
+        affected_symbols=["`Client.proxies`"],
+        evidence=["https://github.com/org/pkg/releases/tag/2.0"],
+        evidence_ids=["ev_rel_1"],
+        confidence="medium",
+    )
+    f2 = Finding(
+        id="PRS-002",
+        category="api_removed",
+        severity="high",
+        description="Removed proxies parameter on Client and AsyncClient.",
+        affected_symbols=["client.proxies()", "AsyncClient.proxies"],
+        evidence=["https://github.com/org/pkg/pull/3301"],
+        evidence_ids=["ev_pr_3301"],
+        confidence="high",
+    )
+    f3 = Finding(
+        id="NOT-003",
+        category="python_support_dropped",
+        severity="high",
+        description="Dropped Python 3.8 support.",
+        affected_symbols=["python>=3.9"],
+        evidence=["https://pypi.org/project/pkg/2.0"],
+        evidence_ids=["ev_pypi_2"],
+        confidence="high",
+    )
+
+    deduped = deduplicate_findings([f1, f2, f3])
+    assert len(deduped) == 2
+    assert [f.id for f in deduped] == ["F-001", "F-002"]
+
+    api_removed = next(f for f in deduped if f.category == "api_removed")
+    assert api_removed.severity == "high"
+    assert api_removed.confidence == "high"
+    assert api_removed.evidence_ids == ["ev_rel_1", "ev_pr_3301"]
+    assert len(api_removed.evidence) == 2
+    assert len(api_removed.affected_symbols) == 2

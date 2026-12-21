@@ -5,6 +5,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from app.agent.context import estimate_messages_tokens, estimate_tokens_conservative
+from app.agent.dedup import deduplicate_findings
 from app.agent.evidence_store import EvidenceStore, StoredEvidence
 from app.agent.nodes import NodeFn
 from app.agent.prompts import CLASSIFY_PROMPT_VERSION, load_agent_prompt
@@ -332,8 +333,8 @@ def make_classify_node(
                 all_findings.extend(batch_findings)
                 all_regressions.extend(batch_regs)
 
-        if deduplicate_fn is not None:
-            all_findings = deduplicate_fn(all_findings)
+        dedup = deduplicate_fn if deduplicate_fn is not None else deduplicate_findings
+        all_findings = dedup(all_findings)
 
         coverage = state.get("coverage")
         if coverage is not None and unclassified_notes:
