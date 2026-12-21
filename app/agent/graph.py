@@ -1,10 +1,11 @@
 import time
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Literal
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
+from pydantic import BaseModel, Field
 
 from app.agent.budgets import (
     ClockFn,
@@ -37,6 +38,61 @@ from app.agent.synthesize import build_deterministic_report, make_synthesize_nod
 from app.agent.trace import NodeStreamEvent, build_run_trace, wrap_traced_node
 from app.agent.verify import make_verify_node
 from app.llm.base import LLMClient
+
+
+class AgentDryRunPlan(BaseModel):
+    mode: Literal["agent"] = "agent"
+    package: str
+    from_version: str
+    to_version: str
+    data_source: str
+    context_budget: int
+    max_llm_requests: int
+    planned_sources: list[str] = Field(default_factory=list)
+    estimated_requests_by_node: dict[str, str] = Field(default_factory=dict)
+    estimated_total_requests: str
+
+
+def plan_agent_dry_run(
+    package: str,
+    from_version: str,
+    to_version: str,
+    *,
+    data_source: str = "db",
+    budgets: AgentBudgets | None = None,
+) -> AgentDryRunPlan:
+    """Return the deterministic agent plan and per-node LLM request estimate (zero LLM calls)."""
+    resolved = budgets or AgentBudgets()
+    typical_hi = min(resolved.max_llm_requests, 7)
+    typical_lo = min(resolved.max_llm_requests, 3)
+    return AgentDryRunPlan(
+        package=package,
+        from_version=from_version,
+        to_version=to_version,
+        data_source=data_source,
+        context_budget=resolved.context_token_budget,
+        max_llm_requests=resolved.max_llm_requests,
+        planned_sources=["releases", "changelog", "compare", "prs", "issues"],
+        estimated_requests_by_node={
+            "resolve": "0",
+            "plan": "0 (deterministic)",
+            "collect": "0 (5 parallel tool calls with pagination)",
+            "gather": "0",
+            "classify": (
+                f"1-4 (1 per populated group, max {resolved.max_batches_per_group} batches/group)"
+            ),
+            "assess_regressions": "0",
+            "assess": "0",
+            "followup": "0-1 (optional, new symbol evidence only)",
+            "synthesize": "1 (findings only)",
+            "verify": "0-1 (optional batched citation check)",
+            "revision": "0-1 (optional, at most 1 if verification fails)",
+            "finalize": "0",
+        },
+        estimated_total_requests=(
+            f"{typical_lo}-{typical_hi} typical (hard cap: {resolved.max_llm_requests})"
+        ),
+    )
 
 
 def make_finalize_node(clock_fn: ClockFn = time.monotonic) -> NodeFn:

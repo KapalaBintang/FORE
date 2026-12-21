@@ -430,3 +430,28 @@ def test_mcp_command_invokes_stdio_server(
     assert captured["snapshot_dir"] == tmp_path
     assert captured["retrieval_mode"] == "hybrid"
     assert captured["max_response_tokens"] == 1500
+
+
+def test_check_command_agent_dry_run_makes_no_llm_call() -> None:
+    result = runner.invoke(
+        app,
+        [
+            "check",
+            "httpx",
+            "--from",
+            "0.27.0",
+            "--to",
+            "0.28.0",
+            "--max-llm-requests",
+            "6",
+            "--data-source",
+            "snapshot",
+            "--dry-run",
+        ],
+    )
+    assert result.exit_code == 0
+    assert "Dry run (agent): httpx 0.27.0 -> 0.28.0" in result.stdout
+    assert "Data source: snapshot" in result.stdout
+    assert "Max LLM requests budget: 6" in result.stdout
+    assert "Planned sources: releases, changelog, compare, prs, issues" in result.stdout
+    assert "classify:" in result.stdout

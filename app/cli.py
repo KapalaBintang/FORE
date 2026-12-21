@@ -8,7 +8,12 @@ import typer
 from app import __version__
 from app.agent.baseline_a import plan_baseline_a, run_baseline_a
 from app.agent.baseline_b import plan_baseline_b, run_baseline_b
+from app.agent.checkpointer import CheckpointerMode, open_checkpointer, run_async
 from app.agent.context import DryRunPlan
+from app.agent.gateway import InProcessToolGateway
+from app.agent.graph import AgentDryRunPlan, plan_agent_dry_run, run_agent_graph
+from app.agent.state import AgentBudgets
+from app.agent.trace import NodeStreamEvent, format_stream_line
 from app.config import Settings, get_settings
 from app.db.chunk_store import PostgresChunkStore
 from app.db.llm_store import PostgresLLMStore
@@ -352,13 +357,80 @@ def _execute_check(
     package: str,
     from_version: str,
     to_version: str,
-    mode: Literal["baseline-a", "baseline-b"],
+    mode: Literal["agent", "baseline-a", "baseline-b"],
     snapshot_path: Path | None,
+    snapshot_dir: Path | None,
+    data_source: DataSourceMode,
     top_k: int,
     context_budget: int,
+    max_llm_requests: int,
     embedding_model: str,
+    thread_id: str | None,
+    no_checkpointer: bool,
     dry_run: bool,
-) -> UpgradeReport | DryRunPlan:
+) -> UpgradeReport | DryRunPlan | AgentDryRunPlan:
+    if mode == "agent":
+        budgets = AgentBudgets(
+            max_llm_requests=max_llm_requests,
+            context_token_budget=context_budget,
+        )
+        effective_source: DataSourceMode = "snapshot" if snapshot_path is not None else data_source
+        if dry_run:
+            return plan_agent_dry_run(
+                package,
+                from_version,
+                to_version,
+                data_source=effective_source,
+                budgets=budgets,
+            )
+
+        effective_snap_dir = snapshot_dir or (
+            snapshot_path.parent if snapshot_path is not None else settings.mcp_snapshot_dir
+        )
+        if effective_source == "db":
+            run_migrations(settings.database_url)
+        ds = EvidenceDataSource.from_settings(
+            settings,
+            mode_override=effective_source,
+            snapshot_dir_override=effective_snap_dir,
+        )
+        gateway = InProcessToolGateway(
+            MCPServerContext(data_source=ds, max_response_tokens=settings.mcp_max_response_tokens)
+        )
+        run_migrations(settings.database_url)
+        llm_store = PostgresLLMStore(settings.database_url)
+        llm = OpenRouterClient.from_settings(settings, store=llm_store)
+
+        cp_mode: CheckpointerMode = (
+            "none" if no_checkpointer else ("postgres" if effective_source == "db" else "memory")
+        )
+
+        def _on_event(event: NodeStreamEvent) -> None:
+            typer.echo(format_stream_line(event), err=True)
+
+        async def _run_graph() -> UpgradeReport:
+            async with open_checkpointer(
+                mode=cp_mode,
+                database_url=settings.database_url if cp_mode == "postgres" else None,
+            ) as saver:
+                final = await run_agent_graph(
+                    gateway,
+                    package=package,
+                    from_version=from_version,
+                    to_version=to_version,
+                    llm=llm,
+                    budgets=budgets,
+                    checkpointer=saver,
+                    thread_id=thread_id,
+                    on_node_event=_on_event,
+                )
+            report = final.get("report")
+            if report is None:
+                raise RetrievalError("Agent graph completed without producing a report.")
+            return report
+
+        return run_async(_run_graph())
+
     case = _load_case_for_check(
         settings,
         package,
@@ -404,13 +476,24 @@ def check(
     from_version: Annotated[str, typer.Option("--from", help="Current installed version.")],
     to_version: Annotated[str, typer.Option("--to", help="Target version.")],
     mode: Annotated[
-        Literal["baseline-a", "baseline-b"],
-        typer.Option("--mode", help="Analysis mode: baseline-a or baseline-b."),
-    ] = "baseline-b",
+        Literal["agent", "baseline-a", "baseline-b"],
+        typer.Option("--mode", help="Analysis mode: agent (default), baseline-a, or baseline-b."),
+    ] = "agent",
     snapshot_path: Annotated[
         Path | None,
         typer.Option("--snapshot", help="Load case from a frozen JSONL snapshot file."),
     ] = None,
+    snapshot_dir: Annotated[
+        Path | None,
+        typer.Option("--snapshot-dir", help="Directory of frozen JSONL snapshots for agent mode."),
+    ] = None,
+    data_source: Annotated[
+        DataSourceMode,
+        typer.Option(
+            "--data-source",
+            help="Evidence source for agent mode: db (default), snapshot, or live.",
+        ),
+    ] = "db",
     out: Annotated[
         Path | None,
         typer.Option("--out", help="Path to write JSON report output."),
@@ -423,16 +506,28 @@ def check(
         int | None,
         typer.Option("--context-budget", min=500, help="Max conservative prompt token budget."),
     ] = None,
+    max_llm_requests: Annotated[
+        int,
+        typer.Option("--max-llm-requests", min=1, help="Max LLM requests budget for agent mode."),
+    ] = 8,
     embedding_model: Annotated[
         str,
         typer.Option("--embedding-model", help="Embedding model name for baseline-b retrieval."),
     ] = DEFAULT_EMBEDDING_MODEL,
+    thread_id: Annotated[
+        str | None,
+        typer.Option("--thread-id", help="Optional checkpoint thread_id for agent mode."),
+    ] = None,
+    no_checkpointer: Annotated[
+        bool,
+        typer.Option("--no-checkpointer", help="Disable LangGraph checkpointing for this run."),
+    ] = False,
     dry_run: Annotated[
         bool,
         typer.Option(
             "--dry-run",
             help=(
-                "Print prompt token estimate, truncation, and planned LLM requests "
+                "Print plan / prompt token estimate and planned LLM requests "
                 "without calling the LLM."
             ),
         ),
@@ -450,14 +545,33 @@ def check(
             to_version=to_version,
             mode=mode,
             snapshot_path=snapshot_path,
+            snapshot_dir=snapshot_dir,
+            data_source=data_source,
             top_k=top_k,
             context_budget=budget,
+            max_llm_requests=max_llm_requests,
             embedding_model=embedding_model,
+            thread_id=thread_id,
+            no_checkpointer=no_checkpointer,
             dry_run=dry_run,
         )
     except (LLMError, RetrievalError, IngestionError, psycopg.OperationalError, ValueError) as exc:
         typer.secho(f"Error: {exc}", fg=typer.colors.RED, err=True)
         raise typer.Exit(code=1) from exc
+
+    if isinstance(result, AgentDryRunPlan):
+        typer.echo(
+            f"Dry run (agent): {result.package} {result.from_version} -> {result.to_version}"
+        )
+        typer.echo(f"Data source: {result.data_source}")
+        typer.echo(f"Context token budget: {result.context_budget}")
+        typer.echo(f"Max LLM requests budget: {result.max_llm_requests}")
+        typer.echo(f"Planned sources: {', '.join(result.planned_sources)}")
+        typer.echo(f"Estimated LLM requests: {result.estimated_total_requests}")
+        typer.echo("Estimated requests by node:")
+        for node_name, est in result.estimated_requests_by_node.items():
+            typer.echo(f"  - {node_name}: {est}")
+        return
 
     if isinstance(result, DryRunPlan):
         typer.echo(
