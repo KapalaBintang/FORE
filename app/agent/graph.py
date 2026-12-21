@@ -1,6 +1,7 @@
 import time
 from typing import Any
 
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
@@ -14,6 +15,7 @@ from app.agent.budgets import (
     make_route_after_synthesize,
     make_route_after_verify,
 )
+from app.agent.checkpointer import make_thread_id
 from app.agent.classify import make_assess_regressions_node, make_classify_node
 from app.agent.evidence_store import EvidenceStore
 from app.agent.followup import make_assess_node, make_followup_node
@@ -99,6 +101,7 @@ def build_agent_graph(
     *,
     llm: LLMClient | None = None,
     evidence_store: EvidenceStore | None = None,
+    checkpointer: BaseCheckpointSaver[Any] | None = None,
     clock_fn: ClockFn = time.monotonic,
     temperature: float = 0.0,
 ) -> CompiledStateGraph[Any, Any, Any, Any]:
@@ -124,7 +127,7 @@ def build_agent_graph(
         builder.add_node("finalize", make_stub_finalize_node())
         builder.add_edge("gather", "finalize")
         builder.add_edge("finalize", END)
-        return builder.compile()
+        return builder.compile(checkpointer=checkpointer)
 
     builder.add_node("classify", make_classify_node(llm, store, temperature=temperature))
     builder.add_node("assess_regressions", make_assess_regressions_node(store))
@@ -173,7 +176,19 @@ def build_agent_graph(
     )
     builder.add_edge("finalize", END)
 
-    return builder.compile()
+    return builder.compile(checkpointer=checkpointer)
+
+
+def build_run_config(
+    *,
+    recursion_limit: int,
+    checkpointer: BaseCheckpointSaver[Any] | None = None,
+    thread_id: str | None = None,
+) -> dict[str, Any]:
+    config: dict[str, Any] = {"recursion_limit": recursion_limit}
+    if checkpointer is not None:
+        config["configurable"] = {"thread_id": thread_id or make_thread_id("run", "0", "0")}
+    return config
 
 
 async def run_agent_graph(
@@ -186,6 +201,8 @@ async def run_agent_graph(
     repo_override: str | None = None,
     budgets: AgentBudgets | None = None,
     evidence_store: EvidenceStore | None = None,
+    checkpointer: BaseCheckpointSaver[Any] | None = None,
+    thread_id: str | None = None,
     recursion_limit: int | None = None,
     clock_fn: ClockFn = time.monotonic,
     temperature: float = 0.0,
@@ -198,6 +215,7 @@ async def run_agent_graph(
         gateway,
         llm=llm,
         evidence_store=evidence_store,
+        checkpointer=checkpointer,
         clock_fn=clock_fn,
         temperature=temperature,
     )
@@ -209,5 +227,11 @@ async def run_agent_graph(
         budgets=resolved_budgets,
         started_at=clock_fn(),
     )
-    result = await compiled.ainvoke(init, config={"recursion_limit": limit})
+    resolved_tid = thread_id or make_thread_id(package, from_version, to_version)
+    config = build_run_config(
+        recursion_limit=limit,
+        checkpointer=checkpointer,
+        thread_id=resolved_tid,
+    )
+    result = await compiled.ainvoke(init, config=config)
     return result  # type: ignore[return-value]
