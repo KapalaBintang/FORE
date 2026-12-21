@@ -43,6 +43,8 @@ class ImpactScanCoverage(BaseModel):
     bytes_scanned: int = Field(default=0, ge=0)
     capped: bool = False
     cap_reason: str | None = None
+    incomplete: bool = False
+    incomplete_reasons: list[str] = Field(default_factory=list)
     skipped_reasons: dict[str, int] = Field(default_factory=dict)
 
 
@@ -52,5 +54,6 @@ class ImpactResult(BaseModel):
     affects_project: list[ImpactHit] = Field(default_factory=list)
     check_manually: list[ImpactHit] = Field(default_factory=list)
     no_usage_found: list[str] = Field(default_factory=list)
+    no_usage_incomplete_note: str | None = None
     limits_note: str = IMPACT_LIMITS_NOTE
     coverage: ImpactScanCoverage = Field(default_factory=ImpactScanCoverage)

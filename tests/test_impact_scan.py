@@ -318,6 +318,120 @@ def test_negative_detection_and_check_manually_for_subclasses_and_kwargs(
     assert manual_res.no_usage_found == []
 
 
+@pytest.mark.asyncio
+async def test_incomplete_scans_syntax_error_remote_fetch_failure_and_cap(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from app.ingestion.exceptions import GitHubAPIError
+    from app.report.schema import Coverage, UpgradeReport
+
+    sentinel = "SENTINEL_SYNTAX_ERROR_LINE_7c9e2a"
+
+    # 1. Local .py file with a SyntaxError containing a sentinel string.
+    syntax_proj = tmp_path / "syntax_proj"
+    syntax_proj.mkdir()
+    (syntax_proj / "broken.py").write_text(
+        f"def broken_{sentinel}(:\n    secret = '{sentinel}'\n",
+        encoding="utf-8",
+    )
+
+    with caplog.at_level(logging.DEBUG):
+        syn_res = scan_local_project(
+            syntax_proj,
+            package="httpx",
+            to_version="0.28.0",
+            findings=_sample_findings(),
+        )
+
+    assert syn_res.coverage.incomplete is True
+    assert syn_res.coverage.skipped_reasons.get("syntax_error", 0) == 1
+    assert any("syntax" in r.lower() for r in syn_res.coverage.incomplete_reasons)
+    assert syn_res.no_usage_incomplete_note is not None
+    assert "incomplete" in syn_res.no_usage_incomplete_note.lower()
+    # Sentinel must NOT appear in logs or serialized impact output.
+    assert sentinel not in caplog.text
+    assert sentinel not in syn_res.model_dump_json()
+
+    # Rendered markdown explicitly states that "no usage found" is incomplete.
+    rep = UpgradeReport(
+        package="httpx",
+        from_version="0.27.0",
+        to_version="0.28.0",
+        mode="agent",
+        verdict="high",
+        summary="Summary",
+        findings=_sample_findings(),
+        coverage=Coverage(sources_found=["compare"]),
+        impact=syn_res,
+    )
+    md = render_report_markdown(rep)
+    assert "incomplete" in md.lower()
+    assert sentinel not in md
+
+    # 2. Failed remote file fetch (GitHubAPIError and None) marks coverage incomplete without crash.
+    class _FailingFetchGitHub:
+        async def get_default_branch(self, owner: str, repo: str) -> str:
+            return "main"
+
+        async def get_repo_tree(
+            self,
+            owner: str,
+            repo: str,
+            *,
+            ref: str,
+            max_entries: int = 2000,
+        ) -> tuple[list[dict[str, Any]], bool]:
+            return (
+                [
+                    {"path": "ok.py", "type": "blob", "size": 30},
+                    {"path": "err.py", "type": "blob", "size": 30},
+                ],
+                False,
+            )
+
+        async def get_file_at_tag(
+            self,
+            owner: str,
+            repo: str,
+            path: str,
+            *,
+            ref: str,
+            max_bytes: int = 262_144,
+        ) -> tuple[str, str] | None:
+            if path == "err.py":
+                raise GitHubAPIError("HTTP 500 fetching err.py", status_code=500)
+            return "import httpx\n", f"https://github.com/{owner}/{repo}/blob/{ref}/{path}"
+
+    rem_res = await scan_github_repo(
+        "https://github.com/acme/flaky",
+        package="httpx",
+        to_version="0.28.0",
+        findings=_sample_findings(),
+        github=_FailingFetchGitHub(),  # type: ignore[arg-type]
+    )
+    assert rem_res.coverage.incomplete is True
+    assert rem_res.coverage.skipped_reasons.get("fetch_failed", 0) == 1
+    assert any("fetch" in r.lower() for r in rem_res.coverage.incomplete_reasons)
+    assert rem_res.no_usage_incomplete_note is not None
+
+    # 3. Capped scan also marks coverage incomplete and notes no_usage_found is incomplete.
+    cap_proj = tmp_path / "cap_proj"
+    cap_proj.mkdir()
+    (cap_proj / "a.py").write_text("import httpx\n", encoding="utf-8")
+    (cap_proj / "b.py").write_text("import httpx\n", encoding="utf-8")
+    cap_res = scan_local_project(
+        cap_proj,
+        package="httpx",
+        to_version="0.28.0",
+        findings=_sample_findings(),
+        limits=ImpactScanLimits(max_files=1),
+    )
+    assert cap_res.coverage.capped is True
+    assert cap_res.coverage.incomplete is True
+    assert cap_res.no_usage_incomplete_note is not None
+
+
 def test_caps_skipped_dirs_non_py_symlinks_and_path_traversal_rejection(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

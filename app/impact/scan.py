@@ -22,6 +22,7 @@ from app.impact.requirements import (
     parse_pyproject_toml_text,
     parse_requirements_txt_text,
 )
+from app.ingestion.exceptions import GitHubAPIError
 from app.ingestion.github_client import GitHubClient
 from app.ingestion.repo_resolver import parse_github_repo_url
 
@@ -406,12 +407,36 @@ def _finalize_impact_result(
     )
     seen_ids = {h.finding_id for h in ordered_hits} | {h.finding_id for h in ordered_manual}
     no_usage = [f.id for f in findings if f.id not in seen_ids]
+
+    incomplete_reasons: list[str] = list(coverage.incomplete_reasons)
+    if coverage.capped:
+        reason = coverage.cap_reason or "scan hit configured limits"
+        if reason not in incomplete_reasons:
+            incomplete_reasons.append(reason)
+    if syn_count := coverage.skipped_reasons.get("syntax_error", 0):
+        incomplete_reasons.append(f"{syn_count} Python file(s) skipped due to SyntaxError")
+    if fetch_count := coverage.skipped_reasons.get("fetch_failed", 0):
+        incomplete_reasons.append(f"{fetch_count} remote file(s) failed to fetch")
+    if unavail_count := coverage.skipped_reasons.get("unavailable", 0):
+        incomplete_reasons.append(f"{unavail_count} remote file(s) unavailable")
+
+    coverage.incomplete = bool(incomplete_reasons)
+    coverage.incomplete_reasons = incomplete_reasons
+    no_usage_incomplete_note: str | None = None
+    if coverage.incomplete:
+        joined = "; ".join(incomplete_reasons)
+        no_usage_incomplete_note = (
+            f"Scan was incomplete ({joined}); 'found in the release, no usage found' "
+            "is incomplete and may miss usages in skipped files."
+        )
+
     return ImpactResult(
         target=target_label,
         dependency=dependency,
         affects_project=ordered_hits,
         check_manually=ordered_manual,
         no_usage_found=no_usage,
+        no_usage_incomplete_note=no_usage_incomplete_note,
         limits_note=IMPACT_LIMITS_NOTE,
         coverage=coverage,
     )
@@ -478,16 +503,18 @@ def scan_local_project(
                 _bump_skip(coverage, "too_large")
             else:
                 text = root_path.read_text(encoding="utf-8", errors="replace")
-                coverage.files_scanned = 1
-                coverage.bytes_scanned = len(text.encode("utf-8"))
                 try:
                     file_hits, file_manual = scan_python_source(
                         text, rel_path=root_path.name, targets=targets
                     )
+                except SyntaxError:
+                    # Never log SyntaxError.text (contains user source line).
+                    _bump_skip(coverage, "syntax_error")
+                else:
+                    coverage.files_scanned = 1
+                    coverage.bytes_scanned = len(text.encode("utf-8"))
                     hits.extend(file_hits)
                     manual_hits.extend(file_manual)
-                except SyntaxError:
-                    _bump_skip(coverage, "syntax_error")
         else:
             _bump_skip(coverage, "non_py")
 
@@ -568,16 +595,18 @@ def scan_local_project(
                 continue
 
             text = fpath.read_text(encoding="utf-8", errors="replace")
-            coverage.files_scanned += 1
-            coverage.bytes_scanned += len(text.encode("utf-8"))
             try:
                 file_hits, file_manual = scan_python_source(
                     text, rel_path=rel_posix, targets=targets
                 )
+            except SyntaxError:
+                # Never log SyntaxError.text (contains user source line).
+                _bump_skip(coverage, "syntax_error")
+            else:
+                coverage.files_scanned += 1
+                coverage.bytes_scanned += len(text.encode("utf-8"))
                 hits.extend(file_hits)
                 manual_hits.extend(file_manual)
-            except SyntaxError:
-                _bump_skip(coverage, "syntax_error")
 
     dependency = (
         check_target_dependency(
@@ -649,25 +678,31 @@ async def scan_github_repo(
             if entry_size > resolved_limits.max_bytes_per_file:
                 _bump_skip(coverage, "req_too_large")
                 continue
-            fetched = await github.get_file_at_tag(
-                owner,
-                repo,
-                rel_posix,
-                ref=default_branch,
-                max_bytes=resolved_limits.max_bytes_per_file,
-            )
-            if fetched is not None:
-                text, _ = fetched
-                parsed_reqs = (
-                    parse_pyproject_toml_text(text)
-                    if parts[-1].lower() == "pyproject.toml"
-                    else parse_requirements_txt_text(text)
+            try:
+                fetched = await github.get_file_at_tag(
+                    owner,
+                    repo,
+                    rel_posix,
+                    ref=default_branch,
+                    max_bytes=resolved_limits.max_bytes_per_file,
                 )
-                for k, v in parsed_reqs.items():
-                    if k not in reqs_merged:
-                        reqs_merged[k] = v
-                if req_source is None and parsed_reqs:
-                    req_source = rel_posix
+            except GitHubAPIError:
+                _bump_skip(coverage, "fetch_failed")
+                continue
+            if fetched is None:
+                _bump_skip(coverage, "unavailable")
+                continue
+            text, _ = fetched
+            parsed_reqs = (
+                parse_pyproject_toml_text(text)
+                if parts[-1].lower() == "pyproject.toml"
+                else parse_requirements_txt_text(text)
+            )
+            for k, v in parsed_reqs.items():
+                if k not in reqs_merged:
+                    reqs_merged[k] = v
+            if req_source is None and parsed_reqs:
+                req_source = rel_posix
             continue
 
         if not rel_posix.lower().endswith(".py"):
@@ -694,25 +729,30 @@ async def scan_github_repo(
             _bump_skip(coverage, "max_total_bytes")
             continue
 
-        fetched = await github.get_file_at_tag(
-            owner,
-            repo,
-            rel_posix,
-            ref=default_branch,
-            max_bytes=resolved_limits.max_bytes_per_file,
-        )
+        try:
+            fetched = await github.get_file_at_tag(
+                owner,
+                repo,
+                rel_posix,
+                ref=default_branch,
+                max_bytes=resolved_limits.max_bytes_per_file,
+            )
+        except GitHubAPIError:
+            _bump_skip(coverage, "fetch_failed")
+            continue
         if fetched is None:
             _bump_skip(coverage, "unavailable")
             continue
         text, _ = fetched
-        coverage.files_scanned += 1
-        coverage.bytes_scanned += len(text.encode("utf-8"))
         try:
             file_hits, file_manual = scan_python_source(text, rel_path=rel_posix, targets=targets)
-            hits.extend(file_hits)
-            manual_hits.extend(file_manual)
         except SyntaxError:
             _bump_skip(coverage, "syntax_error")
+        else:
+            coverage.files_scanned += 1
+            coverage.bytes_scanned += len(text.encode("utf-8"))
+            hits.extend(file_hits)
+            manual_hits.extend(file_manual)
 
     dependency = (
         check_target_dependency(

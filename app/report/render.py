@@ -112,6 +112,8 @@ def render_report_markdown(report: UpgradeReport) -> str:
                 )
 
         lines.extend(["", "### Found in the release, no usage found"])
+        if imp.no_usage_incomplete_note:
+            lines.append(f"- **Incomplete scan:** {imp.no_usage_incomplete_note}")
         if not imp.no_usage_found:
             lines.append("- None.")
         else:
@@ -119,11 +121,14 @@ def render_report_markdown(report: UpgradeReport) -> str:
 
         cov = imp.coverage
         cap_text = f"yes ({cov.cap_reason})" if cov.capped else "no"
+        inc_text = (
+            f", incomplete: yes ({'; '.join(cov.incomplete_reasons)})" if cov.incomplete else ""
+        )
         lines.extend(
             [
                 "",
                 f"- **Scan coverage:** {cov.files_scanned} file(s) scanned, "
-                f"{cov.files_skipped} skipped, capped: {cap_text}.",
+                f"{cov.files_skipped} skipped, capped: {cap_text}{inc_text}.",
                 f"- **Limits:** {imp.limits_note}",
             ]
         )
