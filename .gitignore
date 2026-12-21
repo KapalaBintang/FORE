@@ -25,4 +25,5 @@ evals/results/
 # Local docs and prompts
 docs/*
 !docs/mcp-tools.md
+!docs/agent-graph.md
 /prompts/
