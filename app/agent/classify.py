@@ -4,6 +4,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from app.agent.budgets import classify_llm_failure
 from app.agent.context import estimate_messages_tokens, estimate_tokens_conservative
 from app.agent.dedup import deduplicate_findings
 from app.agent.evidence_store import EvidenceStore, StoredEvidence
@@ -11,6 +12,7 @@ from app.agent.nodes import NodeFn
 from app.agent.prompts import CLASSIFY_PROMPT_VERSION, load_agent_prompt
 from app.agent.state import AgentBudgets, AgentState, SourceGroup
 from app.llm.base import ChatMessage, LLMClient
+from app.llm.exceptions import LLMError
 from app.mcp_server.models import clip_text_to_tokens
 from app.report.schema import (
     Confidence,
@@ -283,8 +285,12 @@ def make_classify_node(
 
         # Reserve 1 request for synthesize whenever total budget >= 2.
         reserve_for_synth = 1 if budgets.max_llm_requests >= 2 else 0
+        stop_reason: str | None = None
+        failure_reason: str | None = None
 
         for group_name, source_groups in CLASSIFY_GROUPS:
+            if failure_reason is not None:
+                break
             group_items = evidence_store.by_groups(source_groups)
             if not group_items:
                 continue
@@ -316,18 +322,28 @@ def make_classify_node(
                     )
                     break
 
-                batch_findings, batch_regs, reqs, toks = classify_evidence_batch(
-                    llm,
-                    batch,
-                    package=state["package"],
-                    from_version=state["from_version"],
-                    to_version=state["to_version"],
-                    group_label=group_name,
-                    evidence_store=evidence_store,
-                    id_prefix=group_name.upper()[:3],
-                    start_index=len(all_findings) + 1,
-                    temperature=temperature,
-                )
+                try:
+                    batch_findings, batch_regs, reqs, toks = classify_evidence_batch(
+                        llm,
+                        batch,
+                        package=state["package"],
+                        from_version=state["from_version"],
+                        to_version=state["to_version"],
+                        group_label=group_name,
+                        evidence_store=evidence_store,
+                        id_prefix=group_name.upper()[:3],
+                        start_index=len(all_findings) + 1,
+                        temperature=temperature,
+                    )
+                except LLMError as exc:
+                    stop_reason, msg, consumed = classify_llm_failure(exc)
+                    failure_reason = f"classify({group_name}): {msg}"
+                    new_requests += consumed
+                    unclassified_notes.append(
+                        f"Classification stopped during group '{group_name}' ({stop_reason})."
+                    )
+                    break
+
                 new_requests += reqs
                 new_tokens += toks
                 all_findings.extend(batch_findings)
@@ -357,6 +373,10 @@ def make_classify_node(
             "tokens_used": new_tokens,
             "steps_used": 1,
         }
+        if stop_reason is not None:
+            update["stop_reason"] = stop_reason
+        if failure_reason is not None:
+            update["failure_reason"] = failure_reason
         if coverage is not None:
             update["coverage"] = coverage
         return update

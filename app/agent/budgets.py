@@ -3,8 +3,27 @@ from collections.abc import Callable
 from typing import Literal
 
 from app.agent.state import AgentBudgets, AgentState
+from app.llm.exceptions import (
+    LLMError,
+    LLMUnavailable,
+    QuotaExceeded,
+    StructuredOutputError,
+)
+from app.mcp_server.errors import sanitize_error_message
 
 ClockFn = Callable[[], float]
+
+
+def classify_llm_failure(exc: LLMError) -> tuple[str, str, int]:
+    """Map an LLMError to (stop_reason, sanitized_message, requests_consumed)."""
+    message = sanitize_error_message(str(exc))
+    if isinstance(exc, QuotaExceeded):
+        return "quota_exceeded", message, 0
+    if isinstance(exc, LLMUnavailable):
+        return "llm_unavailable", message, 1
+    if isinstance(exc, StructuredOutputError):
+        return "structured_output_error", message, max(1, int(getattr(exc, "requests_made", 2)))
+    return "llm_error", message, 1
 
 
 def check_budget_stop_reason(

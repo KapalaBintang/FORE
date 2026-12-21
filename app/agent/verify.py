@@ -3,6 +3,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from app.agent.budgets import classify_llm_failure
 from app.agent.context import estimate_messages_tokens, estimate_tokens_conservative
 from app.agent.evidence_store import EvidenceStore
 from app.agent.nodes import NodeFn, compute_state_coverage
@@ -10,6 +11,7 @@ from app.agent.prompts import VERIFY_PROMPT_VERSION, load_agent_prompt
 from app.agent.state import AgentBudgets, AgentState
 from app.agent.synthesize import derive_verdict_from_findings
 from app.llm.base import ChatMessage, LLMClient
+from app.llm.exceptions import LLMError
 from app.mcp_server.models import clip_text_to_tokens
 from app.report.schema import Finding
 
@@ -100,6 +102,8 @@ def make_verify_node(
         # Step 2: ONE batched LLM citation check for all findings with valid IDs (if budget allows).
         new_requests = 0
         new_tokens = 0
+        stop_reason: str | None = None
+        failure_reason: str | None = None
         requests_used = state.get("requests_used", 0)
         tokens_used = state.get("tokens_used", 0)
 
@@ -120,40 +124,46 @@ def make_verify_node(
                 ChatMessage(role="system", content=system_prompt),
                 ChatMessage(role="user", content=user_prompt),
             ]
-            response = llm.chat(
-                messages,
-                response_schema=CitationVerifyBatchOutput,
-                temperature=temperature,
-            )
-            parsed = (
-                response.parsed
-                if isinstance(response.parsed, CitationVerifyBatchOutput)
-                else CitationVerifyBatchOutput.model_validate_json(response.text)
-            )
-            new_requests = max(1, int(getattr(response, "requests_made", 1)))
-            new_tokens = response.usage.total_tokens or estimate_messages_tokens(messages)
+            try:
+                response = llm.chat(
+                    messages,
+                    response_schema=CitationVerifyBatchOutput,
+                    temperature=temperature,
+                )
+                parsed = (
+                    response.parsed
+                    if isinstance(response.parsed, CitationVerifyBatchOutput)
+                    else CitationVerifyBatchOutput.model_validate_json(response.text)
+                )
+            except LLMError as exc:
+                stop_reason, msg, consumed = classify_llm_failure(exc)
+                failure_reason = f"verify: {msg}"
+                new_requests = consumed
+            else:
+                new_requests = max(1, int(getattr(response, "requests_made", 1)))
+                new_tokens = response.usage.total_tokens or estimate_messages_tokens(messages)
 
-            decisions_by_id = {d.finding_id: d for d in parsed.results}
-            updated_checked: list[Finding] = []
-            for finding in checked:
-                if finding.unsupported:
-                    updated_checked.append(finding)
-                    continue
-                decision = decisions_by_id.get(finding.id)
-                if decision is not None and not decision.supported:
-                    flagged = finding.model_copy(
-                        update={
-                            "unsupported": True,
-                            "verification_note": decision.reason.strip()
-                            or "citation does not support finding",
-                        }
-                    )
-                    updated_checked.append(flagged)
-                    if flagged.id not in unsupported_ids:
-                        unsupported_ids.append(flagged.id)
-                else:
-                    updated_checked.append(finding)
-            checked = updated_checked
+                decisions_by_id = {d.finding_id: d for d in parsed.results}
+                updated_checked: list[Finding] = []
+                for finding in checked:
+                    if finding.unsupported:
+                        updated_checked.append(finding)
+                        continue
+                    decision = decisions_by_id.get(finding.id)
+                    if decision is not None and not decision.supported:
+                        flagged = finding.model_copy(
+                            update={
+                                "unsupported": True,
+                                "verification_note": decision.reason.strip()
+                                or "citation does not support finding",
+                            }
+                        )
+                        updated_checked.append(flagged)
+                        if flagged.id not in unsupported_ids:
+                            unsupported_ids.append(flagged.id)
+                    else:
+                        updated_checked.append(finding)
+                checked = updated_checked
 
         # Update report immediately so unsupported findings are flagged and excluded from verdict.
         report = state.get("report")
@@ -176,10 +186,26 @@ def make_verify_node(
         elif report is not None:
             report = report.model_copy(update={"findings": checked})
 
+        if report is not None and failure_reason is not None:
+            not_found = list(report.not_found)
+            note = f"verification_skipped:{stop_reason or 'llm_error'}"
+            if note not in not_found:
+                not_found.append(note)
+            report = report.model_copy(
+                update={
+                    "summary": (
+                        f"{report.summary} Note: citation verification did not complete "
+                        f"({stop_reason})."
+                    ).strip(),
+                    "not_found": not_found,
+                }
+            )
+
         # Decide if we should trigger the single allowed revision round.
         revision_count = state.get("revision_count", 0)
         can_revise = (
-            bool(unsupported_ids)
+            failure_reason is None
+            and bool(unsupported_ids)
             and revision_count < 1
             and (requests_used + new_requests) < budgets.max_llm_requests
             and (tokens_used + new_tokens) < budgets.max_tokens
@@ -195,6 +221,10 @@ def make_verify_node(
             "tokens_used": new_tokens,
             "steps_used": 1,
         }
+        if stop_reason is not None:
+            update["stop_reason"] = stop_reason
+        if failure_reason is not None:
+            update["failure_reason"] = failure_reason
         if report is not None:
             update["report"] = report
         return update

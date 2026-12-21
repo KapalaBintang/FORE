@@ -75,6 +75,9 @@ def make_finalize_node(clock_fn: ClockFn = time.monotonic) -> NodeFn:
                 caveat=" ".join(caveat_parts) or None,
                 mode="agent",
             )
+            # Incomplete classification must never claim verdict='low'.
+            if state.get("failure_reason") and report.verdict == "low":
+                report = report.model_copy(update={"verdict": "unknown"})
         elif budget_reason is not None and budget_reason not in report.summary:
             caveat = (
                 f"Note: run reached budget limit ({budget_reason}); optional steps were skipped."

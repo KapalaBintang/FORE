@@ -3,11 +3,13 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from app.agent.budgets import classify_llm_failure
 from app.agent.context import estimate_messages_tokens
 from app.agent.nodes import NodeFn, compute_state_coverage
 from app.agent.prompts import SYNTHESIZE_PROMPT_VERSION, load_agent_prompt
 from app.agent.state import AgentBudgets, AgentState
 from app.llm.base import ChatMessage, LLMClient
+from app.llm.exceptions import LLMError
 from app.report.schema import (
     Coverage,
     Finding,
@@ -197,16 +199,28 @@ def make_synthesize_node(
             ChatMessage(role="system", content=system_prompt),
             ChatMessage(role="user", content=user_prompt),
         ]
-        response = llm.chat(
-            messages,
-            response_schema=SynthesisDraft,
-            temperature=temperature,
-        )
-        parsed = (
-            response.parsed
-            if isinstance(response.parsed, SynthesisDraft)
-            else SynthesisDraft.model_validate_json(response.text)
-        )
+        try:
+            response = llm.chat(
+                messages,
+                response_schema=SynthesisDraft,
+                temperature=temperature,
+            )
+            parsed = (
+                response.parsed
+                if isinstance(response.parsed, SynthesisDraft)
+                else SynthesisDraft.model_validate_json(response.text)
+            )
+        except LLMError as exc:
+            stop_reason, msg, consumed = classify_llm_failure(exc)
+            caveat = f"Partial report: synthesis failed ({stop_reason}: {msg})."
+            report = build_deterministic_report(state, caveat=caveat, mode="agent")
+            return {
+                "report": report,
+                "stop_reason": stop_reason,
+                "failure_reason": f"synthesize: {msg}",
+                "requests_used": consumed,
+                "steps_used": 1,
+            }
         reqs = max(1, int(getattr(response, "requests_made", 1)))
         toks = response.usage.total_tokens or estimate_messages_tokens(messages)
 

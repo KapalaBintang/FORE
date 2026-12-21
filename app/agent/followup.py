@@ -1,6 +1,7 @@
 from collections.abc import Sequence
 from typing import Any, Literal
 
+from app.agent.budgets import classify_llm_failure
 from app.agent.classify import (
     classify_evidence_batch,
     deduplicate_regressions,
@@ -14,6 +15,7 @@ from app.agent.nodes import NodeFn, call_tool_with_retry, extract_evidence_from_
 from app.agent.prompts import CLASSIFY_PROMPT_VERSION, load_agent_prompt
 from app.agent.state import AgentBudgets, AgentState, EvidenceRecord, PlanSource
 from app.llm.base import LLMClient
+from app.llm.exceptions import LLMError
 from app.report.schema import Finding
 
 
@@ -157,6 +159,9 @@ def make_followup_node(
             and tokens_used < budgets.max_tokens
         )
 
+        stop_reason: str | None = None
+        failure_reason: str | None = None
+
         if can_classify:
             system_prompt = load_agent_prompt(CLASSIFY_PROMPT_VERSION)
             prompt_overhead = estimate_tokens_conservative(system_prompt) + 180
@@ -167,27 +172,33 @@ def make_followup_node(
                 max_batches=1,
             )
             if batches:
-                extra_findings, extra_regs, reqs, toks = classify_evidence_batch(
-                    llm,
-                    batches[0],
-                    package=state["package"],
-                    from_version=state["from_version"],
-                    to_version=state["to_version"],
-                    group_label="followup",
-                    evidence_store=evidence_store,
-                    id_prefix="FUP",
-                    start_index=len(findings) + 1,
-                    temperature=temperature,
-                )
-                new_requests += reqs
-                new_tokens += toks
-                findings = deduplicate_findings([*findings, *extra_findings])
-                regressions = deduplicate_regressions(
-                    [*regressions, *extra_regs],
-                    evidence_store=evidence_store,
-                )
+                try:
+                    extra_findings, extra_regs, reqs, toks = classify_evidence_batch(
+                        llm,
+                        batches[0],
+                        package=state["package"],
+                        from_version=state["from_version"],
+                        to_version=state["to_version"],
+                        group_label="followup",
+                        evidence_store=evidence_store,
+                        id_prefix="FUP",
+                        start_index=len(findings) + 1,
+                        temperature=temperature,
+                    )
+                except LLMError as exc:
+                    stop_reason, msg, consumed = classify_llm_failure(exc)
+                    failure_reason = f"followup: {msg}"
+                    new_requests += consumed
+                else:
+                    new_requests += reqs
+                    new_tokens += toks
+                    findings = deduplicate_findings([*findings, *extra_findings])
+                    regressions = deduplicate_regressions(
+                        [*regressions, *extra_regs],
+                        evidence_store=evidence_store,
+                    )
 
-        return {
+        update: dict[str, Any] = {
             "evidence": new_records,
             "findings": findings,
             "regressions": regressions,
@@ -197,5 +208,10 @@ def make_followup_node(
             "tokens_used": new_tokens,
             "steps_used": 1,
         }
+        if stop_reason is not None:
+            update["stop_reason"] = stop_reason
+        if failure_reason is not None:
+            update["failure_reason"] = failure_reason
+        return update
 
     return followup_node
