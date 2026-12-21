@@ -97,7 +97,9 @@ def make_verify_node(
                 unsupported_ids.append(flagged.id)
             else:
                 checked.append(finding)
-                candidates_for_llm.append(finding)
+                # Deterministic signal findings cite their own verified evidence; skip LLM check.
+                if not finding.deterministic:
+                    candidates_for_llm.append(finding)
 
         # Step 2: ONE batched LLM citation check for all findings with valid IDs (if budget allows).
         new_requests = 0

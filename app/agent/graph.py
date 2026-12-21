@@ -33,6 +33,7 @@ from app.agent.nodes import (
     make_stub_finalize_node,
     route_after_resolve,
 )
+from app.agent.signals_node import make_signals_node
 from app.agent.state import AgentBudgets, AgentState, initial_agent_state
 from app.agent.synthesize import build_deterministic_report, make_synthesize_node
 from app.agent.trace import NodeStreamEvent, build_run_trace, wrap_traced_node
@@ -213,6 +214,10 @@ def build_agent_graph(
         return builder.compile(checkpointer=checkpointer)
 
     builder.add_node(
+        "signals",
+        wrap_traced_node("signals", make_signals_node(gateway, store), clock_fn=clock_fn),
+    )
+    builder.add_node(
         "classify",
         wrap_traced_node(
             "classify",
@@ -255,8 +260,9 @@ def build_agent_graph(
     )
     builder.add_node("finalize", make_finalize_node(clock_fn))
 
+    builder.add_edge("gather", "signals")
     builder.add_conditional_edges(
-        "gather",
+        "signals",
         make_route_after_gather(clock_fn),
         {"classify": "classify", "synthesize": "synthesize"},
     )
@@ -311,6 +317,7 @@ async def run_agent_graph(
     to_version: str,
     llm: LLMClient | None = None,
     repo_override: str | None = None,
+    signals_enabled: bool = True,
     budgets: AgentBudgets | None = None,
     evidence_store: EvidenceStore | None = None,
     checkpointer: BaseCheckpointSaver[Any] | None = None,
@@ -339,6 +346,7 @@ async def run_agent_graph(
         from_version,
         to_version,
         repo_override=repo_override,
+        signals_enabled=signals_enabled,
         budgets=resolved_budgets,
         started_at=started_at,
         thread_id=resolved_tid,

@@ -163,6 +163,7 @@ class AgentState(TypedDict, total=False):
     from_version: str
     to_version: str
     repo_override: str | None
+    signals_enabled: bool
     budgets: AgentBudgets
     started_at: float
     resolved: ResolvedMeta | None
@@ -203,6 +204,7 @@ def initial_agent_state(
     to_version: str,
     *,
     repo_override: str | None = None,
+    signals_enabled: bool = True,
     budgets: AgentBudgets | None = None,
     started_at: float = 0.0,
     thread_id: str | None = None,
@@ -212,6 +214,7 @@ def initial_agent_state(
         from_version=from_version,
         to_version=to_version,
         repo_override=repo_override,
+        signals_enabled=signals_enabled,
         budgets=budgets or AgentBudgets(),
         started_at=started_at,
         resolved=None,

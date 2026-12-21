@@ -428,6 +428,7 @@ def _execute_check(
     embedding_model: str,
     thread_id: str | None,
     no_checkpointer: bool,
+    signals_enabled: bool,
     dry_run: bool,
 ) -> UpgradeReport | DryRunPlan | AgentDryRunPlan:
     if mode == "agent":
@@ -480,6 +481,7 @@ def _execute_check(
                     from_version=from_version,
                     to_version=to_version,
                     llm=llm,
+                    signals_enabled=signals_enabled,
                     budgets=budgets,
                     checkpointer=saver,
                     thread_id=thread_id,
@@ -583,6 +585,13 @@ def check(
         bool,
         typer.Option("--no-checkpointer", help="Disable LangGraph checkpointing for this run."),
     ] = False,
+    no_signals: Annotated[
+        bool,
+        typer.Option(
+            "--no-signals",
+            help="Disable deterministic metadata and AST API diff signals in agent mode.",
+        ),
+    ] = False,
     dry_run: Annotated[
         bool,
         typer.Option(
@@ -614,6 +623,7 @@ def check(
             embedding_model=embedding_model,
             thread_id=thread_id,
             no_checkpointer=no_checkpointer,
+            signals_enabled=settings.signals_enabled and not no_signals,
             dry_run=dry_run,
         )
     except (LLMError, RetrievalError, IngestionError, psycopg.OperationalError, ValueError) as exc:

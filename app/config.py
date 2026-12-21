@@ -34,6 +34,7 @@ class Settings(BaseSettings):
     mcp_reranker_model: str = "BAAI/bge-reranker-v2-m3"
     mcp_reranker_top_n: int = Field(default=20, ge=1)
     mcp_max_response_tokens: int = Field(default=2500, ge=200)
+    signals_enabled: bool = True
     langfuse_host: str | None = None
     langfuse_public_key: str | None = None
     langfuse_secret_key: SecretStr | None = None

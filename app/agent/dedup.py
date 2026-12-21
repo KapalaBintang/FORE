@@ -88,6 +88,7 @@ def deduplicate_findings(findings: Sequence[Finding]) -> list[Finding]:
                 ),
                 "evidence_ids": _union_preserve(existing.evidence_ids, finding.evidence_ids),
                 "evidence": _union_preserve(existing.evidence, finding.evidence),
+                "deterministic": existing.deterministic or finding.deterministic,
                 "unsupported": existing.unsupported and finding.unsupported,
             }
         )

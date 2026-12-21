@@ -14,6 +14,7 @@ graph TD;
 	plan(plan)
 	collect(collect)
 	gather(gather)
+	signals(signals)
 	classify(classify)
 	assess_regressions(assess_regressions)
 	assess(assess)
@@ -31,11 +32,12 @@ graph TD;
 	collect --> gather;
 	followup -.-> finalize;
 	followup -.-> synthesize;
-	gather -.-> classify;
-	gather -.-> synthesize;
+	gather --> signals;
 	plan -.-> collect;
 	resolve -.-> finalize;
 	resolve -.-> plan;
+	signals -.-> classify;
+	signals -.-> synthesize;
 	synthesize -.-> finalize;
 	synthesize -.-> verify;
 	verify -.-> finalize;
