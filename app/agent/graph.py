@@ -1,11 +1,26 @@
+import time
 from typing import Any
 
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
+from app.agent.budgets import (
+    ClockFn,
+    check_budget_stop_reason,
+    make_route_after_assess,
+    make_route_after_classify,
+    make_route_after_followup,
+    make_route_after_gather,
+    make_route_after_synthesize,
+    make_route_after_verify,
+)
+from app.agent.classify import make_assess_regressions_node, make_classify_node
 from app.agent.evidence_store import EvidenceStore
+from app.agent.followup import make_assess_node, make_followup_node
 from app.agent.gateway import ToolGateway
 from app.agent.nodes import (
+    NodeFn,
+    compute_state_coverage,
     dispatch_collect,
     make_collect_node,
     make_gather_node,
@@ -15,12 +30,74 @@ from app.agent.nodes import (
     route_after_resolve,
 )
 from app.agent.state import AgentBudgets, AgentState, initial_agent_state
+from app.agent.synthesize import build_deterministic_report, make_synthesize_node
+from app.agent.verify import make_verify_node
+from app.llm.base import LLMClient
+
+
+def make_finalize_node(clock_fn: ClockFn = time.monotonic) -> NodeFn:
+    """Attach final stop_reason and ensure a valid UpgradeReport is always returned."""
+
+    async def finalize_node(state: AgentState) -> dict[str, Any]:
+        coverage = state.get("coverage") or compute_state_coverage(state)
+        budget_reason = check_budget_stop_reason(state, now=clock_fn())
+        stop_reason = state.get("stop_reason")
+        if stop_reason is None:
+            if budget_reason is not None:
+                stop_reason = budget_reason
+            elif state.get("unsupported_finding_ids"):
+                stop_reason = "completed_with_unsupported_findings"
+            else:
+                stop_reason = "completed"
+
+        report = state.get("report")
+        if report is None:
+            caveat_parts: list[str] = []
+            resolved = state.get("resolved")
+            if stop_reason == "resolve_failed":
+                detail = (
+                    resolved.error_message
+                    if resolved and resolved.error_message
+                    else "package resolution failed"
+                )
+                caveat_parts.append(f"Unable to resolve package metadata ({detail}).")
+            elif stop_reason == "tag_mapping_failed":
+                detail = (
+                    "; ".join(resolved.notes) if resolved and resolved.notes else "unmapped tags"
+                )
+                caveat_parts.append(f"Tag mapping failed ({detail}).")
+            elif state.get("failure_reason"):
+                caveat_parts.append(f"Partial report due to error: {state['failure_reason']}.")
+            elif budget_reason is not None:
+                caveat_parts.append(f"Partial report: stopped early ({budget_reason}).")
+            report = build_deterministic_report(
+                state,
+                caveat=" ".join(caveat_parts) or None,
+                mode="agent",
+            )
+        elif budget_reason is not None and budget_reason not in report.summary:
+            caveat = (
+                f"Note: run reached budget limit ({budget_reason}); optional steps were skipped."
+            )
+            report = report.model_copy(update={"summary": f"{report.summary} {caveat}".strip()})
+
+        return {
+            "coverage": coverage,
+            "stop_reason": stop_reason,
+            "report": report,
+            "steps_used": 1,
+        }
+
+    return finalize_node
 
 
 def build_agent_graph(
     gateway: ToolGateway,
     *,
+    llm: LLMClient | None = None,
     evidence_store: EvidenceStore | None = None,
+    clock_fn: ClockFn = time.monotonic,
+    temperature: float = 0.0,
 ) -> CompiledStateGraph[Any, Any, Any, Any]:
     """Build the explicit LangGraph StateGraph for evidence collection and reporting."""
     store = evidence_store if evidence_store is not None else EvidenceStore()
@@ -30,7 +107,6 @@ def build_agent_graph(
     builder.add_node("plan", make_plan_node())
     builder.add_node("collect", make_collect_node(gateway, evidence_store=store))
     builder.add_node("gather", make_gather_node())
-    builder.add_node("finalize", make_stub_finalize_node())
 
     builder.add_edge(START, "resolve")
     builder.add_conditional_edges(
@@ -40,7 +116,55 @@ def build_agent_graph(
     )
     builder.add_conditional_edges("plan", dispatch_collect, ["collect"])
     builder.add_edge("collect", "gather")
-    builder.add_edge("gather", "finalize")
+
+    if llm is None:
+        builder.add_node("finalize", make_stub_finalize_node())
+        builder.add_edge("gather", "finalize")
+        builder.add_edge("finalize", END)
+        return builder.compile()
+
+    builder.add_node("classify", make_classify_node(llm, store, temperature=temperature))
+    builder.add_node("assess_regressions", make_assess_regressions_node(store))
+    builder.add_node("assess", make_assess_node())
+    builder.add_node(
+        "followup",
+        make_followup_node(gateway, llm, store, temperature=temperature),
+    )
+    builder.add_node("synthesize", make_synthesize_node(llm, temperature=temperature))
+    builder.add_node("verify", make_verify_node(llm, store, temperature=temperature))
+    builder.add_node("finalize", make_finalize_node(clock_fn))
+
+    builder.add_conditional_edges(
+        "gather",
+        make_route_after_gather(clock_fn),
+        {"classify": "classify", "synthesize": "synthesize"},
+    )
+    builder.add_conditional_edges(
+        "classify",
+        make_route_after_classify(),
+        {"assess_regressions": "assess_regressions", "finalize": "finalize"},
+    )
+    builder.add_edge("assess_regressions", "assess")
+    builder.add_conditional_edges(
+        "assess",
+        make_route_after_assess(clock_fn),
+        {"followup": "followup", "synthesize": "synthesize"},
+    )
+    builder.add_conditional_edges(
+        "followup",
+        make_route_after_followup(),
+        {"synthesize": "synthesize", "finalize": "finalize"},
+    )
+    builder.add_conditional_edges(
+        "synthesize",
+        make_route_after_synthesize(clock_fn),
+        {"verify": "verify", "finalize": "finalize"},
+    )
+    builder.add_conditional_edges(
+        "verify",
+        make_route_after_verify(clock_fn),
+        {"synthesize": "synthesize", "finalize": "finalize"},
+    )
     builder.add_edge("finalize", END)
 
     return builder.compile()
@@ -52,21 +176,32 @@ async def run_agent_graph(
     package: str,
     from_version: str,
     to_version: str,
+    llm: LLMClient | None = None,
     repo_override: str | None = None,
     budgets: AgentBudgets | None = None,
+    evidence_store: EvidenceStore | None = None,
     recursion_limit: int | None = None,
+    clock_fn: ClockFn = time.monotonic,
+    temperature: float = 0.0,
 ) -> AgentState:
     resolved_budgets = budgets or AgentBudgets()
     limit = (
-        recursion_limit if recursion_limit is not None else max(25, resolved_budgets.max_steps + 5)
+        recursion_limit if recursion_limit is not None else max(25, resolved_budgets.max_steps + 10)
     )
-    compiled = build_agent_graph(gateway)
+    compiled = build_agent_graph(
+        gateway,
+        llm=llm,
+        evidence_store=evidence_store,
+        clock_fn=clock_fn,
+        temperature=temperature,
+    )
     init = initial_agent_state(
         package,
         from_version,
         to_version,
         repo_override=repo_override,
         budgets=resolved_budgets,
+        started_at=clock_fn(),
     )
     result = await compiled.ainvoke(init, config={"recursion_limit": limit})
     return result  # type: ignore[return-value]
