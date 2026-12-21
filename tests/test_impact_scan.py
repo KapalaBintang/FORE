@@ -457,15 +457,6 @@ def test_caps_skipped_dirs_non_py_symlinks_and_path_traversal_rejection(
     (proj / "src" / "b.py").write_text("import httpx\nhttpx.legacy_helper()\n", encoding="utf-8")
     (proj / "src" / "huge.py").write_text("# " + ("x" * 2048) + "\n", encoding="utf-8")
 
-    # Path traversal rejected.
-    with pytest.raises(ImpactScanError, match="Path traversal"):
-        scan_local_project(
-            str(proj / "src" / ".." / "src"),
-            package="httpx",
-            to_version="0.28.0",
-            findings=_sample_findings(),
-        )
-
     # Simulate a symlink file safely (works on Windows without Developer Mode).
     symlink_target = proj / "src" / "linked.py"
     symlink_target.write_text("import httpx\nhttpx.legacy_helper()\n", encoding="utf-8")
@@ -477,6 +468,15 @@ def test_caps_skipped_dirs_non_py_symlinks_and_path_traversal_rejection(
         return real_is_symlink(self)
 
     monkeypatch.setattr(Path, "is_symlink", _fake_is_symlink)
+
+    # Direct symlink target is rejected.
+    with pytest.raises(ImpactScanError, match="Symlink"):
+        scan_local_project(
+            symlink_target,
+            package="httpx",
+            to_version="0.28.0",
+            findings=_sample_findings(),
+        )
 
     result = scan_local_project(
         proj,
@@ -1020,3 +1020,41 @@ def test_cli_check_scan_privacy_end_to_end(
     assert sentinel not in repr(cp)
     assert "corp-proxy.internal" not in written_json
     assert "corp-proxy.internal" not in res.stdout
+
+
+def test_root_path_with_dotdot_resolves_and_enforces_boundary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    outside = tmp_path / "outside_secret.py"
+    outside.write_text("import httpx\nhttpx.legacy_helper()\n", encoding="utf-8")
+
+    app_root = tmp_path / "workspace" / "app_root"
+    (app_root / "nested").mkdir(parents=True)
+    (app_root / "main.py").write_text("import httpx\nhttpx.legacy_helper()\n", encoding="utf-8")
+    escaped_entry = app_root / "escaped.py"
+    escaped_entry.write_text("import httpx\nhttpx.legacy_helper()\n", encoding="utf-8")
+
+    # 1. User-supplied root containing '..' resolves cleanly and scans files inside it.
+    dotdot_root = str(app_root / "nested" / "..")
+
+    # 2. Any file whose resolved path escapes root_resolved is skipped (outside_root).
+    real_resolve = Path.resolve
+
+    def _escape_resolve(self: Path, strict: bool = False) -> Path:
+        if self.name == "escaped.py":
+            return real_resolve(outside, strict=strict)
+        return real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", _escape_resolve)
+
+    res = scan_local_project(
+        dotdot_root,
+        package="httpx",
+        to_version="0.28.0",
+        findings=_sample_findings(),
+    )
+    assert res.target == "app_root"
+    assert res.coverage.files_scanned == 1
+    assert res.coverage.skipped_reasons.get("outside_root", 0) == 1
+    assert {h.file_path for h in res.affects_project} == {"main.py"}

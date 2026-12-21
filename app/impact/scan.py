@@ -97,13 +97,12 @@ def _validate_local_target(raw: str | Path) -> Path:
     if not text:
         raise ImpactScanError("Scan target path must not be empty.")
     path = Path(text)
-    if ".." in path.parts:
-        raise ImpactScanError("Path traversal ('..') is not allowed in scan targets.")
     if os.path.islink(path) or path.is_symlink():
         raise ImpactScanError("Symlink scan targets are not allowed.")
-    if not path.exists():
-        raise ImpactScanError(f"Scan target does not exist: {path.name}")
-    return path
+    resolved = path.resolve()
+    if not resolved.exists():
+        raise ImpactScanError(f"Scan target does not exist: {resolved.name}")
+    return resolved
 
 
 def _extract_finding_targets(findings: "Sequence[Finding]") -> list[_FindingTarget]:
