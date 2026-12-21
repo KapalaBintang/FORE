@@ -1,0 +1,616 @@
+import json
+import logging
+from collections.abc import Sequence
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
+from langgraph.checkpoint.memory import MemorySaver
+from pydantic import BaseModel
+
+from app.agent.classify import GroupClassificationOutput
+from app.agent.evidence_store import EvidenceStore
+from app.agent.gateway import InProcessToolGateway
+from app.agent.graph import run_agent_graph
+from app.agent.state import AgentBudgets
+from app.agent.synthesize import SynthesisDraft
+from app.cli import _execute_check
+from app.config import Settings
+from app.db.llm_store import InMemoryLLMStore
+from app.db.repository import InMemoryIngestionStore
+from app.impact.models import IMPACT_LIMITS_NOTE, ImpactScanError, ImpactScanLimits
+from app.impact.requirements import (
+    check_target_dependency,
+    parse_pyproject_toml_text,
+    parse_requirements_txt_text,
+)
+from app.impact.scan import scan_github_repo, scan_impact, scan_local_project
+from app.ingestion.models import (
+    ChangedFile,
+    ChangelogSection,
+    CompareResult,
+    PackageVersion,
+    Release,
+    RepoRef,
+    SnapshotFileContent,
+    SyncState,
+)
+from app.ingestion.snapshot import export_snapshot_with_stats
+from app.llm.base import ChatMessage, LLMResponse, LLMUsage, normalize_messages
+from app.mcp_server.data_source import EvidenceDataSource
+from app.mcp_server.server import MCPServerContext
+from app.memory.store import InMemoryMemoryStore
+from app.report.render import render_report_markdown
+from app.report.schema import Finding
+
+
+def _sample_findings() -> list[Finding]:
+    return [
+        Finding(
+            id="SIG-API-001",
+            category="signature_changed",
+            severity="high",
+            description="Removed parameter `proxies` from `httpx.Client.__init__`.",
+            affected_symbols=["httpx.Client.__init__"],
+            evidence=["https://github.com/encode/httpx/compare/0.27.0...0.28.0"],
+            confidence="high",
+            deterministic=True,
+        ),
+        Finding(
+            id="SIG-API-002",
+            category="signature_changed",
+            severity="high",
+            description="Removed parameter `cert` from `httpx.get`.",
+            affected_symbols=["httpx.get"],
+            evidence=["https://github.com/encode/httpx/compare/0.27.0...0.28.0"],
+            confidence="high",
+            deterministic=True,
+        ),
+        Finding(
+            id="SIG-API-003",
+            category="api_removed",
+            severity="high",
+            description="Removed public function `httpx.legacy_helper`.",
+            affected_symbols=["httpx.legacy_helper"],
+            evidence=["https://github.com/encode/httpx/compare/0.27.0...0.28.0"],
+            confidence="high",
+            deterministic=True,
+        ),
+        Finding(
+            id="SIG-API-004",
+            category="api_removed",
+            severity="high",
+            description="Removed public method `httpx.Client.old_send`.",
+            affected_symbols=["httpx.Client.old_send"],
+            evidence=["https://github.com/encode/httpx/compare/0.27.0...0.28.0"],
+            confidence="high",
+            deterministic=True,
+        ),
+        Finding(
+            id="SIG-API-005",
+            category="api_removed",
+            severity="high",
+            description="Removed public class `httpx.UnusedClass`.",
+            affected_symbols=["httpx.UnusedClass"],
+            evidence=["https://github.com/encode/httpx/compare/0.27.0...0.28.0"],
+            confidence="high",
+            deterministic=True,
+        ),
+    ]
+
+
+def test_requirements_parsing_ranges_extras_and_pyproject() -> None:
+    req_txt = """
+    # Comment line
+    -r base.txt
+    --index-url https://pypi.org/simple
+    httpx[http2,socks]>=0.25.0,<0.28.0  # inline comment
+    pydantic==2.9.2 --hash=sha256:abc123
+    """
+    parsed_txt = parse_requirements_txt_text(req_txt)
+    match_httpx = check_target_dependency(
+        parsed_txt,
+        package="HTTPX",
+        to_version="0.28.0",
+        source_file="requirements.txt",
+    )
+    assert match_httpx.direct is True
+    assert match_httpx.extras == ["http2", "socks"]
+    assert match_httpx.pinned_version is None
+    assert match_httpx.target_version_allowed is False
+    assert match_httpx.range_warning is not None
+    assert "0.28.0" in match_httpx.range_warning
+
+    match_pyd = check_target_dependency(
+        parsed_txt,
+        package="pydantic",
+        to_version="2.9.2",
+        source_file="requirements.txt",
+    )
+    assert match_pyd.direct is True
+    assert match_pyd.pinned_version == "2.9.2"
+    assert match_pyd.target_version_allowed is True
+    assert match_pyd.range_warning is None
+
+    pyproject = """
+    [project]
+    name = "sample-app"
+    dependencies = ["httpx[http2]>=0.27,<1.0"]
+
+    [project.optional-dependencies]
+    dev = ["pytest>=8.0"]
+    """
+    parsed_toml = parse_pyproject_toml_text(pyproject)
+    match_toml = check_target_dependency(
+        parsed_toml,
+        package="httpx",
+        to_version="0.28.0",
+        source_file="pyproject.toml",
+    )
+    assert match_toml.direct is True
+    assert match_toml.extras == ["http2"]
+    assert match_toml.target_version_allowed is True
+    assert match_toml.range_warning is None
+
+    missing = check_target_dependency(
+        parsed_toml,
+        package="requests",
+        to_version="2.32.0",
+        source_file="pyproject.toml",
+    )
+    assert missing.direct is False
+
+
+def test_ast_usage_detection_imports_aliases_chains_kwargs_subclass_and_no_usage(
+    tmp_path: Path,
+) -> None:
+    proj = tmp_path / "app_proj"
+    (proj / "src").mkdir(parents=True)
+    (proj / "requirements.txt").write_text("httpx>=0.26,<0.28\n", encoding="utf-8")
+    (proj / "src" / "client_use.py").write_text(
+        "import httpx as hx\n"
+        "from httpx import Client as MyClient, legacy_helper\n"
+        "\n"
+        "ClientAlias = hx.Client\n"
+        "\n"
+        "class SubClient(MyClient):\n"
+        "    pass\n"
+        "\n"
+        "def run(url: str) -> None:\n"
+        "    c = ClientAlias(proxies='http://proxy.local')\n"
+        "    c.old_send()\n"
+        "    hx.get(url, cert='cert.pem')\n"
+        "    fn = hx.legacy_helper\n"
+        "    fn()\n",
+        encoding="utf-8",
+    )
+
+    result = scan_local_project(
+        proj,
+        package="httpx",
+        to_version="0.28.0",
+        findings=_sample_findings(),
+    )
+
+    assert result.dependency is not None
+    assert result.dependency.direct is True
+    assert result.dependency.target_version_allowed is False
+    assert result.dependency.range_warning is not None
+    assert result.limits_note == IMPACT_LIMITS_NOTE
+    assert result.coverage.files_scanned == 1
+    assert result.coverage.capped is False
+
+    by_fid: dict[str, list[tuple[str, int, str, str]]] = {}
+    for hit in result.affects_project:
+        by_fid.setdefault(hit.finding_id, []).append(
+            (hit.file_path, hit.line, hit.symbol, hit.reason)
+        )
+
+    # 1. Keyword argument match through local alias `ClientAlias(proxies=...)`.
+    assert any(
+        "proxies" in reason and sym == "httpx.Client.__init__" and line == 10
+        for _, line, sym, reason in by_fid["SIG-API-001"]
+    )
+    # 2. Subclassing `class SubClient(MyClient)` matches Client findings.
+    assert any("subclasses" in reason and line == 6 for _, line, _, reason in by_fid["SIG-API-001"])
+    # 3. Attribute chain + keyword argument `hx.get(url, cert=...)`.
+    assert any(
+        "cert" in reason and sym == "httpx.get" and line == 12
+        for _, line, sym, reason in by_fid["SIG-API-002"]
+    )
+    # 4. Direct import & attribute chain `legacy_helper` / `hx.legacy_helper`.
+    assert "SIG-API-003" in by_fid
+    # 5. Instance method call `c.old_send()`.
+    assert any(
+        sym == "httpx.Client.old_send" and line == 11 for _, line, sym, _ in by_fid["SIG-API-004"]
+    )
+    # 6. Finding with no usage lands in no_usage_found.
+    assert result.no_usage_found == ["SIG-API-005"]
+
+
+def test_caps_skipped_dirs_non_py_symlinks_and_path_traversal_rejection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proj = tmp_path / "untrusted"
+    (proj / ".git").mkdir(parents=True)
+    (proj / ".venv" / "lib").mkdir(parents=True)
+    (proj / "node_modules" / "pkg").mkdir(parents=True)
+    (proj / "build").mkdir(parents=True)
+    (proj / "src").mkdir(parents=True)
+
+    (proj / ".git" / "hook.py").write_text(
+        "import httpx\nhttpx.legacy_helper()\n", encoding="utf-8"
+    )
+    (proj / ".venv" / "lib" / "v.py").write_text(
+        "import httpx\nhttpx.legacy_helper()\n", encoding="utf-8"
+    )
+    (proj / "node_modules" / "pkg" / "n.py").write_text(
+        "import httpx\nhttpx.legacy_helper()\n", encoding="utf-8"
+    )
+    (proj / "build" / "b.py").write_text("import httpx\nhttpx.legacy_helper()\n", encoding="utf-8")
+    (proj / "README.md").write_text("httpx.legacy_helper()\n", encoding="utf-8")
+    (proj / "src" / "a.py").write_text("import httpx\nhttpx.legacy_helper()\n", encoding="utf-8")
+    (proj / "src" / "b.py").write_text("import httpx\nhttpx.legacy_helper()\n", encoding="utf-8")
+    (proj / "src" / "huge.py").write_text("# " + ("x" * 2048) + "\n", encoding="utf-8")
+
+    # Path traversal rejected.
+    with pytest.raises(ImpactScanError, match="Path traversal"):
+        scan_local_project(
+            str(proj / "src" / ".." / "src"),
+            package="httpx",
+            to_version="0.28.0",
+            findings=_sample_findings(),
+        )
+
+    # Simulate a symlink file safely (works on Windows without Developer Mode).
+    symlink_target = proj / "src" / "linked.py"
+    symlink_target.write_text("import httpx\nhttpx.legacy_helper()\n", encoding="utf-8")
+    real_is_symlink = Path.is_symlink
+
+    def _fake_is_symlink(self: Path) -> bool:
+        if self.name == "linked.py":
+            return True
+        return real_is_symlink(self)
+
+    monkeypatch.setattr(Path, "is_symlink", _fake_is_symlink)
+
+    result = scan_local_project(
+        proj,
+        package="httpx",
+        to_version="0.28.0",
+        findings=_sample_findings(),
+        limits=ImpactScanLimits(max_files=1, max_bytes_per_file=1024, max_total_bytes=4096),
+    )
+
+    assert result.coverage.files_scanned == 1
+    assert result.coverage.capped is True
+    assert result.coverage.skipped_reasons.get("ignored_dir", 0) >= 4
+    assert result.coverage.skipped_reasons.get("non_py", 0) >= 1
+    assert result.coverage.skipped_reasons.get("symlink", 0) == 1
+    assert result.coverage.skipped_reasons.get("max_files", 0) >= 1
+    # Only src/a.py was scanned; .git, .venv, node_modules, build, and symlink were ignored.
+    assert {h.file_path for h in result.affects_project} == {"src/a.py"}
+
+
+@pytest.mark.asyncio
+async def test_remote_repo_url_allowlist_and_mocked_github_scan() -> None:
+    for disallowed in (
+        "https://evil.example.com/org/repo",
+        "http://localhost:8000/org/repo",
+        "ssh://github.com/org/repo",
+        "file:///etc/passwd",
+        "git@github.com:org/repo.git",
+    ):
+        with pytest.raises(ImpactScanError, match="allowlisted"):
+            await scan_impact(
+                disallowed,
+                package="httpx",
+                to_version="0.28.0",
+                findings=_sample_findings(),
+            )
+
+    class _FakeGitHub:
+        async def get_default_branch(self, owner: str, repo: str) -> str:
+            assert (owner, repo) == ("acme", "demo-app")
+            return "main"
+
+        async def get_repo_tree(
+            self,
+            owner: str,
+            repo: str,
+            *,
+            ref: str,
+            max_entries: int = 2000,
+        ) -> tuple[list[dict[str, Any]], bool]:
+            return (
+                [
+                    {"path": "requirements.txt", "type": "blob", "size": 20},
+                    {"path": ".venv/ignore.py", "type": "blob", "size": 30},
+                    {"path": "app/main.py", "type": "blob", "size": 80},
+                ],
+                False,
+            )
+
+        async def get_file_at_tag(
+            self,
+            owner: str,
+            repo: str,
+            path: str,
+            *,
+            ref: str,
+            max_bytes: int = 262_144,
+        ) -> tuple[str, str] | None:
+            files = {
+                "requirements.txt": "httpx==0.27.0\n",
+                "app/main.py": "from httpx import Client\nClient(proxies='http://p')\n",
+            }
+            if path not in files:
+                return None
+            return files[path], f"https://github.com/{owner}/{repo}/blob/{ref}/{path}"
+
+    res = await scan_github_repo(
+        "https://github.com/acme/demo-app",
+        package="httpx",
+        to_version="0.28.0",
+        findings=_sample_findings(),
+        github=_FakeGitHub(),  # type: ignore[arg-type]
+    )
+    assert res.target == "github:acme/demo-app"
+    assert res.dependency is not None
+    assert res.dependency.pinned_version == "0.27.0"
+    assert res.dependency.target_version_allowed is False
+    assert res.coverage.files_scanned == 1
+    assert res.coverage.skipped_reasons.get("ignored_dir", 0) == 1
+    assert any(
+        h.finding_id == "SIG-API-001" and h.file_path == "app/main.py" for h in res.affects_project
+    )
+
+
+def test_cli_scan_rejected_for_baseline_modes() -> None:
+    with pytest.raises(ValueError, match="--scan is only supported in --mode agent"):
+        _execute_check(
+            Settings(_env_file=None),
+            package="httpx",
+            from_version="0.27.0",
+            to_version="0.28.0",
+            mode="baseline-a",
+            snapshot_path=None,
+            snapshot_dir=None,
+            data_source="snapshot",
+            top_k=5,
+            context_budget=4000,
+            max_llm_requests=4,
+            embedding_model="BAAI/bge-small-en-v1.5",
+            thread_id=None,
+            no_checkpointer=True,
+            signals_enabled=True,
+            dry_run=True,
+            scan=".",
+        )
+
+
+class _RecordingFakeLLM:
+    def __init__(self, cache_store: InMemoryLLMStore) -> None:
+        self.received_messages: list[list[dict[str, Any]]] = []
+        self._cache = cache_store
+
+    def chat(
+        self,
+        messages: Sequence[ChatMessage | dict[str, Any]],
+        *,
+        tools: Sequence[dict[str, Any]] | None = None,
+        response_schema: type[BaseModel] | None = None,
+        temperature: float = 0.0,
+    ) -> LLMResponse:
+        normalized = normalize_messages(messages)
+        self.received_messages.append([m.model_dump() for m in normalized])
+        if response_schema is GroupClassificationOutput:
+            parsed: BaseModel | None = GroupClassificationOutput()
+        elif response_schema is SynthesisDraft:
+            parsed = SynthesisDraft(
+                verdict="high",
+                summary="High risk from deterministic Client.proxies removal.",
+                recommended_steps=["Migrate proxies argument to proxy."],
+            )
+        elif response_schema is not None:
+            parsed = response_schema()
+        else:
+            parsed = None
+
+        text = parsed.model_dump_json() if parsed is not None else "ok"
+        key = f"cache-{len(self.received_messages)}"
+        self._cache.put_cached_response(key, "fake:free", {"text": text})
+        return LLMResponse(
+            text=text,
+            model="fake:free",
+            usage=LLMUsage(prompt_tokens=10, completion_tokens=5),
+            latency=0.01,
+            parsed=parsed,
+        )
+
+
+@pytest.mark.asyncio
+async def test_privacy_sentinel_never_leaks_to_llm_cache_checkpoint_trace_logs_db_or_report(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    sentinel = "SENTINEL_PRIVATE_SOURCE_SECRET_9f8a7b6c"
+
+    # 1. Build a frozen v2 snapshot with a real deterministic signal finding.
+    store = InMemoryIngestionStore()
+    now = datetime(2026, 3, 1, tzinfo=UTC)
+    window = "0.27.0..0.28.0"
+    store.upsert_package(
+        "httpx",
+        RepoRef(
+            owner="encode",
+            name="httpx",
+            source="project_urls",
+            url="https://github.com/encode/httpx",
+        ),
+    )
+    store.upsert_version(
+        PackageVersion(
+            package="httpx",
+            version="0.27.0",
+            requires_python=">=3.8",
+            pypi_url="https://pypi.org/project/httpx/0.27.0/",
+        ),
+        window,
+    )
+    store.upsert_version(
+        PackageVersion(
+            package="httpx",
+            version="0.28.0",
+            requires_python=">=3.8",
+            pypi_url="https://pypi.org/project/httpx/0.28.0/",
+        ),
+        window,
+    )
+    store.upsert_releases(
+        [
+            Release(
+                package="httpx",
+                version_window=window,
+                tag_name="0.28.0",
+                body="Removed proxies.",
+                url="https://github.com/encode/httpx/releases/tag/0.28.0",
+            )
+        ]
+    )
+    store.upsert_changelog_sections(
+        [
+            ChangelogSection(
+                package="httpx",
+                version_window=window,
+                source_path="CHANGELOG.md",
+                heading="0.28.0",
+                version="0.28.0",
+                body="Removed proxies.",
+                url="https://github.com/encode/httpx/blob/0.28.0/CHANGELOG.md",
+            )
+        ]
+    )
+    store.upsert_compare_result(
+        CompareResult(
+            package="httpx",
+            version_window=window,
+            base_tag="0.27.0",
+            head_tag="0.28.0",
+            url="https://github.com/encode/httpx/compare/0.27.0...0.28.0",
+            files=[
+                ChangedFile(filename="httpx/__init__.py", status="modified"),
+                ChangedFile(filename="httpx/_client.py", status="modified"),
+            ],
+        )
+    )
+    store.upsert_sync_state(
+        SyncState(
+            package="httpx",
+            from_version="0.27.0",
+            to_version="0.28.0",
+            version_window=window,
+            repo_owner="encode",
+            repo_name="httpx",
+            from_tag="0.27.0",
+            to_tag="0.28.0",
+            from_tag_confidence="high",
+            to_tag_confidence="high",
+            status="complete",
+            synced_at=now,
+        )
+    )
+    snap_dir = tmp_path / "snap"
+    export_snapshot_with_stats(
+        store,
+        "httpx",
+        "0.27.0",
+        "0.28.0",
+        snap_dir,
+        file_contents=[
+            SnapshotFileContent(
+                path="httpx/__init__.py",
+                from_ref="0.27.0",
+                to_ref="0.28.0",
+                from_content='from ._client import Client\n__all__ = ["Client"]\n',
+                to_content='from ._client import Client\n__all__ = ["Client"]\n',
+            ),
+            SnapshotFileContent(
+                path="httpx/_client.py",
+                from_ref="0.27.0",
+                to_ref="0.28.0",
+                from_content="class Client:\n    def __init__(self, proxies=None): ...\n",
+                to_content="class Client:\n    def __init__(self): ...\n",
+            ),
+        ],
+    )
+
+    # 2. Create a user project containing the sentinel in comments, literals, and identifiers.
+    user_proj = tmp_path / "user_repo"
+    (user_proj / "service").mkdir(parents=True)
+    (user_proj / "requirements.txt").write_text("httpx==0.27.0\n", encoding="utf-8")
+    (user_proj / "service" / "worker.py").write_text(
+        f"# Confidential: {sentinel}\n"
+        "from httpx import Client\n"
+        f"{sentinel} = 'http://internal-proxy'\n"
+        f"def call_internal():\n"
+        f"    return Client(proxies={sentinel})\n",
+        encoding="utf-8",
+    )
+
+    # 3. Run the agent graph + impact scan with all fake/in-memory stores & MemorySaver.
+    cache_store = InMemoryLLMStore()
+    fake_llm = _RecordingFakeLLM(cache_store)
+    saver = MemorySaver()
+    mem_store = InMemoryMemoryStore()
+    ds = EvidenceDataSource(mode="snapshot", snapshot_dir=snap_dir)
+    gateway = InProcessToolGateway(MCPServerContext(data_source=ds))
+
+    with caplog.at_level(logging.DEBUG):
+        final = await run_agent_graph(
+            gateway,
+            package="httpx",
+            from_version="0.27.0",
+            to_version="0.28.0",
+            llm=fake_llm,  # type: ignore[arg-type]
+            signals_enabled=True,
+            evidence_store=EvidenceStore(),
+            budgets=AgentBudgets(max_llm_requests=8, max_replan_loops=0),
+            checkpointer=saver,
+            thread_id="privacy-thread-1",
+        )
+        report = final["report"]
+        assert report is not None
+        report.impact = scan_local_project(
+            user_proj,
+            package="httpx",
+            to_version="0.28.0",
+            findings=report.findings,
+        )
+        report_json = report.model_dump_json(indent=2)
+        report_md = render_report_markdown(report)
+
+    # Verify the impact scan genuinely matched the affected call site.
+    assert len(report.impact.affects_project) == 1
+    hit = report.impact.affects_project[0]
+    assert hit.file_path == "service/worker.py"
+    assert hit.line == 5
+    assert hit.symbol == "httpx.Client.__init__"
+    assert "proxies" in hit.reason
+
+    # Verify the sentinel NEVER appears in ANY output or store.
+    assert sentinel not in json.dumps(fake_llm.received_messages)
+    assert sentinel not in repr(cache_store.cache)
+    checkpoint_tuple = saver.get_tuple({"configurable": {"thread_id": "privacy-thread-1"}})
+    assert sentinel not in repr(checkpoint_tuple)
+    assert sentinel not in json.dumps(report.run_trace)
+    assert sentinel not in caplog.text
+    assert sentinel not in report_json
+    assert sentinel not in report_md
+    assert sentinel not in repr(mem_store._repo_cache)
+    assert sentinel not in repr(mem_store._sessions)
+    # Also verify no user code lines leaked into the report.
+    assert "internal-proxy" not in report_json
+    assert "call_internal" not in report_json

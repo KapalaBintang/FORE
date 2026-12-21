@@ -628,3 +628,58 @@ def test_async_postgres_checkpointer_persists_and_resumes_on_windows() -> None:
             assert resumed["stop_reason"] == "collected_evidence_only"
 
     run_async(_run())
+
+
+def test_postgres_memory_store_repo_cache_expiry_and_session_cleanup() -> None:
+    from datetime import timedelta
+
+    from app.memory.policy import SessionProjectProfile, make_repo_cache_entry
+    from app.memory.store import PostgresMemoryStore
+
+    url = _postgres_url_or_skip()
+    run_migrations(url)
+
+    store = PostgresMemoryStore(url)
+    pkg = "__test_memory_pkg__"
+    sid = "__test_memory_session__"
+    t0 = datetime(2026, 3, 1, 0, 0, tzinfo=UTC)
+
+    try:
+        entry = make_repo_cache_entry(
+            package=pkg,
+            repo_owner="acme",
+            repo_name="demo",
+            source="project_urls",
+            ttl_days=5,
+            now=t0,
+        )
+        store.put_repo_cache(entry)
+
+        fresh = store.get_repo_cache(pkg, now=t0 + timedelta(days=2))
+        assert fresh is not None
+        assert fresh.repo_owner == "acme"
+        assert fresh.unverified_context is True
+        assert fresh.citable_as_evidence is False
+
+        expired = store.get_repo_cache(pkg, now=t0 + timedelta(days=6))
+        assert expired is None
+
+        with store.session_scope(sid):
+            store.put_session_profile(
+                SessionProjectProfile(
+                    session_id=sid,
+                    python_version="3.12",
+                    pinned_packages={"httpx": "==0.27.0"},
+                )
+            )
+            loaded = store.get_session_profile(sid)
+            assert loaded is not None
+            assert loaded.python_version == "3.12"
+            assert loaded.pinned_packages == {"httpx": "==0.27.0"}
+
+        assert store.get_session_profile(sid) is None
+    finally:
+        with psycopg.connect(url) as conn, conn.cursor() as cur:
+            cur.execute("DELETE FROM package_repo_cache WHERE package = %s", (pkg,))
+            cur.execute("DELETE FROM session_project_profiles WHERE session_id = %s", (sid,))
+            conn.commit()
