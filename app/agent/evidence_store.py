@@ -1,9 +1,18 @@
 from collections.abc import Iterable, Sequence
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from app.agent.state import SourceGroup
+SourceGroup = Literal[
+    "pypi_metadata",
+    "signals",
+    "releases",
+    "changelog",
+    "compare",
+    "prs",
+    "issues",
+    "context",
+]
 
 
 class StoredEvidence(BaseModel):

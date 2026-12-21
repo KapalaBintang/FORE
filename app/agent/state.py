@@ -2,20 +2,10 @@ from typing import Annotated, Any, Literal, TypedDict
 
 from pydantic import BaseModel, Field
 
+from app.agent.evidence_store import SourceGroup
 from app.agent.trace import AgentRunTrace, NodeTraceEntry
 from app.mcp_server.models import clip_text_to_tokens
 from app.report.schema import Coverage, Finding, Regression, UpgradeReport
-
-SourceGroup = Literal[
-    "pypi_metadata",
-    "signals",
-    "releases",
-    "changelog",
-    "compare",
-    "prs",
-    "issues",
-    "context",
-]
 
 PlanSource = Literal["releases", "changelog", "compare", "prs", "issues", "context"]
 
