@@ -14,6 +14,7 @@ from app.ingestion.models import (
     PackageVersion,
     PullRequest,
     Release,
+    SnapshotFileContent,
     SyncState,
 )
 from app.ingestion.snapshot import load_snapshot
@@ -47,13 +48,22 @@ def load_case_from_snapshot(snapshot_path: Path) -> IngestedCase:
     compare_result: CompareResult | None = None
     pull_requests: list[PullRequest] = []
     issues: list[Issue] = []
+    changed_file_contents: list[SnapshotFileContent] = []
+    snapshot_schema_version = 1
+    file_contents_truncated = False
+    file_contents_note: str | None = None
 
     for entry in records:
         record_type = entry.get("record_type")
         data = entry.get("data")
         if not isinstance(data, dict):
             continue
-        if record_type == "sync_state":
+        if record_type == "snapshot_meta":
+            snapshot_schema_version = int(data.get("schema_version") or 1)
+            file_contents_truncated = bool(data.get("file_contents_truncated", False))
+            raw_note = data.get("file_contents_note")
+            file_contents_note = str(raw_note) if raw_note else None
+        elif record_type == "sync_state":
             sync_state = SyncState.model_validate(data)
         elif record_type == "version":
             versions.append(PackageVersion.model_validate(data))
@@ -67,6 +77,8 @@ def load_case_from_snapshot(snapshot_path: Path) -> IngestedCase:
             pull_requests.append(PullRequest.model_validate(data))
         elif record_type == "issue":
             issues.append(Issue.model_validate(data))
+        elif record_type == "changed_file_content":
+            changed_file_contents.append(SnapshotFileContent.model_validate(data))
 
     if sync_state is None:
         raise RetrievalError(f"Snapshot file {snapshot_path} is missing a sync_state record.")
@@ -79,6 +91,10 @@ def load_case_from_snapshot(snapshot_path: Path) -> IngestedCase:
         compare_result=compare_result,
         pull_requests=pull_requests,
         issues=issues,
+        snapshot_schema_version=snapshot_schema_version,
+        changed_file_contents=changed_file_contents,
+        file_contents_truncated=file_contents_truncated,
+        file_contents_note=file_contents_note,
     )
 
 

@@ -21,9 +21,13 @@ from app.db.migrations import run_migrations
 from app.db.repository import PostgresIngestionStore
 from app.ingestion.exceptions import IngestionError
 from app.ingestion.github_client import GitHubClient
-from app.ingestion.models import IngestedCase
+from app.ingestion.models import IngestedCase, SnapshotFileContent
 from app.ingestion.pypi_client import PyPIClient
-from app.ingestion.snapshot import export_snapshot
+from app.ingestion.snapshot import (
+    SnapshotFileCaps,
+    export_snapshot_with_stats,
+    fetch_changed_py_file_contents,
+)
 from app.ingestion.sync import SyncLimits, SyncService, SyncSummary
 from app.llm.base import LLMResponse
 from app.llm.exceptions import LLMError
@@ -167,17 +171,71 @@ def snapshot(
         Path,
         typer.Option("--out", help="Output directory for the dated JSONL snapshot."),
     ],
+    include_files: Annotated[
+        bool,
+        typer.Option(
+            "--include-files",
+            help="Fetch bounded changed public .py files at both tags for AST API diff.",
+        ),
+    ] = False,
+    max_files: Annotated[
+        int, typer.Option("--max-files", min=1, help="Max changed .py files to capture.")
+    ] = 25,
+    max_bytes_per_file: Annotated[
+        int,
+        typer.Option("--max-bytes-per-file", min=1024, help="Max bytes per file side."),
+    ] = 65_536,
+    max_total_bytes: Annotated[
+        int,
+        typer.Option("--max-total-bytes", min=1024, help="Max total file-content bytes."),
+    ] = 512_000,
 ) -> None:
     """Export an ingested package upgrade window to a frozen dated JSONL snapshot."""
     settings = get_settings()
     store = PostgresIngestionStore(settings.database_url)
+    caps = SnapshotFileCaps(
+        max_files=max_files,
+        max_bytes_per_file=max_bytes_per_file,
+        max_total_bytes=max_total_bytes,
+    )
     try:
-        output_path = export_snapshot(store, package, from_version, to_version, out)
+        file_contents = None
+        if include_files:
+            loaded = store.load_case_data(package, f"{from_version}..{to_version}")
+            if loaded is None:
+                raise IngestionError(
+                    f"No ingested data found for {package!r} ({from_version}..{to_version})."
+                )
+            token = settings.github_token.get_secret_value() if settings.github_token else None
+
+            async def _fetch() -> list[SnapshotFileContent]:
+                async with GitHubClient(token=token) as github:
+                    items, _, _ = await fetch_changed_py_file_contents(loaded, github, caps=caps)
+                    return items
+
+            file_contents = asyncio.run(_fetch())
+
+        stats = export_snapshot_with_stats(
+            store,
+            package,
+            from_version,
+            to_version,
+            out,
+            file_contents=file_contents,
+            caps=caps,
+        )
     except (IngestionError, psycopg.OperationalError) as exc:
         typer.secho(f"Error: {exc}", fg=typer.colors.RED, err=True)
         raise typer.Exit(code=1) from exc
 
-    typer.echo(f"Snapshot written to {output_path}")
+    typer.echo(f"Snapshot written to {stats.path} (schema_version={stats.schema_version})")
+    typer.echo(
+        f"Size report: total={stats.total_bytes} bytes, "
+        f"file_contents={stats.file_contents_bytes} bytes "
+        f"({stats.files_captured} file(s) captured, {stats.files_skipped} skipped)"
+    )
+    if stats.note:
+        typer.echo(f"Note: {stats.note}")
 
 
 def _execute_llm_check(settings: Settings) -> tuple[LLMResponse, int]:

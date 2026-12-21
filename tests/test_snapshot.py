@@ -13,9 +13,17 @@ from app.ingestion.models import (
     PullRequest,
     Release,
     RepoRef,
+    SnapshotFileContent,
     SyncState,
 )
-from app.ingestion.snapshot import export_snapshot, load_snapshot
+from app.ingestion.snapshot import (
+    SNAPSHOT_SCHEMA_VERSION,
+    SnapshotFileCaps,
+    export_snapshot,
+    export_snapshot_with_stats,
+    load_snapshot,
+)
+from app.retrieval.indexer import load_case_from_snapshot
 
 
 def _seed_store() -> InMemoryIngestionStore:
@@ -150,6 +158,7 @@ def test_export_snapshot_writes_deterministic_dated_jsonl(tmp_path: Path) -> Non
     records = load_snapshot(first_path)
     record_types = [r["record_type"] for r in records]
     assert record_types == [
+        "snapshot_meta",
         "sync_state",
         "version",
         "version",
@@ -159,6 +168,60 @@ def test_export_snapshot_writes_deterministic_dated_jsonl(tmp_path: Path) -> Non
         "pull_request",
         "issue",
     ]
+
+
+def test_snapshot_v2_round_trip_with_bounded_file_contents_and_v1_compat(tmp_path: Path) -> None:
+    store = _seed_store()
+    files = [
+        SnapshotFileContent(
+            path="demo/client.py",
+            from_ref="v1.0.0",
+            to_ref="v2.0.0",
+            from_content="def fetch(url, timeout=5):\n    return url\n",
+            to_content="def fetch(url, *, timeout=10):\n    return url\n",
+        ),
+        SnapshotFileContent(
+            path="demo/huge.py",
+            from_ref="v1.0.0",
+            to_ref="v2.0.0",
+            from_content="x = 1\n" * 500,  # exceeds max_bytes_per_file=1024
+            to_content="x = 2\n" * 500,
+        ),
+    ]
+
+    stats = export_snapshot_with_stats(
+        store,
+        "demo",
+        "1.0.0",
+        "2.0.0",
+        tmp_path / "v2",
+        snapshot_date=date(2026, 3, 11),
+        file_contents=files,
+        caps=SnapshotFileCaps(max_files=5, max_bytes_per_file=1024, max_total_bytes=4096),
+    )
+    assert stats.schema_version == SNAPSHOT_SCHEMA_VERSION
+    assert stats.files_captured == 1
+    assert stats.files_skipped == 1
+    assert stats.truncated is True
+    assert stats.total_bytes > stats.file_contents_bytes > 0
+
+    loaded = load_case_from_snapshot(stats.path)
+    assert loaded.snapshot_schema_version == SNAPSHOT_SCHEMA_VERSION
+    assert len(loaded.changed_file_contents) == 1
+    assert loaded.changed_file_contents[0].path == "demo/client.py"
+    assert loaded.file_contents_truncated is True
+
+    # Backward compatibility: strip snapshot_meta & changed_file_content to simulate a v1 snapshot.
+    v1_path = tmp_path / "v1.jsonl"
+    v1_lines = [
+        line
+        for line in stats.path.read_text(encoding="utf-8").splitlines()
+        if '"snapshot_meta"' not in line and '"changed_file_content"' not in line
+    ]
+    v1_path.write_text("\n".join(v1_lines) + "\n", encoding="utf-8")
+    loaded_v1 = load_case_from_snapshot(v1_path)
+    assert loaded_v1.snapshot_schema_version == 1
+    assert loaded_v1.changed_file_contents == []
 
 
 def test_export_snapshot_missing_case_raises(tmp_path: Path) -> None:

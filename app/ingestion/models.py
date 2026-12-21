@@ -133,6 +133,18 @@ class SyncState(BaseModel):
     synced_at: datetime
 
 
+class SnapshotFileContent(BaseModel):
+    path: str
+    from_ref: str | None = None
+    to_ref: str | None = None
+    from_content: str | None = None
+    to_content: str | None = None
+    from_url: str | None = None
+    to_url: str | None = None
+    truncated: bool = False
+    note: str | None = None
+
+
 class IngestedCase(BaseModel):
     sync_state: SyncState
     versions: list[PackageVersion] = Field(default_factory=list)
@@ -141,3 +153,7 @@ class IngestedCase(BaseModel):
     compare_result: CompareResult | None = None
     pull_requests: list[PullRequest] = Field(default_factory=list)
     issues: list[Issue] = Field(default_factory=list)
+    snapshot_schema_version: int = 1
+    changed_file_contents: list[SnapshotFileContent] = Field(default_factory=list)
+    file_contents_truncated: bool = False
+    file_contents_note: str | None = None
