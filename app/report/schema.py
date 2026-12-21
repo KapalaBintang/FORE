@@ -29,13 +29,17 @@ class Finding(BaseModel):
     description: str
     affected_symbols: list[str] = Field(default_factory=list)
     evidence: list[str] = Field(default_factory=list)
+    evidence_ids: list[str] = Field(default_factory=list)
     confidence: Confidence = "medium"
+    unsupported: bool = False
+    verification_note: str | None = None
 
 
 class Regression(BaseModel):
     url: str
     summary: str
     status: str = "unknown"
+    evidence_id: str | None = None
 
 
 class Coverage(BaseModel):

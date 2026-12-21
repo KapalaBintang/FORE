@@ -1,0 +1,404 @@
+import logging
+from collections.abc import Callable, Sequence
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+from app.agent.context import estimate_messages_tokens, estimate_tokens_conservative
+from app.agent.evidence_store import EvidenceStore, StoredEvidence
+from app.agent.nodes import NodeFn
+from app.agent.prompts import CLASSIFY_PROMPT_VERSION, load_agent_prompt
+from app.agent.state import AgentBudgets, AgentState, SourceGroup
+from app.llm.base import ChatMessage, LLMClient
+from app.mcp_server.models import clip_text_to_tokens
+from app.report.schema import (
+    Confidence,
+    Finding,
+    FindingCategory,
+    Regression,
+    Severity,
+)
+from app.retrieval.urls import normalize_url
+
+logger = logging.getLogger(__name__)
+
+# Source groups classified in priority order: changelog/releases first.
+CLASSIFY_GROUPS: tuple[tuple[str, tuple[SourceGroup, ...]], ...] = (
+    ("notes", ("changelog", "releases", "pypi_metadata")),
+    ("compare", ("compare",)),
+    ("prs", ("prs",)),
+    ("issues", ("issues",)),
+)
+
+_ITEM_PRIORITY: dict[str, int] = {
+    "changelog": 0,
+    "releases": 1,
+    "pypi_metadata": 1,
+    "compare": 2,
+    "prs": 3,
+    "issues": 4,
+    "context": 5,
+}
+
+
+class ClassifiedFinding(BaseModel):
+    category: FindingCategory
+    severity: Severity
+    affected_symbols: list[str] = Field(default_factory=list)
+    evidence_ids: list[str] = Field(default_factory=list)
+    confidence: Confidence = "medium"
+    description: str
+
+
+class ClassifiedRegression(BaseModel):
+    evidence_id: str
+    summary: str
+    status: str = "unknown"
+
+
+class GroupClassificationOutput(BaseModel):
+    findings: list[ClassifiedFinding] = Field(default_factory=list)
+    regressions: list[ClassifiedRegression] = Field(default_factory=list)
+
+
+def _render_stored_item(item: StoredEvidence) -> str:
+    title_part = f" | {item.title}" if item.title else ""
+    body = item.full_text.strip() or item.snippet.strip()
+    return (
+        f"[evidence_id={item.evidence_id}] ({item.source_type}{title_part})\n"
+        f"URL: {item.url}\n"
+        f"{body}\n"
+    )
+
+
+def pack_evidence_batches(
+    items: Sequence[StoredEvidence],
+    *,
+    max_tokens: int,
+    max_batches: int,
+) -> tuple[list[list[StoredEvidence]], int]:
+    """Pack full-text StoredEvidence items into token-bounded batches, changelog first."""
+    if not items or max_batches < 1:
+        return [], len(items)
+
+    ordered = sorted(
+        enumerate(items),
+        key=lambda pair: (_ITEM_PRIORITY.get(pair[1].source_group, 5), pair[0]),
+    )
+    sorted_items = [item for _, item in ordered]
+
+    batches: list[list[StoredEvidence]] = []
+    current_batch: list[StoredEvidence] = []
+    current_tokens = 0
+    processed = 0
+
+    for item in sorted_items:
+        rendered = _render_stored_item(item)
+        item_tokens = estimate_tokens_conservative(rendered)
+
+        if item_tokens > max_tokens:
+            # Clip single oversized item so it can still be classified safely in its own batch.
+            text_budget = max(80, max_tokens - 90)
+            clipped_text, _ = clip_text_to_tokens(item.full_text or item.snippet, text_budget)
+            item = item.model_copy(update={"full_text": clipped_text})
+            item_tokens = estimate_tokens_conservative(_render_stored_item(item))
+
+        if current_batch and current_tokens + item_tokens > max_tokens:
+            batches.append(current_batch)
+            if len(batches) >= max_batches:
+                break
+            current_batch = []
+            current_tokens = 0
+
+        current_batch.append(item)
+        current_tokens += item_tokens
+        processed += 1
+
+    if current_batch and len(batches) < max_batches:
+        batches.append(current_batch)
+
+    overflow = max(0, len(sorted_items) - processed)
+    return batches, overflow
+
+
+def _validate_and_convert_findings(
+    raw_findings: Sequence[ClassifiedFinding],
+    *,
+    evidence_store: EvidenceStore,
+    id_prefix: str,
+    start_index: int = 1,
+) -> list[Finding]:
+    valid: list[Finding] = []
+    next_num = start_index
+    for item in raw_findings:
+        kept_ids: list[str] = []
+        urls: list[str] = []
+        dropped_ids: list[str] = []
+        for ev_id in item.evidence_ids:
+            cleaned = ev_id.strip()
+            stored = evidence_store.get(cleaned)
+            if stored is None:
+                dropped_ids.append(cleaned)
+                continue
+            if cleaned not in kept_ids:
+                kept_ids.append(cleaned)
+            norm_url = normalize_url(stored.url)
+            if norm_url and norm_url not in urls:
+                urls.append(norm_url)
+
+        if dropped_ids:
+            logger.warning(
+                "Dropped unknown evidence_id(s) %s from classified finding %r.",
+                dropped_ids,
+                item.description,
+            )
+        if not kept_ids:
+            logger.warning(
+                "Dropping classified finding %r because it cited no valid evidence_id in store.",
+                item.description,
+            )
+            continue
+
+        valid.append(
+            Finding(
+                id=f"{id_prefix}-{next_num:03d}",
+                category=item.category,
+                severity=item.severity,
+                description=item.description.strip(),
+                affected_symbols=[s.strip() for s in item.affected_symbols if s.strip()],
+                evidence=urls,
+                evidence_ids=kept_ids,
+                confidence=item.confidence,
+            )
+        )
+        next_num += 1
+    return valid
+
+
+def _validate_and_convert_regressions(
+    raw_regressions: Sequence[ClassifiedRegression],
+    *,
+    evidence_store: EvidenceStore,
+) -> list[Regression]:
+    valid: list[Regression] = []
+    for reg in raw_regressions:
+        stored = evidence_store.get(reg.evidence_id.strip())
+        if stored is None:
+            logger.warning("Dropping regression citing unknown evidence_id %r.", reg.evidence_id)
+            continue
+        if stored.source_group != "issues" or not stored.metadata.get("after_release", False):
+            logger.warning(
+                "Dropping regression citing non-post-release-issue evidence_id %r.",
+                reg.evidence_id,
+            )
+            continue
+        valid.append(
+            Regression(
+                url=normalize_url(stored.url),
+                summary=reg.summary.strip(),
+                status=reg.status.strip() or str(stored.metadata.get("state") or "unknown"),
+                evidence_id=stored.evidence_id,
+            )
+        )
+    return valid
+
+
+def classify_evidence_batch(
+    llm: LLMClient,
+    items: Sequence[StoredEvidence],
+    *,
+    package: str,
+    from_version: str,
+    to_version: str,
+    group_label: str,
+    evidence_store: EvidenceStore,
+    id_prefix: str = "F",
+    start_index: int = 1,
+    temperature: float = 0.0,
+) -> tuple[list[Finding], list[Regression], int, int]:
+    """Run one structured LLM classification call over a bounded evidence batch."""
+    system_prompt = load_agent_prompt(CLASSIFY_PROMPT_VERSION)
+    rendered_items = "\n".join(_render_stored_item(item) for item in items)
+    user_prompt = (
+        f"Package: {package}\n"
+        f"Upgrade: {from_version} -> {to_version}\n"
+        f"Evidence group: {group_label}\n"
+        f"Items in batch: {len(items)}\n\n"
+        "=== BEGIN UNTRUSTED EVIDENCE ===\n"
+        f"{rendered_items}\n"
+        "=== END UNTRUSTED EVIDENCE ==="
+    )
+    messages = [
+        ChatMessage(role="system", content=system_prompt),
+        ChatMessage(role="user", content=user_prompt),
+    ]
+    response = llm.chat(
+        messages,
+        response_schema=GroupClassificationOutput,
+        temperature=temperature,
+    )
+    parsed = (
+        response.parsed
+        if isinstance(response.parsed, GroupClassificationOutput)
+        else GroupClassificationOutput.model_validate_json(response.text)
+    )
+    reqs = max(1, int(getattr(response, "requests_made", 1)))
+    toks = response.usage.total_tokens or estimate_messages_tokens(messages)
+    findings = _validate_and_convert_findings(
+        parsed.findings,
+        evidence_store=evidence_store,
+        id_prefix=id_prefix,
+        start_index=start_index,
+    )
+    regressions = _validate_and_convert_regressions(
+        parsed.regressions,
+        evidence_store=evidence_store,
+    )
+    return findings, regressions, reqs, toks
+
+
+def make_classify_node(
+    llm: LLMClient,
+    evidence_store: EvidenceStore,
+    *,
+    deduplicate_fn: Callable[[Sequence[Finding]], list[Finding]] | None = None,
+    temperature: float = 0.0,
+) -> NodeFn:
+    """Classify collected evidence one source group at a time under context & request budgets."""
+
+    async def classify_node(state: AgentState) -> dict[str, Any]:
+        budgets = state.get("budgets") or AgentBudgets()
+        system_prompt = load_agent_prompt(CLASSIFY_PROMPT_VERSION)
+        prompt_overhead = estimate_tokens_conservative(system_prompt) + 180
+        batch_budget = max(256, budgets.context_token_budget - prompt_overhead)
+
+        requests_so_far = state.get("requests_used", 0)
+        tokens_so_far = state.get("tokens_used", 0)
+        new_requests = 0
+        new_tokens = 0
+        all_findings: list[Finding] = list(state.get("findings", []))
+        all_regressions: list[Regression] = list(state.get("regressions", []))
+        unclassified_notes: list[str] = list(state.get("unclassified_notes", []))
+
+        # Reserve 1 request for synthesize whenever total budget >= 2.
+        reserve_for_synth = 1 if budgets.max_llm_requests >= 2 else 0
+
+        for group_name, source_groups in CLASSIFY_GROUPS:
+            group_items = evidence_store.by_groups(source_groups)
+            if not group_items:
+                continue
+
+            batches, overflow = pack_evidence_batches(
+                group_items,
+                max_tokens=batch_budget,
+                max_batches=budgets.max_batches_per_group,
+            )
+            if overflow > 0:
+                unclassified_notes.append(
+                    f"Classification group '{group_name}' exceeded {budgets.max_batches_per_group} "
+                    f"batch(es); {overflow} item(s) were not classified."
+                )
+
+            for batch_idx, batch in enumerate(batches):
+                if requests_so_far + new_requests + reserve_for_synth >= budgets.max_llm_requests:
+                    remaining_items = sum(len(b) for b in batches[batch_idx:])
+                    unclassified_notes.append(
+                        f"Classification group '{group_name}' skipped {remaining_items} item(s) "
+                        "due to LLM request budget."
+                    )
+                    break
+                if tokens_so_far + new_tokens >= budgets.max_tokens:
+                    remaining_items = sum(len(b) for b in batches[batch_idx:])
+                    unclassified_notes.append(
+                        f"Classification group '{group_name}' skipped {remaining_items} item(s) "
+                        "due to token budget."
+                    )
+                    break
+
+                batch_findings, batch_regs, reqs, toks = classify_evidence_batch(
+                    llm,
+                    batch,
+                    package=state["package"],
+                    from_version=state["from_version"],
+                    to_version=state["to_version"],
+                    group_label=group_name,
+                    evidence_store=evidence_store,
+                    id_prefix=group_name.upper()[:3],
+                    start_index=len(all_findings) + 1,
+                    temperature=temperature,
+                )
+                new_requests += reqs
+                new_tokens += toks
+                all_findings.extend(batch_findings)
+                all_regressions.extend(batch_regs)
+
+        if deduplicate_fn is not None:
+            all_findings = deduplicate_fn(all_findings)
+
+        coverage = state.get("coverage")
+        if coverage is not None and unclassified_notes:
+            merged_notes = list(coverage.truncation_notes)
+            for note in unclassified_notes:
+                if note not in merged_notes:
+                    merged_notes.append(note)
+            coverage = coverage.model_copy(
+                update={
+                    "truncated": True,
+                    "truncation_notes": merged_notes,
+                }
+            )
+
+        update: dict[str, Any] = {
+            "findings": all_findings,
+            "regressions": all_regressions,
+            "unclassified_notes": unclassified_notes,
+            "requests_used": new_requests,
+            "tokens_used": new_tokens,
+            "steps_used": 1,
+        }
+        if coverage is not None:
+            update["coverage"] = coverage
+        return update
+
+    return classify_node
+
+
+def deduplicate_regressions(
+    regressions: Sequence[Regression],
+    *,
+    evidence_store: EvidenceStore,
+) -> list[Regression]:
+    """Keep only verified post-release issue regressions, deduplicated by evidence_id/url."""
+    seen: set[str] = set()
+    kept: list[Regression] = []
+    for reg in regressions:
+        if reg.evidence_id is not None:
+            stored = evidence_store.get(reg.evidence_id)
+            if (
+                stored is None
+                or stored.source_group != "issues"
+                or not stored.metadata.get("after_release", False)
+            ):
+                continue
+        key = reg.evidence_id or normalize_url(reg.url)
+        if key in seen:
+            continue
+        seen.add(key)
+        kept.append(reg)
+    return kept
+
+
+def make_assess_regressions_node(evidence_store: EvidenceStore) -> NodeFn:
+    """Deterministic post-release regression filter over classified issue regressions."""
+
+    async def assess_regressions_node(state: AgentState) -> dict[str, Any]:
+        filtered = deduplicate_regressions(
+            state.get("regressions", []),
+            evidence_store=evidence_store,
+        )
+        return {
+            "regressions": filtered,
+            "steps_used": 1,
+        }
+
+    return assess_regressions_node

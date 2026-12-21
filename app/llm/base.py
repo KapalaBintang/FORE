@@ -33,6 +33,7 @@ class LLMResponse(BaseModel):
     model: str
     latency: float = Field(ge=0.0)
     cache_hit: bool = False
+    requests_made: int = Field(default=1, ge=0)
     parsed: Any | None = None
 
 

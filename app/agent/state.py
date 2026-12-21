@@ -3,7 +3,7 @@ from typing import Annotated, Any, Literal, TypedDict
 from pydantic import BaseModel, Field
 
 from app.mcp_server.models import clip_text_to_tokens
-from app.report.schema import Coverage, Finding, UpgradeReport
+from app.report.schema import Coverage, Finding, Regression, UpgradeReport
 
 SourceGroup = Literal[
     "pypi_metadata",
@@ -155,16 +155,23 @@ class AgentState(TypedDict, total=False):
     to_version: str
     repo_override: str | None
     budgets: AgentBudgets
+    started_at: float
     resolved: ResolvedMeta | None
     plan: list[CollectionTask]
     evidence: Annotated[list[EvidenceRecord], merge_evidence]
     source_outcomes: Annotated[list[SourceOutcome], append_outcomes]
     findings: list[Finding]
+    regressions: list[Regression]
     coverage: Coverage | None
+    unclassified_notes: list[str]
+    unsupported_finding_ids: list[str]
+    followup_queries: list[str]
     steps_used: Annotated[int, add_int]
     requests_used: Annotated[int, add_int]
     tokens_used: Annotated[int, add_int]
     replan_count: int
+    revision_count: int
+    failure_reason: str | None
     stop_reason: str | None
     report: UpgradeReport | None
 
@@ -185,6 +192,7 @@ def initial_agent_state(
     *,
     repo_override: str | None = None,
     budgets: AgentBudgets | None = None,
+    started_at: float = 0.0,
 ) -> AgentState:
     return AgentState(
         package=package,
@@ -192,16 +200,23 @@ def initial_agent_state(
         to_version=to_version,
         repo_override=repo_override,
         budgets=budgets or AgentBudgets(),
+        started_at=started_at,
         resolved=None,
         plan=[],
         evidence=[],
         source_outcomes=[],
         findings=[],
+        regressions=[],
         coverage=None,
+        unclassified_notes=[],
+        unsupported_finding_ids=[],
+        followup_queries=[],
         steps_used=0,
         requests_used=0,
         tokens_used=0,
         replan_count=0,
+        revision_count=0,
+        failure_reason=None,
         stop_reason=None,
         report=None,
     )

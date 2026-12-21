@@ -415,12 +415,14 @@ class OpenRouterClient:
         text = _extract_text(ai_message.content)
         usage = _extract_usage(ai_message)
         tool_calls = _extract_tool_calls(ai_message)
+        requests_made = 1
 
         parsed: BaseModel | None = None
         if response_schema is not None:
             try:
                 parsed = _parse_structured_output(text, response_schema)
             except (json.JSONDecodeError, ValidationError) as first_err:
+                requests_made = 2
                 repair_messages = [
                     *lc_messages,
                     AIMessage(content=text),
@@ -458,7 +460,8 @@ class OpenRouterClient:
                         error_type="StructuredOutputError",
                     )
                     raise StructuredOutputError(
-                        f"Structured output validation failed after retry: {second_err}"
+                        f"Structured output validation failed after retry: {second_err}",
+                        requests_made=requests_made,
                     ) from second_err
 
         response = LLMResponse(
@@ -468,6 +471,7 @@ class OpenRouterClient:
             model=used_model,
             latency=latency,
             cache_hit=False,
+            requests_made=requests_made,
             parsed=parsed,
         )
         self._record_usage(

@@ -20,3 +20,7 @@ class LLMUnavailable(LLMError):
 
 class StructuredOutputError(LLMError):
     """Raised when structured output fails Pydantic validation after retry."""
+
+    def __init__(self, message: str, *, requests_made: int = 2) -> None:
+        super().__init__(message)
+        self.requests_made = requests_made
