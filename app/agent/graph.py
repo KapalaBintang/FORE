@@ -133,7 +133,10 @@ def build_agent_graph(
         "followup",
         make_followup_node(gateway, llm, store, temperature=temperature),
     )
-    builder.add_node("synthesize", make_synthesize_node(llm, temperature=temperature))
+    builder.add_node(
+        "synthesize",
+        make_synthesize_node(llm, temperature=temperature, clock_fn=clock_fn),
+    )
     builder.add_node("verify", make_verify_node(llm, store, temperature=temperature))
     builder.add_node("finalize", make_finalize_node(clock_fn))
 

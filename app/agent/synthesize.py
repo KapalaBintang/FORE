@@ -1,13 +1,14 @@
+import time
 from collections.abc import Sequence
 from typing import Any
 
 from pydantic import BaseModel, Field
 
-from app.agent.budgets import classify_llm_failure
+from app.agent.budgets import ClockFn, check_budget_stop_reason, classify_llm_failure
 from app.agent.context import estimate_messages_tokens
 from app.agent.nodes import NodeFn, compute_state_coverage
 from app.agent.prompts import SYNTHESIZE_PROMPT_VERSION, load_agent_prompt
-from app.agent.state import AgentBudgets, AgentState
+from app.agent.state import AgentState
 from app.llm.base import ChatMessage, LLMClient
 from app.llm.exceptions import LLMError
 from app.report.schema import (
@@ -159,25 +160,23 @@ def make_synthesize_node(
     llm: LLMClient,
     *,
     temperature: float = 0.0,
+    clock_fn: ClockFn = time.monotonic,
 ) -> NodeFn:
     """Write summary, verdict, and recommended steps from findings only, enforcing coverage."""
 
     async def synthesize_node(state: AgentState) -> dict[str, Any]:
-        budgets = state.get("budgets") or AgentBudgets()
         coverage = state.get("coverage") or compute_state_coverage(state)
         findings = list(state.get("findings", []))
         regressions = list(state.get("regressions", []))
         supported = [f for f in findings if not f.unsupported]
         unsupported = [f for f in findings if f.unsupported]
 
-        requests_used = state.get("requests_used", 0)
-        tokens_used = state.get("tokens_used", 0)
-
-        # If budget is already exhausted, synthesize deterministically with an explicit caveat.
-        if requests_used >= budgets.max_llm_requests or tokens_used >= budgets.max_tokens:
+        # If any budget is exhausted, synthesize deterministically with a caveat.
+        budget_reason = check_budget_stop_reason(state, now=clock_fn())
+        if budget_reason is not None:
             caveat = (
                 "Synthesized deterministically with partial budget because the LLM budget was "
-                "exhausted before synthesis."
+                f"exhausted before synthesis ({budget_reason})."
             )
             report = build_deterministic_report(state, caveat=caveat, mode="agent")
             return {
