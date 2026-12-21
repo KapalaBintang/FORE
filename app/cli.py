@@ -19,6 +19,8 @@ from app.db.chunk_store import PostgresChunkStore
 from app.db.llm_store import PostgresLLMStore
 from app.db.migrations import run_migrations
 from app.db.repository import PostgresIngestionStore
+from app.impact.models import ImpactScanError
+from app.impact.scan import scan_impact
 from app.ingestion.exceptions import IngestionError
 from app.ingestion.github_client import GitHubClient
 from app.ingestion.models import IngestedCase, SnapshotFileContent
@@ -449,7 +451,11 @@ def _execute_check(
     no_checkpointer: bool,
     signals_enabled: bool,
     dry_run: bool,
+    scan: str | None = None,
 ) -> UpgradeReport | DryRunPlan | AgentDryRunPlan:
+    if scan is not None and mode != "agent":
+        raise ValueError("--scan is only supported in --mode agent.")
+
     if mode == "agent":
         budgets = AgentBudgets(
             max_llm_requests=max_llm_requests,
@@ -509,6 +515,19 @@ def _execute_check(
             report = final.get("report")
             if report is None:
                 raise RetrievalError("Agent graph completed without producing a report.")
+
+            # Deterministic impact scan runs strictly AFTER findings exist so user source
+            # never enters AgentState, checkpoints, LLM prompts, cache, or run_trace.
+            if scan is not None:
+                token = settings.github_token.get_secret_value() if settings.github_token else None
+                async with GitHubClient(token=token) as github:
+                    report.impact = await scan_impact(
+                        scan,
+                        package=package,
+                        to_version=to_version,
+                        findings=report.findings,
+                        github=github,
+                    )
             return report
 
         return run_async(_run_graph())
@@ -611,6 +630,16 @@ def check(
             help="Disable deterministic metadata and AST API diff signals in agent mode.",
         ),
     ] = False,
+    scan: Annotated[
+        str | None,
+        typer.Option(
+            "--scan",
+            help=(
+                "Local project/requirements path or public GitHub repo URL to scan for "
+                "affected symbol usage (agent mode only; deterministic, zero LLM calls)."
+            ),
+        ),
+    ] = None,
     dry_run: Annotated[
         bool,
         typer.Option(
@@ -644,8 +673,16 @@ def check(
             no_checkpointer=no_checkpointer,
             signals_enabled=settings.signals_enabled and not no_signals,
             dry_run=dry_run,
+            scan=scan,
         )
-    except (LLMError, RetrievalError, IngestionError, psycopg.OperationalError, ValueError) as exc:
+    except (
+        LLMError,
+        RetrievalError,
+        IngestionError,
+        ImpactScanError,
+        psycopg.OperationalError,
+        ValueError,
+    ) as exc:
         typer.secho(f"Error: {exc}", fg=typer.colors.RED, err=True)
         raise typer.Exit(code=1) from exc
 
