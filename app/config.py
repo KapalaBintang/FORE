@@ -35,6 +35,9 @@ class Settings(BaseSettings):
     mcp_reranker_top_n: int = Field(default=20, ge=1)
     mcp_max_response_tokens: int = Field(default=2500, ge=200)
     signals_enabled: bool = True
+    snapshot_max_files: int = Field(default=25, ge=1)
+    snapshot_max_bytes_per_file: int = Field(default=262_144, ge=1024)
+    snapshot_max_total_bytes: int = Field(default=512_000, ge=1024)
     python_versions: Annotated[list[str], NoDecode] = Field(
         default_factory=lambda: [
             "3.7",

@@ -179,24 +179,43 @@ def snapshot(
         ),
     ] = False,
     max_files: Annotated[
-        int, typer.Option("--max-files", min=1, help="Max changed .py files to capture.")
-    ] = 25,
+        int | None,
+        typer.Option(
+            "--max-files",
+            min=1,
+            help="Max changed .py files to capture (defaults to SNAPSHOT_MAX_FILES).",
+        ),
+    ] = None,
     max_bytes_per_file: Annotated[
-        int,
-        typer.Option("--max-bytes-per-file", min=1024, help="Max bytes per file side."),
-    ] = 65_536,
+        int | None,
+        typer.Option(
+            "--max-bytes-per-file",
+            min=1024,
+            help="Max bytes per file side (defaults to SNAPSHOT_MAX_BYTES_PER_FILE).",
+        ),
+    ] = None,
     max_total_bytes: Annotated[
-        int,
-        typer.Option("--max-total-bytes", min=1024, help="Max total file-content bytes."),
-    ] = 512_000,
+        int | None,
+        typer.Option(
+            "--max-total-bytes",
+            min=1024,
+            help="Max total file-content bytes (defaults to SNAPSHOT_MAX_TOTAL_BYTES).",
+        ),
+    ] = None,
 ) -> None:
     """Export an ingested package upgrade window to a frozen dated JSONL snapshot."""
     settings = get_settings()
     store = PostgresIngestionStore(settings.database_url)
     caps = SnapshotFileCaps(
-        max_files=max_files,
-        max_bytes_per_file=max_bytes_per_file,
-        max_total_bytes=max_total_bytes,
+        max_files=max_files if max_files is not None else settings.snapshot_max_files,
+        max_bytes_per_file=(
+            max_bytes_per_file
+            if max_bytes_per_file is not None
+            else settings.snapshot_max_bytes_per_file
+        ),
+        max_total_bytes=(
+            max_total_bytes if max_total_bytes is not None else settings.snapshot_max_total_bytes
+        ),
     )
     try:
         file_contents = None

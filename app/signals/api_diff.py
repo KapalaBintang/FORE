@@ -24,7 +24,7 @@ ParamKind = Literal["posonly", "positional_or_keyword", "vararg", "kwonly", "var
 
 class APIDiffLimits(BaseModel):
     max_files: int = Field(default=25, ge=1)
-    max_bytes_per_file: int = Field(default=65_536, ge=1024)
+    max_bytes_per_file: int = Field(default=262_144, ge=1024)
     max_total_bytes: int = Field(default=512_000, ge=1024)
     max_symbols: int = Field(default=500, ge=1)
 

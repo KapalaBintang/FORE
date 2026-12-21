@@ -99,6 +99,7 @@ class EvidenceDataSource:
         github_client_factory: Callable[[], GitHubClient] | None = None,
         live_limits: SyncLimits | None = None,
         python_versions: Sequence[str] | None = None,
+        snapshot_caps: SnapshotFileCaps | None = None,
     ) -> None:
         self.mode: DataSourceMode = mode
         self.allow_live_fallback = allow_live_fallback
@@ -121,6 +122,7 @@ class EvidenceDataSource:
         )
         self._live_limits = live_limits or SyncLimits(max_commits=100, max_prs=100, max_issues=100)
         self._python_versions = tuple(python_versions) if python_versions else None
+        self._snapshot_caps = snapshot_caps or SnapshotFileCaps()
         self._snapshot_cache: dict[tuple[str, str], IngestedCase] | None = None
         self._live_case_cache: dict[tuple[str, str, str | None], IngestedCase] = {}
         self._built_retriever: Retriever | None = None
@@ -156,6 +158,11 @@ class EvidenceDataSource:
             reranker_model=settings.mcp_reranker_model,
             reranker_top_n=settings.mcp_reranker_top_n,
             python_versions=settings.python_versions,
+            snapshot_caps=SnapshotFileCaps(
+                max_files=settings.snapshot_max_files,
+                max_bytes_per_file=settings.snapshot_max_bytes_per_file,
+                max_total_bytes=settings.snapshot_max_total_bytes,
+            ),
         )
 
     def _load_snapshot_case(self, package: str, version_window: str) -> IngestedCase | None:
@@ -605,12 +612,16 @@ class EvidenceDataSource:
             extra_notes: list[str] = []
             if case.file_contents_note:
                 extra_notes.append(case.file_contents_note)
+            resolved_limits = limits or APIDiffLimits(
+                max_files=self._snapshot_caps.max_files,
+                max_bytes_per_file=self._snapshot_caps.max_bytes_per_file,
+                max_total_bytes=self._snapshot_caps.max_total_bytes,
+            )
             if (
                 not file_contents
                 and case.compare_result is not None
                 and (used == "live" or self.allow_live_fallback)
             ):
-                resolved_limits = limits or APIDiffLimits()
                 caps = SnapshotFileCaps(
                     max_files=resolved_limits.max_files,
                     max_bytes_per_file=resolved_limits.max_bytes_per_file,
@@ -627,7 +638,7 @@ class EvidenceDataSource:
                 file_contents,
                 version_window=window,
                 compare_result=case.compare_result,
-                limits=limits,
+                limits=resolved_limits,
             )
             if extra_notes or case.file_contents_truncated:
                 merged_notes = [*api_batch.coverage_notes]

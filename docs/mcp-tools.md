@@ -235,10 +235,10 @@ uv run repo-analyst mcp --data-source live
 
 ### 9. `get_upgrade_signals`
 
-- **When to use:** Run deterministic, zero-LLM upgrade signals: PyPI metadata diff (`requires_python` drops and base `requires_dist` changes) and Python AST public API diff over changed public `.py` files.
+- **When to use:** Run deterministic, zero-LLM upgrade signals: PyPI metadata diff (`requires_python` drops and base `requires_dist` changes) and Python AST public API diff resolved through package `__init__.py` re-exports and changed defining `.py` modules.
 - **When NOT to use:** Do not use for prose release notes (`list_releases`), changelogs (`get_changelog_section`), or user-reported regressions (`search_issues`).
 - **Inputs:** `package`, `from_version`, `to_version`, `include_metadata` (default `true`), `include_api_diff` (default `true`), `repo_override`, `limit` (1–50, default 25), `cursor`.
-- **Size cap:** Bounded by `limit`, AST file/byte/symbol limits, and `MCP_MAX_RESPONSE_TOKENS`.
+- **Size cap:** Bounded by `limit`, AST/snapshot file caps (`SNAPSHOT_MAX_FILES=25`, `SNAPSHOT_MAX_BYTES_PER_FILE=262144` / 256 KB per file side, `SNAPSHOT_MAX_TOTAL_BYTES=512000`), and `MCP_MAX_RESPONSE_TOKENS`.
 - **Example call:**
 
 ```json
