@@ -24,6 +24,7 @@ class PublicSymbolMap(BaseModel):
     symbols: dict[str, ExportedSymbol] = Field(default_factory=dict)
     referenced_paths: list[str] = Field(default_factory=list)
     unresolved: list[str] = Field(default_factory=list)
+    unresolved_names: list[str] = Field(default_factory=list)
     syntax_error_paths: list[str] = Field(default_factory=list)
     coverage_notes: list[str] = Field(default_factory=list)
 
@@ -266,6 +267,7 @@ def build_public_symbol_map(
     symbols: dict[str, ExportedSymbol] = {}
     referenced_paths: set[str] = set()
     unresolved: list[str] = []
+    unresolved_names: list[str] = []
 
     def _resolve_chain(
         start_path: str,
@@ -326,6 +328,45 @@ def build_public_symbol_map(
                     f"target module '{candidates[0][0]}' not in snapshot",
                 )
 
+        if info.star_imports:
+            missing_star_targets: list[str] = []
+            for star_mod, star_level in info.star_imports:
+                candidates = resolve_relative_import_candidates(
+                    start_path, star_mod, "__init__", star_level
+                )[:2]
+                matched_path = next((p for p, _ in candidates if p in parsed), None)
+                if matched_path is None:
+                    if candidates:
+                        missing_star_targets.append(candidates[0][0])
+                    continue
+                referenced_paths.add(matched_path)
+                target_info = parsed[matched_path]
+                if target_info.dunder_all is not None:
+                    exported_here = start_name in target_info.dunder_all
+                else:
+                    exported_here = not start_name.startswith("_") and (
+                        start_name in target_info.local_defs
+                        or start_name in target_info.relative_imports
+                        or start_name in target_info.local_aliases
+                        or start_name in target_info.local_values
+                    )
+                if exported_here:
+                    return _resolve_chain(
+                        matched_path,
+                        start_name,
+                        depth=depth + 1,
+                        visited=chain,
+                    )
+            if missing_star_targets:
+                referenced_paths.update(missing_star_targets)
+                missing_preview = ", ".join(missing_star_targets[:3])
+                return (
+                    None,
+                    None,
+                    [f"{p}:{n}" for p, n in chain],
+                    f"star-imported module(s) not in snapshot: {missing_preview}",
+                )
+
         if start_name in info.local_values:
             return None, None, [f"{p}:{n}" for p, n in chain], "non-callable constant/attribute"
 
@@ -374,6 +415,8 @@ def build_public_symbol_map(
                 )
             elif reason != "submodule export":
                 unresolved.append(f"{pub_name} ({reason})")
+                if reason and ("not in snapshot" in reason or "not available" in reason):
+                    unresolved_names.append(pub_name)
 
     if unresolved:
         preview = ", ".join(unresolved[:8])
@@ -384,6 +427,7 @@ def build_public_symbol_map(
         symbols=symbols,
         referenced_paths=sorted(referenced_paths),
         unresolved=unresolved,
+        unresolved_names=unresolved_names,
         syntax_error_paths=syntax_error_paths,
         coverage_notes=coverage_notes,
     )

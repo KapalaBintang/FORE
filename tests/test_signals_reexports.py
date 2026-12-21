@@ -331,3 +331,40 @@ async def test_snapshot_captures_init_and_changed_defining_modules_only(tmp_path
     )
     symbols = {f.affected_symbols[0] for f in batch.findings}
     assert symbols == {"demo.Client.__init__", "demo.Transport.close"}
+
+
+def test_star_import_reexport_and_unresolved_symbol_not_flagged_as_removed() -> None:
+    files = [
+        SnapshotFileContent(
+            path="demo/__init__.py",
+            from_ref="v1.0.0",
+            to_ref="v2.0.0",
+            from_content=(
+                'from ._api import get\nfrom ._missing import Big\n__all__ = ["get", "Big"]\n'
+            ),
+            to_content='from ._api import *\nfrom ._missing import *\n__all__ = ["get", "Big"]\n',
+        ),
+        SnapshotFileContent(
+            path="demo/_api.py",
+            from_ref="v1.0.0",
+            to_ref="v2.0.0",
+            from_content="def get(url, proxies=None): ...\n",
+            to_content="def get(url): ...\n",
+        ),
+        SnapshotFileContent(
+            path="demo/_missing.py",
+            from_ref="v1.0.0",
+            to_ref="v2.0.0",
+            from_content="class Big: pass\n",
+            to_content=None,
+        ),
+    ]
+    comp = _compare(["demo/__init__.py", "demo/_api.py"])
+    batch = diff_public_api(files, version_window="1.0.0..2.0.0", compare_result=comp)
+
+    # `demo.get` resolves through `from ._api import *` and reports the removed `proxies` param.
+    assert [f.affected_symbols[0] for f in batch.findings] == ["demo.get"]
+    assert "proxies" in batch.findings[0].description
+    # `demo.Big` is still in __all__ at to_tag (just unresolved), so it is NOT falsely api_removed.
+    assert all(f.category != "api_removed" for f in batch.findings)
+    assert batch.complete is False

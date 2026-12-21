@@ -522,6 +522,7 @@ def diff_public_api(
     from_map = build_public_symbol_map(from_files)
     to_map = build_public_symbol_map(to_files)
     to_syntax_errors = set(to_map.syntax_error_paths)
+    to_unresolved_names = set(to_map.unresolved_names)
     if from_map.syntax_error_paths or to_map.syntax_error_paths:
         complete = False
 
@@ -656,10 +657,12 @@ def diff_public_api(
 
         if to_sym is None:
             if (
-                from_sym.defining_path in skipped_missing_to_paths
+                pub_name in to_unresolved_names
+                or from_sym.defining_path in skipped_missing_to_paths
                 or from_sym.defining_path in to_syntax_errors
                 or from_sym.export_path in to_syntax_errors
             ):
+                complete = False
                 continue
             if old_fn is not None:
                 desc = f"Removed public function `{pub_name}`."
