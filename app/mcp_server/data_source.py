@@ -10,6 +10,7 @@ from app.ingestion.github_client import GitHubClient
 from app.ingestion.models import IngestedCase, PackageVersion, RepoRef, TagMatch
 from app.ingestion.pypi_client import PyPIClient
 from app.ingestion.repo_resolver import resolve_github_repo
+from app.ingestion.snapshot import SnapshotFileCaps, fetch_changed_py_file_contents
 from app.ingestion.sync import SyncLimits, SyncService
 from app.ingestion.version_mapper import map_version_window
 from app.mcp_server.errors import MCPToolError
@@ -28,6 +29,9 @@ from app.retrieval.keyword import KeywordRetriever
 from app.retrieval.models import RetrievedChunk
 from app.retrieval.reranker import CrossEncoderReranker, Reranker, RerankingRetriever
 from app.retrieval.vector import Retriever, VectorRetriever
+from app.signals.api_diff import APIDiffLimits, diff_public_api
+from app.signals.metadata_diff import diff_package_metadata
+from app.signals.models import SignalBatch
 
 DataSourceMode = Literal["db", "snapshot", "live"]
 RetrievalMode = Literal["vector", "keyword", "hybrid"]
@@ -58,6 +62,15 @@ class FileAtTagData:
     content: str
     source_mode_used: DataSourceMode
     note: str | None = None
+
+
+@dataclass(slots=True)
+class UpgradeSignalsData:
+    package: str
+    version_window: str
+    source_mode_used: DataSourceMode
+    metadata_batch: SignalBatch
+    api_batch: SignalBatch
 
 
 class EvidenceDataSource:
@@ -545,6 +558,88 @@ class EvidenceDataSource:
             package=pkg,
             version_window=window,
             source_types=source_types,
+        )
+
+    async def get_upgrade_signals(
+        self,
+        package: str,
+        from_version: str,
+        to_version: str,
+        *,
+        include_metadata: bool = True,
+        include_api_diff: bool = True,
+        repo_override: str | None = None,
+        limits: APIDiffLimits | None = None,
+    ) -> UpgradeSignalsData:
+        case, used = await self.get_case(
+            package,
+            from_version,
+            to_version,
+            repo_override=repo_override,
+        )
+        window = case.sync_state.version_window
+        by_ver = {v.version: v for v in case.versions}
+
+        metadata_batch = (
+            diff_package_metadata(
+                by_ver.get(case.sync_state.from_version),
+                by_ver.get(case.sync_state.to_version),
+                version_window=window,
+            )
+            if include_metadata
+            else SignalBatch(complete=True)
+        )
+
+        if not include_api_diff:
+            api_batch = SignalBatch(complete=True)
+        else:
+            file_contents = list(case.changed_file_contents)
+            extra_notes: list[str] = []
+            if case.file_contents_note:
+                extra_notes.append(case.file_contents_note)
+            if (
+                not file_contents
+                and case.compare_result is not None
+                and (used == "live" or self.allow_live_fallback)
+            ):
+                resolved_limits = limits or APIDiffLimits()
+                caps = SnapshotFileCaps(
+                    max_files=resolved_limits.max_files,
+                    max_bytes_per_file=resolved_limits.max_bytes_per_file,
+                    max_total_bytes=resolved_limits.max_total_bytes,
+                )
+                async with self._github_factory() as github:
+                    file_contents, _, fetch_note = await fetch_changed_py_file_contents(
+                        case, github, caps=caps
+                    )
+                if fetch_note:
+                    extra_notes.append(fetch_note)
+
+            api_batch = diff_public_api(
+                file_contents,
+                version_window=window,
+                compare_result=case.compare_result,
+                limits=limits,
+            )
+            if extra_notes or case.file_contents_truncated:
+                merged_notes = [*api_batch.coverage_notes]
+                for note in extra_notes:
+                    if note not in merged_notes:
+                        merged_notes.append(note)
+                api_batch = api_batch.model_copy(
+                    update={
+                        "coverage_notes": merged_notes,
+                        "truncated": api_batch.truncated or case.file_contents_truncated,
+                        "complete": api_batch.complete and not case.file_contents_truncated,
+                    }
+                )
+
+        return UpgradeSignalsData(
+            package=case.sync_state.package,
+            version_window=window,
+            source_mode_used=used,
+            metadata_batch=metadata_batch,
+            api_batch=api_batch,
         )
 
 

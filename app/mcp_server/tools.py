@@ -17,6 +17,7 @@ from app.mcp_server.models import (
 )
 from app.mcp_server.security import sanitize_upstream_text, validate_repo_file_path
 from app.mcp_server.server import MCPServerContext, ToolSpec
+from app.report.schema import Confidence, FindingCategory, Severity
 from app.retrieval.models import SourceType
 from app.retrieval.urls import normalize_url
 
@@ -1367,6 +1368,158 @@ def _make_search_code_context_spec(context: MCPServerContext) -> ToolSpec:
     )
 
 
+class GetUpgradeSignalsInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    package: str = Field(description="Bare PyPI package name.")
+    from_version: str = Field(description="Start version of the upgrade window.")
+    to_version: str = Field(description="Target version of the upgrade window.")
+    include_metadata: bool = Field(
+        default=True,
+        description="Whether to run deterministic requires_python and requires_dist diffs.",
+    )
+    include_api_diff: bool = Field(
+        default=True,
+        description="Whether to run deterministic Python AST public API diff on changed .py files.",
+    )
+    repo_override: str | None = Field(
+        default=None,
+        description="Optional bare GitHub 'owner/repo' slug for live mode.",
+    )
+    limit: int = Field(
+        default=25,
+        ge=1,
+        le=50,
+        description="Maximum number of deterministic signal findings to return per page.",
+    )
+    cursor: str | None = Field(
+        default=None,
+        description="Opaque pagination cursor returned in next_cursor from a previous call.",
+    )
+
+
+class SignalEvidenceItem(EvidenceItem):
+    source_type: Literal["signal"] = "signal"
+    untrusted: bool = False
+    finding_id: str
+    category: FindingCategory
+    severity: Severity
+    confidence: Confidence
+    affected_symbols: list[str] = Field(default_factory=list)
+    title: str | None = None
+    description: str
+
+
+class GetUpgradeSignalsOutput(BaseModel):
+    ok: Literal[True] = True
+    package: str
+    version_window: str
+    source_mode: DataSourceMode
+    metadata_complete: bool = True
+    api_diff_complete: bool = True
+    coverage_notes: list[str] = Field(default_factory=list)
+    items: list[SignalEvidenceItem] = Field(default_factory=list)
+    total_items: int = Field(default=0, ge=0)
+    truncated: bool = False
+    next_cursor: str | None = None
+    next_page_hint: str | None = None
+    estimated_tokens: int = Field(default=0, ge=0)
+
+
+GET_UPGRADE_SIGNALS_DESCRIPTION = (
+    "Run deterministic, zero-LLM upgrade signals: PyPI metadata diff (requires_python drops and "
+    "base requires_dist changes) and Python AST public API diff over changed .py files.\n"
+    "When to use: Use to obtain high-precision deterministic breaking changes (dropped Python "
+    "versions, dependency bound tightening, removed public symbols, parameter removals/renames/"
+    "reordering, default changes, sync-to-async changes) with stable evidence_ids.\n"
+    "When NOT to use: Do not use this to read prose release notes (use list_releases), changelogs "
+    "(use get_changelog_section), or user-reported regressions (use search_issues).\n"
+    "Output fields: metadata_complete, api_diff_complete, coverage_notes, paginated items (each "
+    "with evidence_id, source_type='signal', normalized url, snippet, finding_id, category, "
+    "severity, confidence, affected_symbols, description), total_items, truncated, next_cursor, "
+    "and next_page_hint."
+)
+
+
+def _make_get_upgrade_signals_spec(context: MCPServerContext) -> ToolSpec:
+    async def _handler(raw: BaseModel) -> GetUpgradeSignalsOutput:
+        assert isinstance(raw, GetUpgradeSignalsInput)
+        offset = decode_cursor(raw.cursor)
+        signals = await context.data_source.get_upgrade_signals(
+            raw.package,
+            raw.from_version,
+            raw.to_version,
+            include_metadata=raw.include_metadata,
+            include_api_diff=raw.include_api_diff,
+            repo_override=raw.repo_override,
+        )
+
+        ev_by_id = {
+            ev.evidence_id: ev
+            for ev in (*signals.metadata_batch.evidence, *signals.api_batch.evidence)
+        }
+        items: list[SignalEvidenceItem] = []
+        for finding in (*signals.metadata_batch.findings, *signals.api_batch.findings):
+            ev_id = finding.evidence_ids[0] if finding.evidence_ids else ""
+            stored = ev_by_id.get(ev_id)
+            url = (
+                stored.url
+                if stored is not None
+                else (finding.evidence[0] if finding.evidence else "")
+            )
+            items.append(
+                SignalEvidenceItem(
+                    evidence_id=ev_id,
+                    url=url,
+                    snippet=stored.snippet
+                    if stored is not None
+                    else make_snippet(finding.description),
+                    untrusted=False,
+                    finding_id=finding.id,
+                    category=finding.category,
+                    severity=finding.severity,
+                    confidence=finding.confidence,
+                    affected_symbols=list(finding.affected_symbols),
+                    title=stored.title if stored is not None else None,
+                    description=finding.description,
+                )
+            )
+
+        selected, truncated, next_cursor, next_hint, _ = pack_bounded_items(
+            items,
+            limit=raw.limit,
+            offset=offset,
+            max_tokens=context.max_response_tokens,
+        )
+        cov_notes: list[str] = []
+        for note in (*signals.metadata_batch.coverage_notes, *signals.api_batch.coverage_notes):
+            if note not in cov_notes:
+                cov_notes.append(note)
+
+        out = GetUpgradeSignalsOutput(
+            package=signals.package,
+            version_window=signals.version_window,
+            source_mode=signals.source_mode_used,
+            metadata_complete=signals.metadata_batch.complete,
+            api_diff_complete=signals.api_batch.complete,
+            coverage_notes=cov_notes,
+            items=selected,
+            total_items=len(items),
+            truncated=truncated or signals.metadata_batch.truncated or signals.api_batch.truncated,
+            next_cursor=next_cursor,
+            next_page_hint=next_hint,
+        )
+        out.estimated_tokens = estimate_tokens_conservative(out.model_dump_json())
+        return out
+
+    return ToolSpec(
+        name="get_upgrade_signals",
+        description=GET_UPGRADE_SIGNALS_DESCRIPTION,
+        input_model=GetUpgradeSignalsInput,
+        handler=_handler,
+    )
+
+
 def build_all_tools(context: MCPServerContext) -> list[ToolSpec]:
     return [
         _make_resolve_package_spec(context),
@@ -1377,4 +1530,5 @@ def build_all_tools(context: MCPServerContext) -> list[ToolSpec]:
         _make_search_issues_spec(context),
         _make_search_code_context_spec(context),
         _make_get_file_at_tag_spec(context),
+        _make_get_upgrade_signals_spec(context),
     ]

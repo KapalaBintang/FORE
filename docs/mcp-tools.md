@@ -1,6 +1,6 @@
 # Upgrade Risk Analyst MCP Server Tools
 
-The `repo-analyst` MCP server exposes **8 read-only tools** over `stdio` transport for inspecting Python package upgrade evidence from PyPI, GitHub, and the local retrieval index. No LLM runs inside any MCP tool, and no mutation operations exist.
+The `repo-analyst` MCP server exposes **9 read-only tools** over `stdio` transport for inspecting Python package upgrade evidence from PyPI, GitHub, and the local retrieval index. No LLM runs inside any MCP tool, and no mutation operations exist.
 
 ## Running the Server
 
@@ -229,6 +229,25 @@ uv run repo-analyst mcp --data-source live
     "path": "httpx/_client.py",
     "ref": "0.28.0",
     "limit": 80
+  }
+}
+```
+
+### 9. `get_upgrade_signals`
+
+- **When to use:** Run deterministic, zero-LLM upgrade signals: PyPI metadata diff (`requires_python` drops and base `requires_dist` changes) and Python AST public API diff over changed public `.py` files.
+- **When NOT to use:** Do not use for prose release notes (`list_releases`), changelogs (`get_changelog_section`), or user-reported regressions (`search_issues`).
+- **Inputs:** `package`, `from_version`, `to_version`, `include_metadata` (default `true`), `include_api_diff` (default `true`), `repo_override`, `limit` (1–50, default 25), `cursor`.
+- **Size cap:** Bounded by `limit`, AST file/byte/symbol limits, and `MCP_MAX_RESPONSE_TOKENS`.
+- **Example call:**
+
+```json
+{
+  "name": "get_upgrade_signals",
+  "arguments": {
+    "package": "httpx",
+    "from_version": "0.27.0",
+    "to_version": "0.28.0"
   }
 }
 ```

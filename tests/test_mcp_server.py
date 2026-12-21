@@ -28,6 +28,7 @@ EXPECTED_TOOLS = {
     "search_issues",
     "search_code_context",
     "get_file_at_tag",
+    "get_upgrade_signals",
 }
 
 
