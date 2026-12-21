@@ -735,7 +735,7 @@ def _execute_eval(
         )
 
     retriever_opt: VectorRetriever | None = None
-    if mode in ("baseline-b", "agent"):
+    if mode in ("baseline-b", "agent", "agent+signals"):
         embedder = SentenceTransformerEmbedder(model_name=embedding_model)
         retriever_opt = VectorRetriever(embedder=embedder, store=chunk_store)
 
@@ -770,7 +770,9 @@ def eval_cmd(
     ],
     mode: Annotated[
         ReportMode,
-        typer.Option("--mode", help="Report mode: baseline-a, baseline-b, or agent."),
+        typer.Option(
+            "--mode", help="Report mode: baseline-a, baseline-b, agent, or agent+signals."
+        ),
     ] = "baseline-b",
     split: Annotated[
         SplitFilter,

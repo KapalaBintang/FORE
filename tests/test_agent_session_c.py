@@ -334,7 +334,7 @@ def test_eval_comparison_runs_baselines_and_agent_on_frozen_snapshot_with_split(
     )
 
     assert written_md == report_md
-    assert [o.mode for o in outputs] == ["baseline-a", "baseline-b", "agent"]
+    assert [o.mode for o in outputs] == ["baseline-a", "baseline-b", "agent", "agent+signals"]
     # Split filter kept only the 1 dev case.
     assert all(o.summary.total_cases == 1 for o in outputs)
     agent_out = outputs[2]
@@ -348,5 +348,6 @@ def test_eval_comparison_runs_baselines_and_agent_on_frozen_snapshot_with_split(
     assert "`baseline-a`" in md_text
     assert "`baseline-b`" in md_text
     assert "`agent`" in md_text
+    assert "`agent+signals`" in md_text
     assert "`dev` (1 case(s))" in md_text
     assert "`fake/model:free`" in md_text

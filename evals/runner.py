@@ -42,7 +42,7 @@ from evals.schema import EvalCase, SplitFilter, filter_cases_by_split
 DEFAULT_RESULTS_DIR = Path("evals/results")
 DEFAULT_REPORTS_DIR = Path("evals/reports")
 CaseLoader = Callable[[EvalCase], IngestedCase]
-ReportMode = Literal["baseline-a", "baseline-b", "agent"]
+ReportMode = Literal["baseline-a", "baseline-b", "agent", "agent+signals"]
 
 
 class RetrievalEvalOutput(BaseModel):
@@ -213,9 +213,10 @@ def run_report_eval(
                         from_version=case.from_version,
                         to_version=case.to_version,
                         llm=llm,
+                        signals_enabled=(mode == "agent+signals"),
                         budgets=budgets,
                         checkpointer=InMemorySaver(),
-                        thread_id=f"eval:{case.id}",
+                        thread_id=f"eval:{mode}:{case.id}",
                         temperature=0.0,
                     )
                 )
@@ -353,7 +354,7 @@ def run_report_comparison(
     stamp = now.strftime("%Y%m%dT%H%M%SZ")
     outputs: list[ReportEvalOutput] = []
 
-    for mode in ("baseline-a", "baseline-b", "agent"):
+    for mode in ("baseline-a", "baseline-b", "agent", "agent+signals"):
         mode_typed: ReportMode = mode
         out, _ = run_report_eval(
             cases,
@@ -361,7 +362,7 @@ def run_report_comparison(
             case_loader=case_loader,
             llm=llm,
             mode=mode_typed,
-            retriever=retriever if mode_typed in ("baseline-b", "agent") else None,
+            retriever=retriever if mode_typed in ("baseline-b", "agent", "agent+signals") else None,
             chunk_store=chunk_store,
             snapshot_dir=snapshot_dir,
             split=split,
@@ -370,7 +371,7 @@ def run_report_comparison(
             max_llm_requests=max_llm_requests,
             model_name=model_name,
             limit=limit,
-            out_path=results_dir / f"report_{mode_typed}_{split}_{stamp}.json",
+            out_path=results_dir / f"report_{mode_typed.replace('+', '_')}_{split}_{stamp}.json",
         )
         outputs.append(out)
 
