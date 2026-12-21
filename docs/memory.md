@@ -12,10 +12,11 @@ Memory entries are **never evidence**. Every memory read is wrapped with `unveri
 
 - **Allowed payload:** Only verified PyPI package name -> GitHub `owner/name` repository mappings (`PackageRepoCacheEntry`), derived from verified PyPI metadata (`project_urls` or `home_page`).
 - **Verification & Expiry:** Every entry stores `last_verified_at` and `expires_at` (default TTL: 30 days).
-- **Re-verification:** `resolve_github_repo_cached` returns a cached mapping only while `now < expires_at`. Once expired (or missing), the resolver re-verifies from PyPI metadata and refreshes `last_verified_at` and `expires_at`. Ad-hoc `--repo` overrides bypass and never overwrite the long-term cache.
+- **Wiring & Re-verification:** `resolve_github_repo_cached` is wired into the **live** package resolution path (`EvidenceDataSource` in `live` mode or `allow_live_fallback`, and `SyncService` when given a `MemoryStore`). Frozen `snapshot` / eval runs never read or write the cache. It returns a cached mapping only while `now < expires_at`; once expired (or missing), the resolver re-verifies from PyPI metadata and refreshes `last_verified_at` and `expires_at`. Ad-hoc `--repo` overrides bypass and never overwrite the long-term cache.
 
 ### 2. Per-Session Memory (`session_project_profiles`)
 
+- **Status:** **Not wired yet** into the live CLI or agent workflow. The database table (migration `0007`), Pydantic schema, write policy (`validate_session_write`), `InMemoryMemoryStore` / `PostgresMemoryStore` implementations, and unit/Postgres tests are in place for a future interactive/session workflow, with no fake or speculative wiring in `check` or the agent graph.
 - **Allowed payload:** Only `SessionProjectProfile` containing `session_id`, optional `python_version` (short version/specifier string), and `pinned_packages` (canonical package name -> short version/specifier string, capped at 500 entries).
 - **Lifecycle:** Strictly per-session. Profiles are cleared at session end via `clear_session_profile(session_id)` / `session_scope(session_id)`.
 

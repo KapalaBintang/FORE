@@ -1,5 +1,5 @@
 from datetime import UTC, datetime
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from packaging.version import InvalidVersion, Version
 from pydantic import BaseModel, Field
@@ -21,8 +21,11 @@ from app.ingestion.models import (
     TagMatch,
 )
 from app.ingestion.pypi_client import PyPIClient
-from app.ingestion.repo_resolver import resolve_github_repo
+from app.ingestion.repo_resolver import resolve_github_repo_cached
 from app.ingestion.version_mapper import map_version_window
+
+if TYPE_CHECKING:
+    from app.memory.store import MemoryStore
 
 
 class SyncLimits(BaseModel):
@@ -220,13 +223,19 @@ def _resolve_repo_from_pair(
     from_meta: PackageVersion,
     to_meta: PackageVersion,
     repo_override: str | None,
+    *,
+    memory_store: "MemoryStore | None" = None,
 ) -> RepoRef:
     try:
-        return resolve_github_repo(to_meta, repo_override=repo_override)
+        return resolve_github_repo_cached(
+            to_meta,
+            cache=memory_store,
+            repo_override=repo_override,
+        )
     except RepoResolutionError:
         if repo_override is not None:
             raise
-        return resolve_github_repo(from_meta)
+        return resolve_github_repo_cached(from_meta, cache=memory_store)
 
 
 def _find_release_published_at(
@@ -247,11 +256,13 @@ class SyncService:
         github: GitHubClient,
         store: IngestionStore,
         limits: SyncLimits | None = None,
+        memory_store: "MemoryStore | None" = None,
     ) -> None:
         self._pypi = pypi
         self._github = github
         self._store = store
         self._limits = limits or SyncLimits()
+        self._memory_store = memory_store
 
     async def sync(
         self,
@@ -272,7 +283,12 @@ class SyncService:
             from_version,
             to_version,
         )
-        repo = _resolve_repo_from_pair(from_meta, to_meta, repo_override)
+        repo = _resolve_repo_from_pair(
+            from_meta,
+            to_meta,
+            repo_override,
+            memory_store=self._memory_store,
+        )
 
         self._store.upsert_package(package, repo)
         self._store.upsert_version(from_meta, version_window)

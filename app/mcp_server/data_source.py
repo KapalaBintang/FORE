@@ -9,7 +9,7 @@ from app.db.repository import IngestionStore, PostgresIngestionStore
 from app.ingestion.github_client import GitHubClient
 from app.ingestion.models import IngestedCase, PackageVersion, RepoRef, TagMatch
 from app.ingestion.pypi_client import PyPIClient
-from app.ingestion.repo_resolver import resolve_github_repo
+from app.ingestion.repo_resolver import resolve_github_repo_cached
 from app.ingestion.snapshot import SnapshotFileCaps, fetch_changed_py_file_contents
 from app.ingestion.sync import SyncLimits, SyncService
 from app.ingestion.version_mapper import map_version_window
@@ -22,6 +22,7 @@ from app.mcp_server.security import (
     validate_repo_slug,
     validate_version,
 )
+from app.memory.store import MemoryStore, PostgresMemoryStore
 from app.retrieval.embedder import Embedder, SentenceTransformerEmbedder
 from app.retrieval.hybrid import HybridRetriever
 from app.retrieval.indexer import load_case_from_snapshot
@@ -100,6 +101,7 @@ class EvidenceDataSource:
         live_limits: SyncLimits | None = None,
         python_versions: Sequence[str] | None = None,
         snapshot_caps: SnapshotFileCaps | None = None,
+        memory_store: MemoryStore | None = None,
     ) -> None:
         self.mode: DataSourceMode = mode
         self.allow_live_fallback = allow_live_fallback
@@ -123,6 +125,7 @@ class EvidenceDataSource:
         self._live_limits = live_limits or SyncLimits(max_commits=100, max_prs=100, max_issues=100)
         self._python_versions = tuple(python_versions) if python_versions else None
         self._snapshot_caps = snapshot_caps or SnapshotFileCaps()
+        self._memory_store = memory_store
         self._snapshot_cache: dict[tuple[str, str], IngestedCase] | None = None
         self._live_case_cache: dict[tuple[str, str, str | None], IngestedCase] = {}
         self._built_retriever: Retriever | None = None
@@ -141,6 +144,11 @@ class EvidenceDataSource:
         snapshot_dir = snapshot_dir_override or settings.mcp_snapshot_dir
         ingestion_store = (
             PostgresIngestionStore(settings.database_url) if mode in ("db", "live") else None
+        )
+        memory_store: MemoryStore | None = (
+            PostgresMemoryStore(settings.database_url)
+            if (mode == "live" or (mode == "db" and settings.mcp_allow_live_fallback))
+            else None
         )
         chunk_store = PostgresChunkStore(settings.database_url)
         token = settings.github_token.get_secret_value() if settings.github_token else None
@@ -163,6 +171,7 @@ class EvidenceDataSource:
                 max_bytes_per_file=settings.snapshot_max_bytes_per_file,
                 max_total_bytes=settings.snapshot_max_total_bytes,
             ),
+            memory_store=memory_store,
         )
 
     def _load_snapshot_case(self, package: str, version_window: str) -> IngestedCase | None:
@@ -216,6 +225,7 @@ class EvidenceDataSource:
                 github=github,
                 store=ephemeral_store,
                 limits=self._live_limits,
+                memory_store=self._memory_store,
             )
             await service.sync(package, from_version, to_version, repo_override=repo_override)
         loaded = ephemeral_store.load_case_data(package, f"{from_version}..{to_version}")
@@ -313,7 +323,11 @@ class EvidenceDataSource:
             from_meta, to_meta = await pypi.fetch_version_pair(pkg, v_from, v_to)
             repo: RepoRef | None = None
             try:
-                repo = resolve_github_repo(to_meta, repo_override=repo_override)
+                repo = resolve_github_repo_cached(
+                    to_meta,
+                    cache=self._memory_store,
+                    repo_override=repo_override,
+                )
             except Exception as exc:
                 notes.append(str(exc))
 

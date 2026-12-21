@@ -1,4 +1,5 @@
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 
@@ -181,3 +182,139 @@ def test_repo_resolver_uses_cache_and_reverifies_when_expired() -> None:
     still_verified = store.get_repo_cache("demo-pkg", now=t_expired + timedelta(days=1))
     assert still_verified is not None
     assert still_verified.repo_owner == "new-org"
+
+
+@pytest.mark.asyncio
+async def test_live_resolve_uses_repo_cache_while_snapshot_mode_never_touches_it(
+    tmp_path: Path,
+) -> None:
+    from app.config import Settings
+    from app.db.repository import InMemoryIngestionStore
+    from app.ingestion.models import RepoRef, SyncState
+    from app.ingestion.snapshot import export_snapshot_with_stats
+    from app.mcp_server.data_source import EvidenceDataSource
+    from app.memory.store import PostgresMemoryStore
+
+    class _SpyMemoryStore(InMemoryMemoryStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.get_calls: list[str] = []
+            self.put_calls: list[str] = []
+
+        def get_repo_cache(self, package: str, *, now: datetime | None = None):  # type: ignore[override]
+            self.get_calls.append(package)
+            return super().get_repo_cache(package, now=now)
+
+        def put_repo_cache(self, entry: PackageRepoCacheEntry) -> PackageRepoCacheEntry:
+            self.put_calls.append(entry.package)
+            return super().put_repo_cache(entry)
+
+    class _FakePyPI:
+        async def __aenter__(self) -> "_FakePyPI":
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def fetch_version_pair(
+            self, pkg: str, v_from: str, v_to: str
+        ) -> tuple[PackageVersion, PackageVersion]:
+            v1 = PackageVersion(
+                package=pkg,
+                version=v_from,
+                project_urls={"Source": "https://github.com/encode/httpx"},
+                pypi_url=f"https://pypi.org/project/{pkg}/{v_from}/",
+            )
+            v2 = PackageVersion(
+                package=pkg,
+                version=v_to,
+                project_urls={"Source": "https://github.com/encode/httpx"},
+                pypi_url=f"https://pypi.org/project/{pkg}/{v_to}/",
+            )
+            return v1, v2
+
+    class _FakeGitHub:
+        async def __aenter__(self) -> "_FakeGitHub":
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def list_tags(
+            self, owner: str, repo: str, *, max_tags: int = 500
+        ) -> tuple[list[str], bool]:
+            return ["0.27.0", "0.28.0"], False
+
+        async def list_releases(
+            self, owner: str, repo: str, *, max_releases: int = 200, use_etag: bool = False
+        ):
+            from app.ingestion.github_client import ListFetchResult
+
+            return ListFetchResult(items=[], truncated=False)
+
+    # 1. Live mode uses resolve_github_repo_cached (populates on miss, hits on second call).
+    live_spy = _SpyMemoryStore()
+    live_ds = EvidenceDataSource(
+        mode="live",
+        memory_store=live_spy,
+        pypi_client_factory=_FakePyPI,  # type: ignore[arg-type]
+        github_client_factory=_FakeGitHub,  # type: ignore[arg-type]
+    )
+    first = await live_ds.resolve_package("httpx", "0.27.0", "0.28.0")
+    assert first.repo is not None
+    assert first.repo.source == "project_urls"
+    assert live_spy.get_calls == ["httpx"]
+    assert live_spy.put_calls == ["httpx"]
+
+    second = await live_ds.resolve_package("httpx", "0.27.0", "0.28.0")
+    assert second.repo is not None
+    assert second.repo.source == "cache"
+    assert live_spy.get_calls == ["httpx", "httpx"]
+    assert live_spy.put_calls == ["httpx"]
+
+    # 2. Snapshot/eval mode NEVER touches memory_store even if one is passed.
+    ing_store = InMemoryIngestionStore()
+    window = "0.27.0..0.28.0"
+    ing_store.upsert_package(
+        "httpx",
+        RepoRef(
+            owner="encode",
+            name="httpx",
+            source="project_urls",
+            url="https://github.com/encode/httpx",
+        ),
+    )
+    ing_store.upsert_sync_state(
+        SyncState(
+            package="httpx",
+            from_version="0.27.0",
+            to_version="0.28.0",
+            version_window=window,
+            repo_owner="encode",
+            repo_name="httpx",
+            from_tag="0.27.0",
+            to_tag="0.28.0",
+            from_tag_confidence="high",
+            to_tag_confidence="high",
+            status="complete",
+            synced_at=datetime(2026, 3, 1, tzinfo=UTC),
+        )
+    )
+    snap_dir = tmp_path / "snap"
+    export_snapshot_with_stats(ing_store, "httpx", "0.27.0", "0.28.0", snap_dir)
+
+    snap_spy = _SpyMemoryStore()
+    snap_ds = EvidenceDataSource(mode="snapshot", snapshot_dir=snap_dir, memory_store=snap_spy)
+    snap_res = await snap_ds.resolve_package("httpx", "0.27.0", "0.28.0")
+    assert snap_res.source_mode_used == "snapshot"
+    assert snap_spy.get_calls == []
+    assert snap_spy.put_calls == []
+
+    # 3. from_settings wires PostgresMemoryStore only for live / live-fallback, never snapshot.
+    s = Settings(_env_file=None)
+    ds_snap = EvidenceDataSource.from_settings(
+        s, mode_override="snapshot", snapshot_dir_override=snap_dir
+    )
+    assert ds_snap._memory_store is None
+    ds_live = EvidenceDataSource.from_settings(s, mode_override="live")
+    assert isinstance(ds_live._memory_store, PostgresMemoryStore)
