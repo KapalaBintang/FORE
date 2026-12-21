@@ -594,3 +594,37 @@ def test_postgres_fts_simple_preserves_identifiers_and_named_indexes_stay_isolat
             cur.execute("DELETE FROM chunks WHERE index_name IN (%s, %s)", (idx_a, idx_b))
             cur.execute("DELETE FROM chunk_indexes WHERE index_name IN (%s, %s)", (idx_a, idx_b))
             conn.commit()
+
+
+def test_async_postgres_checkpointer_persists_and_resumes_on_windows() -> None:
+    url = _postgres_url_or_skip()
+    run_migrations(url)
+
+    from app.agent.checkpointer import make_thread_id, open_checkpointer, run_async
+    from app.agent.graph import build_agent_graph, build_run_config
+    from app.agent.state import initial_agent_state
+    from tests.test_agent_graph import FakeToolGateway, _happy_responses
+
+    tid = make_thread_id("httpx", "0.27.0", "0.28.0", session_id="pg_checkpoint_test")
+
+    async def _run() -> None:
+        gw = FakeToolGateway(_happy_responses())
+        async with open_checkpointer(mode="postgres", database_url=url) as saver:
+            assert saver is not None
+            compiled = build_agent_graph(gw, checkpointer=saver)
+            config = build_run_config(recursion_limit=30, checkpointer=saver, thread_id=tid)
+            init = initial_agent_state("httpx", "0.27.0", "0.28.0", thread_id=tid)
+
+            final = await compiled.ainvoke(init, config=config)
+            assert final["stop_reason"] == "collected_evidence_only"
+
+            persisted = await compiled.aget_state(config)
+            assert persisted.values["package"] == "httpx"
+            assert persisted.values["stop_reason"] == "collected_evidence_only"
+
+            calls_before = len(gw.calls)
+            resumed = await compiled.ainvoke(None, config=config)
+            assert len(gw.calls) == calls_before
+            assert resumed["stop_reason"] == "collected_evidence_only"
+
+    run_async(_run())
