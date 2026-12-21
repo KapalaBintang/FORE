@@ -103,6 +103,14 @@ def render_report_markdown(report: UpgradeReport) -> str:
                     f"(`{hit.symbol}`): {hit.reason}"
                 )
 
+        if imp.check_manually:
+            lines.extend(["", "### Check manually"])
+            for hit in imp.check_manually:
+                lines.append(
+                    f"- `{hit.finding_id}` — `{hit.file_path}:{hit.line}` "
+                    f"(`{hit.symbol}`): {hit.reason}"
+                )
+
         lines.extend(["", "### Found in the release, no usage found"])
         if not imp.no_usage_found:
             lines.append("- None.")

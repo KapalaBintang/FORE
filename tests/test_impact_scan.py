@@ -212,8 +212,11 @@ def test_ast_usage_detection_imports_aliases_chains_kwargs_subclass_and_no_usage
         "proxies" in reason and sym == "httpx.Client.__init__" and line == 10
         for _, line, sym, reason in by_fid["SIG-API-001"]
     )
-    # 2. Subclassing `class SubClient(MyClient)` matches Client findings.
-    assert any("subclasses" in reason and line == 6 for _, line, _, reason in by_fid["SIG-API-001"])
+    # 2. Subclassing `class SubClient(MyClient)` lands in check_manually (not affects_project).
+    assert any(
+        h.finding_id == "SIG-API-001" and "subclasses" in h.reason and h.line == 6
+        for h in result.check_manually
+    )
     # 3. Attribute chain + keyword argument `hx.get(url, cert=...)`.
     assert any(
         "cert" in reason and sym == "httpx.get" and line == 12
@@ -227,6 +230,92 @@ def test_ast_usage_detection_imports_aliases_chains_kwargs_subclass_and_no_usage
     )
     # 6. Finding with no usage lands in no_usage_found.
     assert result.no_usage_found == ["SIG-API-005"]
+
+
+def test_negative_detection_and_check_manually_for_subclasses_and_kwargs(
+    tmp_path: Path,
+) -> None:
+    # 1. Negative cases: non-httpx Client, requests.get(proxies=...), httpx.Client(timeout=5)
+    neg_proj = tmp_path / "neg_proj"
+    neg_proj.mkdir()
+    (neg_proj / "unrelated.py").write_text(
+        "import requests\n"
+        "import httpx\n"
+        "from other_sdk import Client\n"
+        "\n"
+        "def run(url: str) -> None:\n"
+        "    Client(proxies='http://proxy')\n"
+        "    requests.get(url, proxies={'http': 'http://proxy'})\n"
+        "    httpx.Client(timeout=5)\n",
+        encoding="utf-8",
+    )
+
+    removed_param_findings = [
+        Finding(
+            id="SIG-API-001",
+            category="signature_changed",
+            severity="high",
+            description="Removed parameter `proxies` from `httpx.Client.__init__`.",
+            affected_symbols=["httpx.Client.__init__"],
+            evidence=["https://github.com/encode/httpx/compare/0.27.0...0.28.0"],
+            confidence="high",
+            deterministic=True,
+        ),
+        Finding(
+            id="SIG-API-002",
+            category="signature_changed",
+            severity="high",
+            description="Removed parameter `proxies` from `httpx.get`.",
+            affected_symbols=["httpx.get"],
+            evidence=["https://github.com/encode/httpx/compare/0.27.0...0.28.0"],
+            confidence="high",
+            deterministic=True,
+        ),
+    ]
+
+    neg_res = scan_local_project(
+        neg_proj,
+        package="httpx",
+        to_version="0.28.0",
+        findings=removed_param_findings,
+    )
+    assert neg_res.affects_project == []
+    assert neg_res.check_manually == []
+    assert neg_res.no_usage_found == ["SIG-API-001", "SIG-API-002"]
+
+    # 2. Subclass that never passes proxies + **kwargs call -> check_manually, NOT affects_project,
+    #    and MUST NOT appear under no_usage_found.
+    manual_proj = tmp_path / "manual_proj"
+    manual_proj.mkdir()
+    (manual_proj / "manual.py").write_text(
+        "import httpx\n"
+        "\n"
+        "class MyClient(httpx.Client):\n"
+        "    pass\n"
+        "\n"
+        "def fetch(url: str, opts: dict) -> None:\n"
+        "    httpx.get(url, **opts)\n",
+        encoding="utf-8",
+    )
+
+    manual_res = scan_local_project(
+        manual_proj,
+        package="httpx",
+        to_version="0.28.0",
+        findings=removed_param_findings,
+    )
+    assert manual_res.affects_project == []
+    assert any(
+        h.finding_id == "SIG-API-001" and "subclasses" in h.reason and h.line == 3
+        for h in manual_res.check_manually
+    )
+    assert any(
+        h.finding_id == "SIG-API-002" and "**kwargs" in h.reason and h.line == 7
+        for h in manual_res.check_manually
+    )
+    assert "SIG-API-001" not in manual_res.no_usage_found
+    assert "SIG-API-002" not in manual_res.no_usage_found
+    assert manual_res.no_usage_found == []
 
 
 def test_caps_skipped_dirs_non_py_symlinks_and_path_traversal_rejection(

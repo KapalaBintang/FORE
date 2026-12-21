@@ -50,6 +50,7 @@ class ImpactResult(BaseModel):
     target: str
     dependency: DependencyMatch | None = None
     affects_project: list[ImpactHit] = Field(default_factory=list)
+    check_manually: list[ImpactHit] = Field(default_factory=list)
     no_usage_found: list[str] = Field(default_factory=list)
     limits_note: str = IMPACT_LIMITS_NOTE
     coverage: ImpactScanCoverage = Field(default_factory=ImpactScanCoverage)
