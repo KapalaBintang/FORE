@@ -47,6 +47,9 @@ def test_defaults_without_env_file(monkeypatch: pytest.MonkeyPatch) -> None:
     assert settings.mcp_index_name == "default"
     assert settings.mcp_max_response_tokens == 2500
     assert settings.signals_enabled is True
+    assert settings.snapshot_max_files == 25
+    assert settings.snapshot_max_bytes_per_file == 262_144
+    assert settings.snapshot_max_total_bytes == 512_000
     assert "3.14" in settings.python_versions
     assert "3.15" in settings.python_versions
     assert settings.langfuse_host is None

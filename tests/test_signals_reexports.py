@@ -368,3 +368,88 @@ def test_star_import_reexport_and_unresolved_symbol_not_flagged_as_removed() -> 
     # `demo.Big` is still in __all__ at to_tag (just unresolved), so it is NOT falsely api_removed.
     assert all(f.category != "api_removed" for f in batch.findings)
     assert batch.complete is False
+
+
+@pytest.mark.asyncio
+async def test_large_defining_module_captured_and_diffed_under_default_256kb_cap(
+    tmp_path: Path,
+) -> None:
+    padding = "# " + ("x" * 78) + "\n"
+    # ~90 KB per side: exceeds old 64 KB cap, fits within new 256 KB default cap.
+    big_from = (
+        padding * 1150 + "class Client:\n    def __init__(self, url: str, proxies=None): ...\n"
+    )
+    big_to = padding * 1150 + "class Client:\n    def __init__(self, url: str): ...\n"
+    assert len(big_from.encode("utf-8")) > 65_536
+    assert len(big_from.encode("utf-8")) < 262_144
+
+    tree = {
+        ("v1.0.0", "demo/__init__.py"): 'from ._client import Client\n__all__ = ["Client"]\n',
+        ("v2.0.0", "demo/__init__.py"): 'from ._client import Client\n__all__ = ["Client"]\n',
+        ("v1.0.0", "demo/_client.py"): big_from,
+        ("v2.0.0", "demo/_client.py"): big_to,
+        ("v1.0.0", "demo/extra.py"): "def helper(a: int) -> int:\n    return a\n",
+        ("v2.0.0", "demo/extra.py"): "def helper(a: int) -> int:\n    return a\n",
+    }
+    fake_gh = _FakeGitHubFiles(tree)
+    comp = _compare(["demo/_client.py", "demo/extra.py"])
+    sync = SyncState(
+        package="demo",
+        from_version="1.0.0",
+        to_version="2.0.0",
+        version_window="1.0.0..2.0.0",
+        repo_owner="org",
+        repo_name="demo",
+        from_tag="v1.0.0",
+        to_tag="v2.0.0",
+        from_tag_confidence="high",
+        to_tag_confidence="high",
+        status="complete",
+        synced_at=datetime(2026, 3, 1, tzinfo=UTC),
+    )
+    case = IngestedCase(sync_state=sync, compare_result=comp)
+
+    fetched, truncated, _note = await fetch_changed_py_file_contents(
+        case,
+        fake_gh,  # type: ignore[arg-type]
+    )
+    assert truncated is False
+    assert [fc.path for fc in fetched] == ["demo/__init__.py", "demo/_client.py", "demo/extra.py"]
+
+    # Round-trip through snapshot export/load and diff with default APIDiffLimits (256 KB).
+    store = InMemoryIngestionStore()
+    store.upsert_package(
+        "demo",
+        RepoRef(owner="org", name="demo", source="project_urls", url="https://github.com/org/demo"),
+    )
+    store.upsert_compare_result(comp)
+    store.upsert_sync_state(sync)
+    stats = export_snapshot_with_stats(
+        store,
+        "demo",
+        "1.0.0",
+        "2.0.0",
+        tmp_path / "large_snap",
+        snapshot_date=date(2026, 3, 15),
+        file_contents=fetched,
+    )
+    assert stats.truncated is False
+    loaded = load_case_from_snapshot(stats.path)
+
+    batch = diff_public_api(
+        loaded.changed_file_contents,
+        version_window="1.0.0..2.0.0",
+        compare_result=loaded.compare_result,
+    )
+    assert [f.affected_symbols[0] for f in batch.findings] == ["demo.Client.__init__"]
+    assert "proxies" in batch.findings[0].description
+
+    # Priority order under tight max_total_bytes: __init__.py -> defining module -> other modules.
+    tight_cap = len(big_from.encode("utf-8")) + len(big_to.encode("utf-8")) + 120
+    tight_fetched, tight_truncated, _ = await fetch_changed_py_file_contents(
+        case,
+        _FakeGitHubFiles(tree),  # type: ignore[arg-type]
+        caps=SnapshotFileCaps(max_files=10, max_bytes_per_file=262_144, max_total_bytes=tight_cap),
+    )
+    assert tight_truncated is True
+    assert [fc.path for fc in tight_fetched] == ["demo/__init__.py", "demo/_client.py"]
