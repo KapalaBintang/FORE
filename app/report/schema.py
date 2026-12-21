@@ -1,5 +1,5 @@
 from collections.abc import Mapping, Sequence
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -74,6 +74,7 @@ class UpgradeReport(BaseModel):
     recommended_steps: list[str] = Field(default_factory=list)
     coverage: Coverage
     not_found: list[str] = Field(default_factory=list)
+    run_trace: dict[str, Any] | None = None
 
 
 def compute_coverage_from_sources(

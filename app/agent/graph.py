@@ -33,6 +33,7 @@ from app.agent.nodes import (
 )
 from app.agent.state import AgentBudgets, AgentState, initial_agent_state
 from app.agent.synthesize import build_deterministic_report, make_synthesize_node
+from app.agent.trace import build_run_trace, wrap_traced_node
 from app.agent.verify import make_verify_node
 from app.llm.base import LLMClient
 
@@ -86,9 +87,21 @@ def make_finalize_node(clock_fn: ClockFn = time.monotonic) -> NodeFn:
             )
             report = report.model_copy(update={"summary": f"{report.summary} {caveat}".strip()})
 
+        started_at = state.get("started_at", 0.0)
+        total_elapsed_ms = max(0.0, (clock_fn() - started_at) * 1000.0) if started_at > 0.0 else 0.0
+        trace = build_run_trace(
+            dict(state),
+            stop_reason=stop_reason,
+            total_elapsed_ms=total_elapsed_ms,
+            thread_id=state.get("thread_id"),
+            include_optional_llm_nodes=True,
+        )
+        report = report.model_copy(update={"run_trace": trace.model_dump(mode="json")})
+
         return {
             "coverage": coverage,
             "stop_reason": stop_reason,
+            "trace": trace,
             "report": report,
             "steps_used": 1,
         }
@@ -109,10 +122,20 @@ def build_agent_graph(
     store = evidence_store if evidence_store is not None else EvidenceStore()
     builder: StateGraph[AgentState] = StateGraph(AgentState)
 
-    builder.add_node("resolve", make_resolve_node(gateway, evidence_store=store))
-    builder.add_node("plan", make_plan_node())
-    builder.add_node("collect", make_collect_node(gateway, evidence_store=store))
-    builder.add_node("gather", make_gather_node())
+    builder.add_node(
+        "resolve",
+        wrap_traced_node(
+            "resolve", make_resolve_node(gateway, evidence_store=store), clock_fn=clock_fn
+        ),
+    )
+    builder.add_node("plan", wrap_traced_node("plan", make_plan_node(), clock_fn=clock_fn))
+    builder.add_node(
+        "collect",
+        wrap_traced_node(
+            "collect", make_collect_node(gateway, evidence_store=store), clock_fn=clock_fn
+        ),
+    )
+    builder.add_node("gather", wrap_traced_node("gather", make_gather_node(), clock_fn=clock_fn))
 
     builder.add_edge(START, "resolve")
     builder.add_conditional_edges(
@@ -124,23 +147,55 @@ def build_agent_graph(
     builder.add_edge("collect", "gather")
 
     if llm is None:
-        builder.add_node("finalize", make_stub_finalize_node())
+        builder.add_node(
+            "finalize",
+            wrap_traced_node("finalize", make_stub_finalize_node(), clock_fn=clock_fn),
+        )
         builder.add_edge("gather", "finalize")
         builder.add_edge("finalize", END)
         return builder.compile(checkpointer=checkpointer)
 
-    builder.add_node("classify", make_classify_node(llm, store, temperature=temperature))
-    builder.add_node("assess_regressions", make_assess_regressions_node(store))
-    builder.add_node("assess", make_assess_node())
+    builder.add_node(
+        "classify",
+        wrap_traced_node(
+            "classify",
+            make_classify_node(llm, store, temperature=temperature),
+            clock_fn=clock_fn,
+        ),
+    )
+    builder.add_node(
+        "assess_regressions",
+        wrap_traced_node(
+            "assess_regressions",
+            make_assess_regressions_node(store),
+            clock_fn=clock_fn,
+        ),
+    )
+    builder.add_node("assess", wrap_traced_node("assess", make_assess_node(), clock_fn=clock_fn))
     builder.add_node(
         "followup",
-        make_followup_node(gateway, llm, store, temperature=temperature),
+        wrap_traced_node(
+            "followup",
+            make_followup_node(gateway, llm, store, temperature=temperature),
+            clock_fn=clock_fn,
+        ),
     )
     builder.add_node(
         "synthesize",
-        make_synthesize_node(llm, temperature=temperature, clock_fn=clock_fn),
+        wrap_traced_node(
+            "synthesize",
+            make_synthesize_node(llm, temperature=temperature, clock_fn=clock_fn),
+            clock_fn=clock_fn,
+        ),
     )
-    builder.add_node("verify", make_verify_node(llm, store, temperature=temperature))
+    builder.add_node(
+        "verify",
+        wrap_traced_node(
+            "verify",
+            make_verify_node(llm, store, temperature=temperature),
+            clock_fn=clock_fn,
+        ),
+    )
     builder.add_node("finalize", make_finalize_node(clock_fn))
 
     builder.add_conditional_edges(
@@ -219,6 +274,7 @@ async def run_agent_graph(
         clock_fn=clock_fn,
         temperature=temperature,
     )
+    resolved_tid = thread_id or make_thread_id(package, from_version, to_version)
     init = initial_agent_state(
         package,
         from_version,
@@ -226,8 +282,8 @@ async def run_agent_graph(
         repo_override=repo_override,
         budgets=resolved_budgets,
         started_at=clock_fn(),
+        thread_id=resolved_tid,
     )
-    resolved_tid = thread_id or make_thread_id(package, from_version, to_version)
     config = build_run_config(
         recursion_limit=limit,
         checkpointer=checkpointer,

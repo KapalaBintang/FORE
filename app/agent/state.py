@@ -2,6 +2,7 @@ from typing import Annotated, Any, Literal, TypedDict
 
 from pydantic import BaseModel, Field
 
+from app.agent.trace import AgentRunTrace, NodeTraceEntry
 from app.mcp_server.models import clip_text_to_tokens
 from app.report.schema import Coverage, Finding, Regression, UpgradeReport
 
@@ -145,6 +146,13 @@ def append_outcomes(
     return [*left, *right]
 
 
+def append_trace_entries(
+    left: list[NodeTraceEntry],
+    right: list[NodeTraceEntry],
+) -> list[NodeTraceEntry]:
+    return [*left, *right]
+
+
 def add_int(left: int, right: int) -> int:
     return left + right
 
@@ -173,6 +181,9 @@ class AgentState(TypedDict, total=False):
     revision_count: int
     failure_reason: str | None
     stop_reason: str | None
+    thread_id: str | None
+    node_traces: Annotated[list[NodeTraceEntry], append_trace_entries]
+    trace: AgentRunTrace | None
     report: UpgradeReport | None
 
 
@@ -193,6 +204,7 @@ def initial_agent_state(
     repo_override: str | None = None,
     budgets: AgentBudgets | None = None,
     started_at: float = 0.0,
+    thread_id: str | None = None,
 ) -> AgentState:
     return AgentState(
         package=package,
@@ -218,5 +230,8 @@ def initial_agent_state(
         revision_count=0,
         failure_reason=None,
         stop_reason=None,
+        thread_id=thread_id,
+        node_traces=[],
+        trace=None,
         report=None,
     )
