@@ -33,16 +33,23 @@ class SnapshotExportStats(BaseModel):
     note: str | None = None
 
 
-def is_public_python_module_path(path: str) -> bool:
-    """Return True if path is a public .py module (no '_' components except __init__.py)."""
+def is_package_python_path(path: str) -> bool:
+    """Return True if path is a .py file outside non-public roots (tests/docs/scripts/examples)."""
     normalized = path.strip().strip("/").replace("\\", "/")
     if not normalized.endswith(".py"):
         return False
     parts = [p for p in normalized.split("/") if p]
     if not parts:
         return False
-    if parts[0].lower() in _NON_PUBLIC_ROOTS:
+    return parts[0].lower() not in _NON_PUBLIC_ROOTS
+
+
+def is_public_python_module_path(path: str) -> bool:
+    """Return True if path is a public .py module (no '_' components except __init__.py)."""
+    if not is_package_python_path(path):
         return False
+    normalized = path.strip().strip("/").replace("\\", "/")
+    parts = [p for p in normalized.split("/") if p]
     for idx, part in enumerate(parts):
         is_last = idx == len(parts) - 1
         if is_last and part == "__init__.py":
@@ -50,6 +57,29 @@ def is_public_python_module_path(path: str) -> bool:
         if part.startswith("_"):
             return False
     return True
+
+
+def discover_public_init_paths(changed_py_paths: Sequence[str]) -> list[str]:
+    """Return public package & subpackage __init__.py paths that may re-export changed files."""
+    normalized_changed = {p.strip().strip("/").replace("\\", "/") for p in changed_py_paths}
+    inits: set[str] = set()
+    for raw in normalized_changed:
+        if not is_package_python_path(raw):
+            continue
+        parts = [p for p in raw.split("/") if p]
+        if len(parts) < 2:
+            continue
+        dir_parts = parts[:-1]
+        for idx in range(len(dir_parts)):
+            prefix = dir_parts[: idx + 1]
+            # Skip private directories and bare 'src/' layout root unless explicitly changed.
+            if any(seg.startswith("_") for seg in prefix):
+                break
+            candidate = "/".join([*prefix, "__init__.py"])
+            if prefix == ["src"] and candidate not in normalized_changed:
+                continue
+            inits.add(candidate)
+    return sorted(inits)
 
 
 def bound_file_contents(
@@ -64,7 +94,10 @@ def bound_file_contents(
     skipped = 0
     truncated = False
 
-    ordered = sorted(contents, key=lambda item: item.path)
+    ordered = sorted(
+        contents,
+        key=lambda item: (not item.path.endswith("__init__.py"), item.path),
+    )
     for item in ordered:
         if len(kept) >= resolved_caps.max_files:
             skipped += 1
@@ -104,45 +137,120 @@ async def fetch_changed_py_file_contents(
     github: GitHubClient,
     *,
     caps: SnapshotFileCaps | None = None,
+    max_reexport_depth: int = 5,
 ) -> tuple[list[SnapshotFileContent], bool, str | None]:
-    """Fetch bounded before/after contents of changed public .py files at from_tag and to_tag."""
+    """Fetch bounded before/after contents of public __init__.py, defining, and public .py files."""
+    from app.signals.symbol_map import discover_reexport_target_paths
+
     resolved_caps = caps or SnapshotFileCaps()
     state = case.sync_state
     comp = case.compare_result
     if comp is None or not (state.repo_owner and state.repo_name):
         return [], False, "Compare result or repository slug unavailable; skipped file fetch."
 
-    py_files = sorted(f.filename for f in comp.files if is_public_python_module_path(f.filename))
-    if not py_files:
+    changed_pkg_py = {
+        f.filename.strip().strip("/").replace("\\", "/")
+        for f in comp.files
+        if is_package_python_path(f.filename)
+    }
+    if not changed_pkg_py:
         return [], False, None
 
-    fetched: list[SnapshotFileContent] = []
-    used_bytes = 0
-    skipped = 0
-    truncated = False
+    changed_public_py = {p for p in changed_pkg_py if is_public_python_module_path(p)}
+    public_init_paths = discover_public_init_paths(sorted(changed_pkg_py))
 
-    for path in py_files:
-        if len(fetched) >= resolved_caps.max_files:
-            skipped += 1
-            truncated = True
-            continue
+    # Cache raw fetches so no path is fetched twice across init traversal and final selection.
+    raw_cache: dict[str, tuple[str | None, str | None, str | None, str | None]] = {}
 
+    async def _fetch_pair(path: str) -> tuple[str | None, str | None, str | None, str | None]:
+        if path in raw_cache:
+            return raw_cache[path]
         from_pair = await github.get_file_at_tag(
-            state.repo_owner,
-            state.repo_name,
+            state.repo_owner or "",
+            state.repo_name or "",
             path,
             ref=comp.base_tag,
             max_bytes=resolved_caps.max_bytes_per_file,
         )
         to_pair = await github.get_file_at_tag(
-            state.repo_owner,
-            state.repo_name,
+            state.repo_owner or "",
+            state.repo_name or "",
             path,
             ref=comp.head_tag,
             max_bytes=resolved_caps.max_bytes_per_file,
         )
         from_text, from_url = from_pair if from_pair is not None else (None, None)
         to_text, to_url = to_pair if to_pair is not None else (None, None)
+        result = (from_text, from_url, to_text, to_url)
+        raw_cache[path] = result
+        return result
+
+    existing_init_paths: set[str] = set()
+    defining_changed_paths: set[str] = set()
+    visited_inits: set[str] = set()
+    queue: list[tuple[str, int]] = [(p, 0) for p in public_init_paths]
+
+    while queue:
+        init_path, depth = queue.pop(0)
+        if init_path in visited_inits or depth > max_reexport_depth:
+            continue
+        visited_inits.add(init_path)
+
+        from_text, _, to_text, _ = await _fetch_pair(init_path)
+        if from_text is None and to_text is None:
+            continue
+
+        existing_init_paths.add(init_path)
+        from_targets = (
+            set(discover_reexport_target_paths(init_path, from_text)[0]) if from_text else set()
+        )
+        to_targets = (
+            set(discover_reexport_target_paths(init_path, to_text)[0]) if to_text else set()
+        )
+        reexport_changed_targets = from_targets ^ to_targets
+
+        for target_path in sorted(from_targets | to_targets):
+            if target_path in changed_pkg_py or target_path in reexport_changed_targets:
+                defining_changed_paths.add(target_path)
+            if (
+                target_path.endswith("/__init__.py")
+                and target_path not in visited_inits
+                and depth < max_reexport_depth
+            ):
+                sub_prefix = target_path[: -len("__init__.py")]
+                if (
+                    target_path in changed_pkg_py
+                    or target_path in reexport_changed_targets
+                    or any(p.startswith(sub_prefix) for p in changed_pkg_py)
+                ):
+                    queue.append((target_path, depth + 1))
+
+    # Prioritize: (1) __init__.py files needed for symbol maps, (2) changed defining modules,
+    # (3) remaining changed public-path .py modules.
+    ordered_paths: list[str] = []
+    seen_ordered: set[str] = set()
+    for group in (
+        sorted(existing_init_paths),
+        sorted(defining_changed_paths),
+        sorted(changed_public_py),
+    ):
+        for p in group:
+            if p not in seen_ordered:
+                seen_ordered.add(p)
+                ordered_paths.append(p)
+
+    fetched: list[SnapshotFileContent] = []
+    used_bytes = 0
+    skipped = 0
+    truncated = False
+
+    for path in ordered_paths:
+        if len(fetched) >= resolved_caps.max_files:
+            skipped += 1
+            truncated = True
+            continue
+
+        from_text, from_url, to_text, to_url = await _fetch_pair(path)
         if from_text is None and to_text is None:
             skipped += 1
             truncated = True
@@ -170,8 +278,8 @@ async def fetch_changed_py_file_contents(
     note: str | None = None
     if truncated:
         note = (
-            f"Fetched {len(fetched)} changed public .py file(s) ({used_bytes} bytes); "
-            f"skipped {skipped} file(s) due to snapshot size caps."
+            f"Fetched {len(fetched)} .py file(s) (init + changed defining/public modules, "
+            f"{used_bytes} bytes); skipped {skipped} file(s) due to snapshot size caps."
         )
     return fetched, truncated, note
 
