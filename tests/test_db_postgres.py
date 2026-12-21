@@ -29,7 +29,7 @@ from app.retrieval.vector import VectorRetriever
 
 
 def _postgres_url_or_skip() -> str:
-    url = Settings(_env_file=None).database_url
+    url = Settings().database_url
     try:
         with psycopg.connect(url, connect_timeout=2):
             return url
