@@ -7,11 +7,17 @@ from pydantic import BaseModel, Field
 
 from app.agent.evidence_store import StoredEvidence
 from app.ingestion.models import CompareResult, SnapshotFileContent
-from app.ingestion.snapshot import is_public_python_module_path
+from app.ingestion.snapshot import is_package_python_path, is_public_python_module_path
 from app.mcp_server.models import make_evidence_id, make_snippet
 from app.report.schema import Confidence, Finding, FindingCategory, Severity
 from app.retrieval.urls import normalize_url
 from app.signals.models import SignalBatch
+from app.signals.symbol_map import build_public_symbol_map, normalize_module_path
+
+OUT_OF_SCOPE_NOTE = (
+    "Out of scope for AST public API diff: class attributes, module-level constants, "
+    "type annotations, and runtime behavior changes."
+)
 
 ParamKind = Literal["posonly", "positional_or_keyword", "vararg", "kwonly", "varkw"]
 
@@ -147,6 +153,24 @@ def _extract_func_spec(
         is_async=isinstance(node, ast.AsyncFunctionDef),
         params=params,
     )
+
+
+def extract_all_module_defs(source: str) -> ModuleAPI:
+    """Parse Python source with ast and extract all top-level defs and public class methods."""
+    tree = ast.parse(source)
+    api = ModuleAPI()
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            api.functions[node.name] = _extract_func_spec(node, drop_self=False)
+        elif isinstance(node, ast.ClassDef):
+            methods: dict[str, FuncSpec] = {}
+            for item in node.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and (
+                    item.name == "__init__" or not item.name.startswith("_")
+                ):
+                    methods[item.name] = _extract_func_spec(item, drop_self=True)
+            api.classes[node.name] = ClassSpec(name=node.name, methods=methods)
+    return api
 
 
 def extract_module_api(source: str) -> ModuleAPI:
@@ -334,7 +358,47 @@ def _diff_func_signatures(
                 )
             )
 
+    # 7. Variadic *args / **kwargs removals.
+    old_has_vararg = any(p.kind == "vararg" for p in old_fn.params)
+    new_has_vararg = any(p.kind == "vararg" for p in new_fn.params)
+    if old_has_vararg and not new_has_vararg:
+        changes.append(
+            (
+                "signature_changed",
+                "high",
+                "high",
+                f"vararg_removed:{qual_symbol}",
+                f"Removed variadic positional parameter (*args) from `{qual_symbol}`.",
+            )
+        )
+
+    old_has_varkw = any(p.kind == "varkw" for p in old_fn.params)
+    new_has_varkw = any(p.kind == "varkw" for p in new_fn.params)
+    if old_has_varkw and not new_has_varkw:
+        changes.append(
+            (
+                "signature_changed",
+                "high",
+                "high",
+                f"varkw_removed:{qual_symbol}",
+                f"Removed variadic keyword parameter (**kwargs) from `{qual_symbol}`.",
+            )
+        )
+
     return changes
+
+
+def _dedupe_urls(urls: Sequence[str | None]) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for raw in urls:
+        if not raw:
+            continue
+        norm = normalize_url(raw)
+        if norm and norm not in seen:
+            seen.add(norm)
+            result.append(norm)
+    return result
 
 
 def diff_public_api(
@@ -344,94 +408,55 @@ def diff_public_api(
     compare_result: CompareResult | None = None,
     limits: APIDiffLimits | None = None,
 ) -> SignalBatch:
-    """Deterministically diff public Python APIs across changed .py files using ast."""
+    """Deterministically diff public Python APIs by public name using AST + re-export maps."""
     resolved_limits = limits or APIDiffLimits()
     compare_url = normalize_url(compare_result.url) if compare_result is not None else ""
 
+    changed_pkg_paths: set[str] | None = None
     changed_public_paths: set[str] | None = None
+    removed_file_paths: set[str] = set()
     if compare_result is not None:
-        changed_public_paths = {
-            f.filename.strip().strip("/").replace("\\", "/")
+        changed_pkg_paths = {
+            normalize_module_path(f.filename)
             for f in compare_result.files
-            if is_public_python_module_path(f.filename)
+            if is_package_python_path(f.filename)
+        }
+        changed_public_paths = {p for p in changed_pkg_paths if is_public_python_module_path(p)}
+        removed_file_paths = {
+            normalize_module_path(f.filename) for f in compare_result.files if f.status == "removed"
         }
 
-    by_path: dict[str, SnapshotFileContent] = {}
+    raw_by_path: dict[str, SnapshotFileContent] = {}
     for fc in file_contents:
-        norm_p = fc.path.strip().strip("/").replace("\\", "/")
-        if not is_public_python_module_path(norm_p):
+        norm_p = normalize_module_path(fc.path)
+        if not is_package_python_path(norm_p):
             continue
-        if changed_public_paths is not None and norm_p not in changed_public_paths:
-            continue
-        by_path[norm_p] = fc
+        raw_by_path[norm_p] = fc
 
     coverage_notes: list[str] = []
     truncated = False
     complete = True
 
-    if changed_public_paths is not None and changed_public_paths:
-        missing_paths = sorted(changed_public_paths - set(by_path))
-        if missing_paths:
-            complete = False
-            coverage_notes.append(
-                f"API diff missing file contents for {len(missing_paths)}/"
-                f"{len(changed_public_paths)} changed public .py file(s)."
-            )
-    elif not by_path and compare_result is None:
+    if not raw_by_path and compare_result is None:
         return SignalBatch(
-            coverage_notes=["API diff skipped: no compare result or changed .py file contents."],
+            coverage_notes=[
+                "API diff skipped: no compare result or changed .py file contents.",
+                OUT_OF_SCOPE_NOTE,
+            ],
             complete=False,
         )
 
-    findings: list[Finding] = []
-    evidence: list[StoredEvidence] = []
+    # Bound files under APIDiffLimits, prioritizing __init__.py so symbol maps stay intact.
+    bounded_by_path: dict[str, SnapshotFileContent] = {}
     files_processed = 0
     bytes_processed = 0
-    symbols_checked = 0
-    finding_idx = 1
+    ordered_raw_paths = sorted(
+        raw_by_path,
+        key=lambda p: (not p.endswith("__init__.py"), p),
+    )
 
-    def _add_finding(
-        *,
-        category: FindingCategory,
-        severity: Severity,
-        confidence: Confidence,
-        key: str,
-        symbol: str,
-        description: str,
-        url: str,
-    ) -> None:
-        nonlocal finding_idx
-        norm_url = normalize_url(url) or compare_url or "https://github.com"
-        ev_id = make_evidence_id(f"signal:{key}", norm_url, version_window)
-        ev = StoredEvidence(
-            evidence_id=ev_id,
-            source_group="signals",
-            source_type="signal",
-            url=norm_url,
-            title=f"AST API diff: {symbol}",
-            snippet=make_snippet(description),
-            full_text=description,
-            untrusted=False,
-            metadata={"signal_key": key},
-        )
-        evidence.append(ev)
-        findings.append(
-            Finding(
-                id=f"SIG-API-{finding_idx:03d}",
-                category=category,
-                severity=severity,
-                description=description,
-                affected_symbols=[symbol],
-                evidence=[ev.url],
-                evidence_ids=[ev.evidence_id],
-                confidence=confidence,
-                deterministic=True,
-            )
-        )
-        finding_idx += 1
-
-    for path in sorted(by_path):
-        fc = by_path[path]
+    for path in ordered_raw_paths:
+        fc = raw_by_path[path]
         if files_processed >= resolved_limits.max_files:
             truncated = True
             complete = False
@@ -465,91 +490,232 @@ def diff_public_api(
         if fc.truncated:
             truncated = True
             complete = False
+        bounded_by_path[path] = fc
 
-        # File added only in to_tag -> new symbols only, no breaking removals.
-        if fc.from_content is None:
-            continue
+    from_files: dict[str, str] = {}
+    to_files: dict[str, str] = {}
+    from_urls: dict[str, str] = {}
+    to_urls: dict[str, str] = {}
+    skipped_missing_to_paths: set[str] = set()
 
-        try:
-            old_api = extract_module_api(fc.from_content)
-        except SyntaxError:
+    for path, fc in bounded_by_path.items():
+        if fc.from_content is not None:
+            from_files[path] = fc.from_content
+        if fc.to_content is not None:
+            to_files[path] = fc.to_content
+        elif (
+            fc.from_content is not None
+            and compare_result is not None
+            and path not in removed_file_paths
+            and changed_pkg_paths is not None
+            and path in changed_pkg_paths
+        ):
+            # Modified file whose to_content was unavailable (e.g. exceeded size cap).
+            skipped_missing_to_paths.add(path)
             complete = False
-            coverage_notes.append(f"API diff skipped '{path}' (from_tag): SyntaxError.")
+            coverage_notes.append(f"API diff missing to_tag content for modified file '{path}'.")
+        if fc.from_url:
+            from_urls[path] = fc.from_url
+        if fc.to_url:
+            to_urls[path] = fc.to_url
+
+    from_map = build_public_symbol_map(from_files)
+    to_map = build_public_symbol_map(to_files)
+    to_syntax_errors = set(to_map.syntax_error_paths)
+    if from_map.syntax_error_paths or to_map.syntax_error_paths:
+        complete = False
+
+    for note in [*from_map.coverage_notes, *to_map.coverage_notes]:
+        if note not in coverage_notes:
+            coverage_notes.append(note)
+
+    if changed_public_paths is not None:
+        expected_paths = set(changed_public_paths)
+        if changed_pkg_paths is not None:
+            expected_paths |= (
+                set(from_map.referenced_paths) | set(to_map.referenced_paths)
+            ) & changed_pkg_paths
+        missing_paths = sorted(expected_paths - set(bounded_by_path))
+        if missing_paths:
+            complete = False
+            coverage_notes.append(
+                f"API diff missing file contents for {len(missing_paths)}/"
+                f"{len(expected_paths)} changed public/defining .py file(s)."
+            )
+
+    # Cache parsed definitions per (side, path) so each defining module is parsed at most once.
+    defs_cache: dict[tuple[str, str], ModuleAPI | None] = {}
+
+    def _get_defs(side: str, path: str) -> ModuleAPI | None:
+        cache_key = (side, path)
+        if cache_key in defs_cache:
+            return defs_cache[cache_key]
+        src = from_files.get(path) if side == "from" else to_files.get(path)
+        if src is None:
+            defs_cache[cache_key] = None
+            return None
+        try:
+            parsed = extract_all_module_defs(src)
+        except SyntaxError:
+            nonlocal complete
+            complete = False
+            note = f"API diff skipped '{path}' ({side}_tag): SyntaxError."
+            if note not in coverage_notes:
+                coverage_notes.append(note)
+            defs_cache[cache_key] = None
+            return None
+        defs_cache[cache_key] = parsed
+        return parsed
+
+    findings: list[Finding] = []
+    evidence: list[StoredEvidence] = []
+    symbols_checked = 0
+    finding_idx = 1
+
+    def _add_finding(
+        *,
+        category: FindingCategory,
+        severity: Severity,
+        confidence: Confidence,
+        key: str,
+        symbol: str,
+        description: str,
+        evidence_urls: Sequence[str | None],
+    ) -> None:
+        nonlocal finding_idx
+        urls = _dedupe_urls([*evidence_urls, compare_url])
+        primary_url = urls[0] if urls else "https://github.com"
+        ev_id = make_evidence_id(f"signal:{key}", primary_url, version_window)
+        ev = StoredEvidence(
+            evidence_id=ev_id,
+            source_group="signals",
+            source_type="signal",
+            url=primary_url,
+            title=f"AST API diff: {symbol}",
+            snippet=make_snippet(description),
+            full_text=description,
+            untrusted=False,
+            metadata={"signal_key": key},
+        )
+        evidence.append(ev)
+        findings.append(
+            Finding(
+                id=f"SIG-API-{finding_idx:03d}",
+                category=category,
+                severity=severity,
+                description=description,
+                affected_symbols=[symbol],
+                evidence=urls or [primary_url],
+                evidence_ids=[ev.evidence_id],
+                confidence=confidence,
+                deterministic=True,
+            )
+        )
+        finding_idx += 1
+
+    for pub_name in sorted(from_map.symbols):
+        from_sym = from_map.symbols[pub_name]
+        to_sym = to_map.symbols.get(pub_name)
+
+        # When compare_result is available, skip untouched symbols whose files did not change.
+        if changed_pkg_paths is not None and to_sym is not None:
+            touched = (
+                from_sym.export_path in changed_pkg_paths
+                or from_sym.defining_path in changed_pkg_paths
+                or to_sym.export_path in changed_pkg_paths
+                or to_sym.defining_path in changed_pkg_paths
+                or from_sym.defining_path != to_sym.defining_path
+                or from_sym.defining_symbol != to_sym.defining_symbol
+            )
+            if not touched:
+                continue
+
+        if symbols_checked >= resolved_limits.max_symbols:
+            truncated = True
+            complete = False
+            coverage_notes.append(
+                f"API diff truncated at max_symbols={resolved_limits.max_symbols}."
+            )
+            break
+        symbols_checked += 1
+
+        from_def_url = from_urls.get(from_sym.defining_path) or from_urls.get(from_sym.export_path)
+        to_def_url = (
+            (to_urls.get(to_sym.defining_path) or to_urls.get(to_sym.export_path))
+            if to_sym is not None
+            else to_urls.get(from_sym.export_path)
+        )
+        ev_urls = [from_def_url, to_def_url]
+
+        old_defs = _get_defs("from", from_sym.defining_path)
+        if old_defs is None:
             continue
 
-        if fc.to_content is None:
-            new_api = ModuleAPI()
-        else:
-            try:
-                new_api = extract_module_api(fc.to_content)
-            except SyntaxError:
-                complete = False
-                coverage_notes.append(f"API diff skipped '{path}' (to_tag): SyntaxError.")
-                continue
+        old_fn = old_defs.functions.get(from_sym.defining_symbol)
+        old_cls = old_defs.classes.get(from_sym.defining_symbol)
 
-        mod_name = _module_qualname(path)
-        ev_url = fc.to_url or fc.from_url or compare_url
-
-        # Compare module-level public functions.
-        for fn_name in sorted(old_api.functions):
-            if symbols_checked >= resolved_limits.max_symbols:
-                truncated = True
-                complete = False
-                coverage_notes.append(
-                    f"API diff truncated at max_symbols={resolved_limits.max_symbols}."
-                )
-                break
-            symbols_checked += 1
-            qual = f"{mod_name}.{fn_name}"
-            if fn_name not in new_api.functions:
-                _add_finding(
-                    category="api_removed",
-                    severity="high",
-                    confidence="high",
-                    key=f"func_removed:{qual}",
-                    symbol=qual,
-                    description=f"Removed public function `{qual}`.",
-                    url=ev_url,
-                )
-                continue
-            for cat, sev, conf, key, desc in _diff_func_signatures(
-                qual, old_api.functions[fn_name], new_api.functions[fn_name]
+        if to_sym is None:
+            if (
+                from_sym.defining_path in skipped_missing_to_paths
+                or from_sym.defining_path in to_syntax_errors
+                or from_sym.export_path in to_syntax_errors
             ):
+                continue
+            if old_fn is not None:
+                desc = f"Removed public function `{pub_name}`."
+                key = f"func_removed:{pub_name}"
+            elif old_cls is not None:
+                desc = f"Removed public class `{pub_name}`."
+                key = f"class_removed:{pub_name}"
+            else:
+                desc = f"Removed public symbol `{pub_name}` from package exports."
+                key = f"symbol_removed:{pub_name}"
+            _add_finding(
+                category="api_removed",
+                severity="high",
+                confidence="high",
+                key=key,
+                symbol=pub_name,
+                description=desc,
+                evidence_urls=ev_urls,
+            )
+            continue
+
+        # Alias target changed (e.g. `from ._a import Foo as Bar` -> `from ._a import Baz as Bar`).
+        # Note: moving the same symbol between private modules is NOT a finding.
+        if from_sym.defining_symbol != to_sym.defining_symbol:
+            _add_finding(
+                category="signature_changed",
+                severity="medium",
+                confidence="medium",
+                key=f"alias_changed:{pub_name}",
+                symbol=pub_name,
+                description=(
+                    f"Public alias `{pub_name}` changed target from "
+                    f"`{from_sym.defining_symbol}` to `{to_sym.defining_symbol}`."
+                ),
+                evidence_urls=ev_urls,
+            )
+
+        new_defs = _get_defs("to", to_sym.defining_path)
+        if new_defs is None:
+            continue
+
+        new_fn = new_defs.functions.get(to_sym.defining_symbol)
+        new_cls = new_defs.classes.get(to_sym.defining_symbol)
+
+        if old_fn is not None and new_fn is not None:
+            for cat, sev, conf, key, desc in _diff_func_signatures(pub_name, old_fn, new_fn):
                 _add_finding(
                     category=cat,
                     severity=sev,
                     confidence=conf,
                     key=key,
-                    symbol=qual,
+                    symbol=pub_name,
                     description=desc,
-                    url=ev_url,
+                    evidence_urls=ev_urls,
                 )
-
-        # Compare public classes and their public methods (+ __init__).
-        for cls_name in sorted(old_api.classes):
-            if symbols_checked >= resolved_limits.max_symbols:
-                truncated = True
-                complete = False
-                coverage_notes.append(
-                    f"API diff truncated at max_symbols={resolved_limits.max_symbols}."
-                )
-                break
-            symbols_checked += 1
-            cls_qual = f"{mod_name}.{cls_name}"
-            if cls_name not in new_api.classes:
-                _add_finding(
-                    category="api_removed",
-                    severity="high",
-                    confidence="high",
-                    key=f"class_removed:{cls_qual}",
-                    symbol=cls_qual,
-                    description=f"Removed public class `{cls_qual}`.",
-                    url=ev_url,
-                )
-                continue
-
-            old_cls = old_api.classes[cls_name]
-            new_cls = new_api.classes[cls_name]
+        elif old_cls is not None and new_cls is not None:
             for meth_name in sorted(old_cls.methods):
                 if symbols_checked >= resolved_limits.max_symbols:
                     truncated = True
@@ -559,7 +725,7 @@ def diff_public_api(
                     )
                     break
                 symbols_checked += 1
-                meth_qual = f"{cls_qual}.{meth_name}"
+                meth_qual = f"{pub_name}.{meth_name}"
                 if meth_name not in new_cls.methods:
                     _add_finding(
                         category="api_removed",
@@ -568,7 +734,7 @@ def diff_public_api(
                         key=f"method_removed:{meth_qual}",
                         symbol=meth_qual,
                         description=f"Removed public method `{meth_qual}`.",
-                        url=ev_url,
+                        evidence_urls=ev_urls,
                     )
                     continue
                 for cat, sev, conf, key, desc in _diff_func_signatures(
@@ -581,8 +747,22 @@ def diff_public_api(
                         key=key,
                         symbol=meth_qual,
                         description=desc,
-                        url=ev_url,
+                        evidence_urls=ev_urls,
                     )
+        elif (old_fn is not None and new_cls is not None) or (
+            old_cls is not None and new_fn is not None
+        ):
+            _add_finding(
+                category="signature_changed",
+                severity="high",
+                confidence="high",
+                key=f"kind_changed:{pub_name}",
+                symbol=pub_name,
+                description=f"Public symbol `{pub_name}` changed between function and class.",
+                evidence_urls=ev_urls,
+            )
+
+    coverage_notes.append(OUT_OF_SCOPE_NOTE)
 
     return SignalBatch(
         findings=findings,

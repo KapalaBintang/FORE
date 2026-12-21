@@ -24,6 +24,7 @@ class PublicSymbolMap(BaseModel):
     symbols: dict[str, ExportedSymbol] = Field(default_factory=dict)
     referenced_paths: list[str] = Field(default_factory=list)
     unresolved: list[str] = Field(default_factory=list)
+    syntax_error_paths: list[str] = Field(default_factory=list)
     coverage_notes: list[str] = Field(default_factory=list)
 
 
@@ -252,12 +253,14 @@ def build_public_symbol_map(
     """Build a public_name -> ExportedSymbol map across __init__.py and public modules."""
     normalized_files = {normalize_module_path(p): src for p, src in files_by_path.items()}
     parsed: dict[str, _ModuleExportInfo] = {}
+    syntax_error_paths: list[str] = []
     coverage_notes: list[str] = []
 
     for path in sorted(normalized_files):
         try:
             parsed[path] = _parse_module_exports(path, normalized_files[path])
         except SyntaxError:
+            syntax_error_paths.append(path)
             coverage_notes.append(f"Symbol map skipped '{path}': SyntaxError.")
 
     symbols: dict[str, ExportedSymbol] = {}
@@ -381,5 +384,6 @@ def build_public_symbol_map(
         symbols=symbols,
         referenced_paths=sorted(referenced_paths),
         unresolved=unresolved,
+        syntax_error_paths=syntax_error_paths,
         coverage_notes=coverage_notes,
     )
