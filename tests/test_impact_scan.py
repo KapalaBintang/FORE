@@ -40,7 +40,6 @@ from app.ingestion.snapshot import export_snapshot_with_stats
 from app.llm.base import ChatMessage, LLMResponse, LLMUsage, normalize_messages
 from app.mcp_server.data_source import EvidenceDataSource
 from app.mcp_server.server import MCPServerContext
-from app.memory.store import InMemoryMemoryStore
 from app.report.render import render_report_markdown
 from app.report.schema import Finding
 
@@ -767,7 +766,6 @@ async def test_privacy_sentinel_never_leaks_to_llm_cache_checkpoint_trace_logs_d
     cache_store = InMemoryLLMStore()
     fake_llm = _RecordingFakeLLM(cache_store)
     saver = MemorySaver()
-    mem_store = InMemoryMemoryStore()
     ds = EvidenceDataSource(mode="snapshot", snapshot_dir=snap_dir)
     gateway = InProcessToolGateway(MCPServerContext(data_source=ds))
 
@@ -803,17 +801,222 @@ async def test_privacy_sentinel_never_leaks_to_llm_cache_checkpoint_trace_logs_d
     assert hit.symbol == "httpx.Client.__init__"
     assert "proxies" in hit.reason
 
-    # Verify the sentinel NEVER appears in ANY output or store.
+    # Verify the sentinel NEVER appears in ANY output or store actually used by this run.
     assert sentinel not in json.dumps(fake_llm.received_messages)
     assert sentinel not in repr(cache_store.cache)
     checkpoint_tuple = saver.get_tuple({"configurable": {"thread_id": "privacy-thread-1"}})
+    assert checkpoint_tuple is not None
     assert sentinel not in repr(checkpoint_tuple)
     assert sentinel not in json.dumps(report.run_trace)
     assert sentinel not in caplog.text
     assert sentinel not in report_json
     assert sentinel not in report_md
-    assert sentinel not in repr(mem_store._repo_cache)
-    assert sentinel not in repr(mem_store._sessions)
     # Also verify no user code lines leaked into the report.
     assert "internal-proxy" not in report_json
     assert "call_internal" not in report_json
+
+
+def test_cli_check_scan_privacy_end_to_end(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from contextlib import asynccontextmanager
+
+    from typer.testing import CliRunner
+
+    import app.cli as cli_mod
+
+    sentinel = "SENTINEL_CLI_CHECK_PRIVATE_4d2e9f"
+
+    # 1. Frozen v2 snapshot with deterministic Client.proxies removal.
+    store = InMemoryIngestionStore()
+    now = datetime(2026, 3, 1, tzinfo=UTC)
+    window = "0.27.0..0.28.0"
+    store.upsert_package(
+        "httpx",
+        RepoRef(
+            owner="encode",
+            name="httpx",
+            source="project_urls",
+            url="https://github.com/encode/httpx",
+        ),
+    )
+    store.upsert_version(
+        PackageVersion(
+            package="httpx",
+            version="0.27.0",
+            requires_python=">=3.8",
+            pypi_url="https://pypi.org/project/httpx/0.27.0/",
+        ),
+        window,
+    )
+    store.upsert_version(
+        PackageVersion(
+            package="httpx",
+            version="0.28.0",
+            requires_python=">=3.8",
+            pypi_url="https://pypi.org/project/httpx/0.28.0/",
+        ),
+        window,
+    )
+    store.upsert_releases(
+        [
+            Release(
+                package="httpx",
+                version_window=window,
+                tag_name="0.28.0",
+                body="Removed proxies.",
+                url="https://github.com/encode/httpx/releases/tag/0.28.0",
+            )
+        ]
+    )
+    store.upsert_changelog_sections(
+        [
+            ChangelogSection(
+                package="httpx",
+                version_window=window,
+                source_path="CHANGELOG.md",
+                heading="0.28.0",
+                version="0.28.0",
+                body="Removed proxies.",
+                url="https://github.com/encode/httpx/blob/0.28.0/CHANGELOG.md",
+            )
+        ]
+    )
+    store.upsert_compare_result(
+        CompareResult(
+            package="httpx",
+            version_window=window,
+            base_tag="0.27.0",
+            head_tag="0.28.0",
+            url="https://github.com/encode/httpx/compare/0.27.0...0.28.0",
+            files=[
+                ChangedFile(filename="httpx/__init__.py", status="modified"),
+                ChangedFile(filename="httpx/_client.py", status="modified"),
+            ],
+        )
+    )
+    store.upsert_sync_state(
+        SyncState(
+            package="httpx",
+            from_version="0.27.0",
+            to_version="0.28.0",
+            version_window=window,
+            repo_owner="encode",
+            repo_name="httpx",
+            from_tag="0.27.0",
+            to_tag="0.28.0",
+            from_tag_confidence="high",
+            to_tag_confidence="high",
+            status="complete",
+            synced_at=now,
+        )
+    )
+    snap_dir = tmp_path / "cli_snap"
+    export_snapshot_with_stats(
+        store,
+        "httpx",
+        "0.27.0",
+        "0.28.0",
+        snap_dir,
+        file_contents=[
+            SnapshotFileContent(
+                path="httpx/__init__.py",
+                from_ref="0.27.0",
+                to_ref="0.28.0",
+                from_content='from ._client import Client\n__all__ = ["Client"]\n',
+                to_content='from ._client import Client\n__all__ = ["Client"]\n',
+            ),
+            SnapshotFileContent(
+                path="httpx/_client.py",
+                from_ref="0.27.0",
+                to_ref="0.28.0",
+                from_content="class Client:\n    def __init__(self, proxies=None): ...\n",
+                to_content="class Client:\n    def __init__(self): ...\n",
+            ),
+        ],
+    )
+
+    # 2. Local --scan directory with sentinel in comments, strings, identifiers, and broken file.
+    user_proj = tmp_path / "my_service"
+    (user_proj / "pkg").mkdir(parents=True)
+    (user_proj / "requirements.txt").write_text("httpx==0.27.0\n", encoding="utf-8")
+    (user_proj / "pkg" / "api.py").write_text(
+        f"# {sentinel}\n"
+        "from httpx import Client\n"
+        f"{sentinel} = 'http://corp-proxy.internal'\n"
+        f"Client(proxies={sentinel})\n",
+        encoding="utf-8",
+    )
+    (user_proj / "pkg" / "broken.py").write_text(
+        f"def {sentinel}(:\n    pass\n",
+        encoding="utf-8",
+    )
+
+    # 3. Wire fake components into CLI check path (only stores actually touched by CLI).
+    cache_store = InMemoryLLMStore()
+    fake_llm = _RecordingFakeLLM(cache_store)
+    saver = MemorySaver()
+    out_json = tmp_path / "out_report.json"
+
+    @asynccontextmanager
+    async def _fake_checkpointer(*args: Any, **kwargs: Any) -> Any:
+        yield saver
+
+    def _forbid_github_client(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("Local --scan must not instantiate GitHubClient")
+
+    monkeypatch.setattr(cli_mod, "get_settings", lambda: Settings(_env_file=None))
+    monkeypatch.setattr(cli_mod, "run_migrations", lambda _url: [])
+    monkeypatch.setattr(cli_mod, "PostgresLLMStore", lambda _url: cache_store)
+    monkeypatch.setattr(cli_mod.OpenRouterClient, "from_settings", lambda _s, store=None: fake_llm)
+    monkeypatch.setattr(cli_mod, "open_checkpointer", _fake_checkpointer)
+    monkeypatch.setattr(cli_mod, "GitHubClient", _forbid_github_client)
+
+    runner = CliRunner()
+    with caplog.at_level(logging.DEBUG):
+        res = runner.invoke(
+            cli_mod.app,
+            [
+                "check",
+                "httpx",
+                "--from",
+                "0.27.0",
+                "--to",
+                "0.28.0",
+                "--data-source",
+                "snapshot",
+                "--snapshot-dir",
+                str(snap_dir),
+                "--scan",
+                str(user_proj),
+                "--thread-id",
+                "cli-privacy-thread",
+                "--out",
+                str(out_json),
+            ],
+        )
+
+    assert res.exit_code == 0, f"stdout={res.stdout!r}\nstderr={res.stderr!r}"
+    assert out_json.is_file()
+    written_json = out_json.read_text(encoding="utf-8")
+    parsed_report = json.loads(written_json)
+
+    # Impact scan genuinely ran and detected the proxies call + incomplete syntax-error file.
+    assert len(parsed_report["impact"]["affects_project"]) == 1
+    assert parsed_report["impact"]["affects_project"][0]["file_path"] == "pkg/api.py"
+    assert parsed_report["impact"]["coverage"]["incomplete"] is True
+
+    # Sentinel must be absent from stdout, stderr, logs, JSON, LLM messages, cache, checkpoints.
+    assert sentinel not in res.stdout
+    assert sentinel not in (res.stderr or "")
+    assert sentinel not in caplog.text
+    assert sentinel not in written_json
+    assert sentinel not in json.dumps(fake_llm.received_messages)
+    assert sentinel not in repr(cache_store.cache)
+    cp = saver.get_tuple({"configurable": {"thread_id": "cli-privacy-thread"}})
+    assert cp is not None
+    assert sentinel not in repr(cp)
+    assert "corp-proxy.internal" not in written_json
+    assert "corp-proxy.internal" not in res.stdout

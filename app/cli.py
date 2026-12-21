@@ -20,7 +20,7 @@ from app.db.llm_store import PostgresLLMStore
 from app.db.migrations import run_migrations
 from app.db.repository import PostgresIngestionStore
 from app.impact.models import ImpactScanError
-from app.impact.scan import scan_impact
+from app.impact.scan import is_remote_scan_target, scan_impact
 from app.ingestion.exceptions import IngestionError
 from app.ingestion.github_client import GitHubClient
 from app.ingestion.models import IngestedCase, SnapshotFileContent
@@ -519,14 +519,24 @@ def _execute_check(
             # Deterministic impact scan runs strictly AFTER findings exist so user source
             # never enters AgentState, checkpoints, LLM prompts, cache, or run_trace.
             if scan is not None:
-                token = settings.github_token.get_secret_value() if settings.github_token else None
-                async with GitHubClient(token=token) as github:
+                if is_remote_scan_target(scan):
+                    token = (
+                        settings.github_token.get_secret_value() if settings.github_token else None
+                    )
+                    async with GitHubClient(token=token) as github:
+                        report.impact = await scan_impact(
+                            scan,
+                            package=package,
+                            to_version=to_version,
+                            findings=report.findings,
+                            github=github,
+                        )
+                else:
                     report.impact = await scan_impact(
                         scan,
                         package=package,
                         to_version=to_version,
                         findings=report.findings,
-                        github=github,
                     )
             return report
 

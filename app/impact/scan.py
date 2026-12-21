@@ -83,9 +83,13 @@ def _is_requirements_filename(rel_posix: str) -> bool:
     return name.startswith("requirements") and name.endswith(".txt")
 
 
-def _is_remote_target(raw: str) -> bool:
+def is_remote_scan_target(raw: str) -> bool:
     cleaned = raw.strip()
     return bool(_REMOTE_SCHEME_RE.match(cleaned)) or cleaned.startswith("git@")
+
+
+def _is_remote_target(raw: str) -> bool:
+    return is_remote_scan_target(raw)
 
 
 def _validate_local_target(raw: str | Path) -> Path:
