@@ -1,8 +1,13 @@
 import re
+from datetime import datetime
+from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 
 from app.ingestion.exceptions import RepoResolutionError
 from app.ingestion.models import PackageVersion, RepoRef
+
+if TYPE_CHECKING:
+    from app.memory.store import MemoryStore
 
 _GITHUB_HOSTS = {"github.com", "www.github.com"}
 _RESERVED_OWNERS = {
@@ -150,3 +155,42 @@ def resolve_github_repo(
         f"Could not resolve a GitHub repository for {package_version.package!r}. "
         "Pass --repo owner/name to specify it manually."
     )
+
+
+def resolve_github_repo_cached(
+    package_version: PackageVersion,
+    *,
+    cache: "MemoryStore | None" = None,
+    repo_override: str | None = None,
+    ttl_days: int = 30,
+    now: datetime | None = None,
+) -> RepoRef:
+    """Resolve a GitHub repo using the package-to-repo cache with expiry re-verification."""
+    if repo_override is not None:
+        return resolve_github_repo(package_version, repo_override=repo_override)
+
+    if cache is not None:
+        cached = cache.get_repo_cache(package_version.package, now=now)
+        if cached is not None:
+            return RepoRef(
+                owner=cached.repo_owner,
+                name=cached.repo_name,
+                source="cache",
+                url=cached.repo_url,
+            )
+
+    verified = resolve_github_repo(package_version)
+    if cache is not None and verified.source in ("project_urls", "home_page"):
+        from app.memory.policy import make_repo_cache_entry
+
+        entry = make_repo_cache_entry(
+            package=package_version.package,
+            repo_owner=verified.owner,
+            repo_name=verified.name,
+            source=verified.source,
+            ttl_days=ttl_days,
+            now=now,
+        )
+        cache.put_repo_cache(entry)
+
+    return verified

@@ -26,4 +26,5 @@ evals/results/
 docs/*
 !docs/mcp-tools.md
 !docs/agent-graph.md
+!docs/memory.md
 /prompts/

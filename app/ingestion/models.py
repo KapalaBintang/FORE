@@ -20,7 +20,7 @@ class PackageVersion(BaseModel):
 class RepoRef(BaseModel):
     owner: str
     name: str
-    source: Literal["override", "project_urls", "home_page"]
+    source: Literal["override", "project_urls", "home_page", "cache"]
     url: str
 
     @property
