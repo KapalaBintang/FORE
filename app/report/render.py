@@ -72,6 +72,54 @@ def render_report_markdown(report: UpgradeReport) -> str:
         for item in report.not_found:
             lines.append(f"- {item}")
 
+    if report.impact is not None:
+        imp = report.impact
+        lines.extend(["", "## Project impact", f"- **Target:** `{imp.target}`"])
+        if imp.dependency is not None:
+            dep = imp.dependency
+            if dep.direct:
+                spec_part = f" (`{dep.specifier}`)" if dep.specifier else ""
+                pin_part = f", pinned `{dep.pinned_version}`" if dep.pinned_version else ""
+                src_part = f" in `{dep.source_file}`" if dep.source_file else ""
+                lines.append(
+                    f"- **Dependency:** direct dependency `{dep.package}`{spec_part}"
+                    f"{pin_part}{src_part}"
+                )
+                if dep.range_warning:
+                    lines.append(f"- **Range warning:** {dep.range_warning}")
+            else:
+                src_part = f" in `{dep.source_file}`" if dep.source_file else ""
+                lines.append(
+                    f"- **Dependency:** `{dep.package}` not listed as a direct dependency{src_part}"
+                )
+
+        lines.extend(["", "### Affects your project"])
+        if not imp.affects_project:
+            lines.append("- No static usages of affected symbols were found.")
+        else:
+            for hit in imp.affects_project:
+                lines.append(
+                    f"- `{hit.finding_id}` — `{hit.file_path}:{hit.line}` "
+                    f"(`{hit.symbol}`): {hit.reason}"
+                )
+
+        lines.extend(["", "### Found in the release, no usage found"])
+        if not imp.no_usage_found:
+            lines.append("- None.")
+        else:
+            lines.append("- " + ", ".join(f"`{fid}`" for fid in imp.no_usage_found))
+
+        cov = imp.coverage
+        cap_text = f"yes ({cov.cap_reason})" if cov.capped else "no"
+        lines.extend(
+            [
+                "",
+                f"- **Scan coverage:** {cov.files_scanned} file(s) scanned, "
+                f"{cov.files_skipped} skipped, capped: {cap_text}.",
+                f"- **Limits:** {imp.limits_note}",
+            ]
+        )
+
     lines.extend(
         [
             "",

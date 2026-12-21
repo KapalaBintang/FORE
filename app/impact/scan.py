@@ -4,6 +4,7 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from packaging.requirements import Requirement
 
@@ -23,7 +24,9 @@ from app.impact.requirements import (
 )
 from app.ingestion.github_client import GitHubClient
 from app.ingestion.repo_resolver import parse_github_repo_url
-from app.report.schema import Finding
+
+if TYPE_CHECKING:
+    from app.report.schema import Finding
 
 SKIPPED_DIRS: frozenset[str] = frozenset(
     {
@@ -98,7 +101,7 @@ def _validate_local_target(raw: str | Path) -> Path:
     return path
 
 
-def _extract_finding_targets(findings: Sequence[Finding]) -> list[_FindingTarget]:
+def _extract_finding_targets(findings: "Sequence[Finding]") -> list[_FindingTarget]:
     targets: list[_FindingTarget] = []
     for finding in findings:
         symbols = [s.strip() for s in finding.affected_symbols if s.strip()]
@@ -361,7 +364,7 @@ def _finalize_impact_result(
     target_label: str,
     dependency: DependencyMatch | None,
     hits: list[ImpactHit],
-    findings: Sequence[Finding],
+    findings: "Sequence[Finding]",
     coverage: ImpactScanCoverage,
 ) -> ImpactResult:
     ordered_hits = sorted(
@@ -385,7 +388,7 @@ def scan_local_project(
     *,
     package: str,
     to_version: str,
-    findings: Sequence[Finding],
+    findings: "Sequence[Finding]",
     requirements_path: str | Path | None = None,
     limits: ImpactScanLimits | None = None,
 ) -> ImpactResult:
@@ -556,7 +559,7 @@ async def scan_github_repo(
     *,
     package: str,
     to_version: str,
-    findings: Sequence[Finding],
+    findings: "Sequence[Finding]",
     github: GitHubClient,
     limits: ImpactScanLimits | None = None,
 ) -> ImpactResult:
@@ -687,7 +690,7 @@ async def scan_impact(
     *,
     package: str,
     to_version: str,
-    findings: Sequence[Finding],
+    findings: "Sequence[Finding]",
     requirements_path: str | Path | None = None,
     github: GitHubClient | None = None,
     limits: ImpactScanLimits | None = None,

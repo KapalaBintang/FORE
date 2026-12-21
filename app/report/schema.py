@@ -3,6 +3,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from app.impact.models import ImpactResult
 from app.ingestion.models import IngestedCase
 
 Verdict = Literal["low", "medium", "high", "unknown"]
@@ -75,6 +76,7 @@ class UpgradeReport(BaseModel):
     recommended_steps: list[str] = Field(default_factory=list)
     coverage: Coverage
     not_found: list[str] = Field(default_factory=list)
+    impact: ImpactResult | None = None
     run_trace: dict[str, Any] | None = None
 
 
