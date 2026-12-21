@@ -1,7 +1,7 @@
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from app.config import Settings
 from app.db.chunk_store import ChunkStore, PostgresChunkStore
@@ -29,9 +29,10 @@ from app.retrieval.keyword import KeywordRetriever
 from app.retrieval.models import RetrievedChunk
 from app.retrieval.reranker import CrossEncoderReranker, Reranker, RerankingRetriever
 from app.retrieval.vector import Retriever, VectorRetriever
-from app.signals.api_diff import APIDiffLimits, diff_public_api
-from app.signals.metadata_diff import diff_package_metadata
 from app.signals.models import SignalBatch
+
+if TYPE_CHECKING:
+    from app.signals.api_diff import APIDiffLimits
 
 DataSourceMode = Literal["db", "snapshot", "live"]
 RetrievalMode = Literal["vector", "keyword", "hybrid"]
@@ -97,6 +98,7 @@ class EvidenceDataSource:
         pypi_client_factory: Callable[[], PyPIClient] | None = None,
         github_client_factory: Callable[[], GitHubClient] | None = None,
         live_limits: SyncLimits | None = None,
+        python_versions: Sequence[str] | None = None,
     ) -> None:
         self.mode: DataSourceMode = mode
         self.allow_live_fallback = allow_live_fallback
@@ -118,6 +120,7 @@ class EvidenceDataSource:
             lambda: GitHubClient(token=self._github_token)
         )
         self._live_limits = live_limits or SyncLimits(max_commits=100, max_prs=100, max_issues=100)
+        self._python_versions = tuple(python_versions) if python_versions else None
         self._snapshot_cache: dict[tuple[str, str], IngestedCase] | None = None
         self._live_case_cache: dict[tuple[str, str, str | None], IngestedCase] = {}
         self._built_retriever: Retriever | None = None
@@ -152,6 +155,7 @@ class EvidenceDataSource:
             reranker_enabled=settings.mcp_reranker_enabled,
             reranker_model=settings.mcp_reranker_model,
             reranker_top_n=settings.mcp_reranker_top_n,
+            python_versions=settings.python_versions,
         )
 
     def _load_snapshot_case(self, package: str, version_window: str) -> IngestedCase | None:
@@ -569,8 +573,11 @@ class EvidenceDataSource:
         include_metadata: bool = True,
         include_api_diff: bool = True,
         repo_override: str | None = None,
-        limits: APIDiffLimits | None = None,
+        limits: "APIDiffLimits | None" = None,
     ) -> UpgradeSignalsData:
+        from app.signals.api_diff import APIDiffLimits, diff_public_api
+        from app.signals.metadata_diff import diff_package_metadata
+
         case, used = await self.get_case(
             package,
             from_version,
@@ -585,6 +592,7 @@ class EvidenceDataSource:
                 by_ver.get(case.sync_state.from_version),
                 by_ver.get(case.sync_state.to_version),
                 version_window=window,
+                python_versions=self._python_versions,
             )
             if include_metadata
             else SignalBatch(complete=True)

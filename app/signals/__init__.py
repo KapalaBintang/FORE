@@ -1,12 +1,15 @@
-from app.signals.api_diff import APIDiffLimits, diff_public_api, extract_module_api
-from app.signals.metadata_diff import DEFAULT_PYTHON_VERSIONS, diff_package_metadata
 from app.signals.models import SignalBatch
+from app.signals.symbol_map import (
+    ExportedSymbol,
+    PublicSymbolMap,
+    build_public_symbol_map,
+    discover_reexport_target_paths,
+)
 
 __all__ = [
-    "APIDiffLimits",
-    "DEFAULT_PYTHON_VERSIONS",
+    "ExportedSymbol",
+    "PublicSymbolMap",
     "SignalBatch",
-    "diff_package_metadata",
-    "diff_public_api",
-    "extract_module_api",
+    "build_public_symbol_map",
+    "discover_reexport_target_paths",
 ]

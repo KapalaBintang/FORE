@@ -35,6 +35,19 @@ class Settings(BaseSettings):
     mcp_reranker_top_n: int = Field(default=20, ge=1)
     mcp_max_response_tokens: int = Field(default=2500, ge=200)
     signals_enabled: bool = True
+    python_versions: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: [
+            "3.7",
+            "3.8",
+            "3.9",
+            "3.10",
+            "3.11",
+            "3.12",
+            "3.13",
+            "3.14",
+            "3.15",
+        ]
+    )
     langfuse_host: str | None = None
     langfuse_public_key: str | None = None
     langfuse_secret_key: SecretStr | None = None
@@ -56,7 +69,7 @@ class Settings(BaseSettings):
             return stripped or None
         return value
 
-    @field_validator("openrouter_fallback_models", mode="before")
+    @field_validator("openrouter_fallback_models", "python_versions", mode="before")
     @classmethod
     def _parse_fallback_models(cls, value: object) -> object:
         if value is None:

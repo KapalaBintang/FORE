@@ -47,6 +47,8 @@ def test_defaults_without_env_file(monkeypatch: pytest.MonkeyPatch) -> None:
     assert settings.mcp_index_name == "default"
     assert settings.mcp_max_response_tokens == 2500
     assert settings.signals_enabled is True
+    assert "3.14" in settings.python_versions
+    assert "3.15" in settings.python_versions
     assert settings.langfuse_host is None
     assert settings.langfuse_public_key is None
     assert settings.langfuse_secret_key is None

@@ -20,6 +20,8 @@ DEFAULT_PYTHON_VERSIONS: tuple[str, ...] = (
     "3.11",
     "3.12",
     "3.13",
+    "3.14",
+    "3.15",
 )
 
 # Sample versions used to classify whether a dependency bound tightened or loosened.
@@ -128,9 +130,12 @@ def diff_package_metadata(
     to_meta: PackageVersion | None,
     *,
     version_window: str,
-    python_versions: Sequence[str] = DEFAULT_PYTHON_VERSIONS,
+    python_versions: Sequence[str] | None = None,
 ) -> SignalBatch:
     """Deterministically diff requires_python and requires_dist between two PyPI versions."""
+    resolved_python_versions = (
+        tuple(python_versions) if python_versions else DEFAULT_PYTHON_VERSIONS
+    )
     if from_meta is None or to_meta is None:
         return SignalBatch(
             coverage_notes=[
@@ -152,8 +157,12 @@ def diff_package_metadata(
         try:
             old_py_spec = SpecifierSet(old_py_raw) if old_py_raw else SpecifierSet()
             new_py_spec = SpecifierSet(new_py_raw) if new_py_raw else SpecifierSet()
-            dropped = [v for v in python_versions if (v in old_py_spec) and (v not in new_py_spec)]
-            added = [v for v in python_versions if (v not in old_py_spec) and (v in new_py_spec)]
+            dropped = [
+                v for v in resolved_python_versions if (v in old_py_spec) and (v not in new_py_spec)
+            ]
+            added = [
+                v for v in resolved_python_versions if (v not in old_py_spec) and (v in new_py_spec)
+            ]
             if dropped:
                 desc = (
                     f"Dropped Python support for {', '.join(dropped)} "
