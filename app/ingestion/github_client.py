@@ -483,3 +483,30 @@ class GitHubClient:
             data.get("html_url") or f"https://github.com/{owner}/{repo}/blob/{ref}/{path}"
         )
         return decoded, html_url
+
+    async def get_default_branch(self, owner: str, repo: str) -> str:
+        endpoint = f"/repos/{quote(owner, safe='')}/{quote(repo, safe='')}"
+        response = await self._request(endpoint, use_etag=False)
+        data = response.json()
+        if not isinstance(data, dict) or not data.get("default_branch"):
+            raise GitHubAPIError(f"Could not determine default branch for {owner}/{repo}")
+        return str(data["default_branch"])
+
+    async def get_repo_tree(
+        self,
+        owner: str,
+        repo: str,
+        *,
+        ref: str,
+        max_entries: int = 2000,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        endpoint = (
+            f"/repos/{quote(owner, safe='')}/{quote(repo, safe='')}/git/trees/{quote(ref, safe='')}"
+        )
+        response = await self._request(endpoint, params={"recursive": "1"}, use_etag=False)
+        data = response.json()
+        if not isinstance(data, dict) or not isinstance(data.get("tree"), list):
+            return [], False
+        tree_entries = [entry for entry in data["tree"] if isinstance(entry, dict)]
+        truncated = bool(data.get("truncated")) or len(tree_entries) > max_entries
+        return tree_entries[:max_entries], truncated
