@@ -207,10 +207,9 @@ async def fetch_changed_py_file_contents(
         to_targets = (
             set(discover_reexport_target_paths(init_path, to_text)[0]) if to_text else set()
         )
-        reexport_changed_targets = from_targets ^ to_targets
 
         for target_path in sorted(from_targets | to_targets):
-            if target_path in changed_pkg_py or target_path in reexport_changed_targets:
+            if target_path in changed_pkg_py:
                 defining_changed_paths.add(target_path)
             if (
                 target_path.endswith("/__init__.py")
@@ -218,10 +217,8 @@ async def fetch_changed_py_file_contents(
                 and depth < max_reexport_depth
             ):
                 sub_prefix = target_path[: -len("__init__.py")]
-                if (
-                    target_path in changed_pkg_py
-                    or target_path in reexport_changed_targets
-                    or any(p.startswith(sub_prefix) for p in changed_pkg_py)
+                if target_path in changed_pkg_py or any(
+                    p.startswith(sub_prefix) for p in changed_pkg_py
                 ):
                     queue.append((target_path, depth + 1))
 
