@@ -109,7 +109,7 @@ def _make_signal_record(
     description: str,
 ) -> StoredEvidence:
     norm_url = normalize_url(url)
-    ev_id = make_evidence_id("signal", f"{norm_url}|{key}", version_window)
+    ev_id = make_evidence_id(f"signal:{key}", norm_url, version_window)
     return StoredEvidence(
         evidence_id=ev_id,
         source_group="signals",
