@@ -65,6 +65,12 @@ def render_report_markdown(report: UpgradeReport) -> str:
                     or "Affected symbol was not found in the from/to public API AST."
                 )
                 lines.append(f"  - Grounding (`symbol_not_found`): {note}")
+            elif finding.grounding == "cannot_check":
+                note = (
+                    finding.grounding_note
+                    or "Symbol could not be checked (defining module absent from snapshot)."
+                )
+                lines.append(f"  - Grounding (`cannot_check`): {note}")
 
     if report.large_file_changes:
         lines.extend(["", "## Files with large changes (no specific change identified)"])

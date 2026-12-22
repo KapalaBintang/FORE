@@ -41,7 +41,7 @@ from app.agent.trace import NodeStreamEvent, build_run_trace, wrap_traced_node
 from app.agent.verify import make_verify_node
 from app.llm.base import LLMClient
 from app.report.schema import SignalsStatus, VerificationStatus, compute_finding_counts
-from app.signals.api_diff import ground_llm_findings
+from app.signals.api_diff import ground_llm_findings, ground_recommended_steps
 
 _SUPPORTED_FINDING_RE = re.compile(r"\bsupported\s+finding\(s\)", re.IGNORECASE)
 _SUPPORTED_BREAKING_RE = re.compile(r"\bsupported\s+breaking\s+findings\b", re.IGNORECASE)
@@ -202,10 +202,23 @@ def make_finalize_node(clock_fn: ClockFn = time.monotonic) -> NodeFn:
         else:
             signals_status = "ok"
 
+        public_syms = state.get("public_api_symbols", [])
+        public_params = state.get("public_api_params", {})
+        uncaptured_syms = state.get("uncaptured_api_symbols", [])
+
         grounded_findings = ground_llm_findings(
             report.findings,
             package=state["package"],
-            public_symbols=state.get("public_api_symbols", []),
+            public_symbols=public_syms,
+            symbol_params=public_params,
+            uncaptured_symbols=uncaptured_syms,
+        )
+        grounded_steps, step_grounding = ground_recommended_steps(
+            report.recommended_steps,
+            package=state["package"],
+            public_symbols=public_syms,
+            symbol_params=public_params,
+            uncaptured_symbols=uncaptured_syms,
         )
         tagged_findings = [
             f.model_copy(
@@ -233,6 +246,8 @@ def make_finalize_node(clock_fn: ClockFn = time.monotonic) -> NodeFn:
                 "signals_unavailable_reason": signals_unavailable_reason,
                 "findings": ordered_findings,
                 "finding_counts": compute_finding_counts(ordered_findings),
+                "recommended_steps": grounded_steps,
+                "step_grounding": step_grounding,
                 "run_trace": trace.model_dump(mode="json"),
             }
         )

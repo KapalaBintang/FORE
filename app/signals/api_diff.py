@@ -1,5 +1,6 @@
 import ast
-from collections.abc import Sequence
+import re
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -10,7 +11,14 @@ from app.agent.evidence_store import StoredEvidence
 from app.ingestion.models import CompareResult, SnapshotFileContent
 from app.ingestion.snapshot import is_package_python_path, is_public_python_module_path
 from app.mcp_server.models import make_evidence_id, make_snippet
-from app.report.schema import Confidence, Finding, FindingCategory, Severity
+from app.report.schema import (
+    Confidence,
+    Finding,
+    FindingCategory,
+    GroundingStatus,
+    Severity,
+    StepGrounding,
+)
 from app.retrieval.urls import normalize_url
 from app.signals.models import SignalBatch
 from app.signals.symbol_map import build_public_symbol_map, normalize_module_path
@@ -849,22 +857,37 @@ def diff_public_api(
             exact_evidence_urls=per_symbol_urls,
         )
 
-    # Collect all public API names from both from_tag and to_tag for deterministic grounding.
-    known_public_symbols: set[str] = (
-        set(from_map.symbols)
-        | set(to_map.symbols)
-        | set(from_map.unresolved_names)
-        | set(to_map.unresolved_names)
-    )
+    # Collect all public API names, parameter lists, and uncaptured exports for grounding.
+    known_public_symbols: set[str] = set()
+    uncaptured_symbols: set[str] = set(from_map.unresolved_names) | set(to_map.unresolved_names)
+    symbol_params_sets: dict[str, set[str]] = {}
+
     for side, sym_map in (("from", from_map), ("to", to_map)):
         for pub_name, sym_info in sym_map.symbols.items():
             defs = _get_defs(side, sym_info.defining_path)
             if defs is None:
+                uncaptured_symbols.add(pub_name)
                 continue
+            known_public_symbols.add(pub_name)
+            fn_spec = defs.functions.get(sym_info.defining_symbol)
+            if fn_spec is not None:
+                symbol_params_sets.setdefault(pub_name, set()).update(
+                    p.name for p in fn_spec.params if p.name
+                )
             cls_spec = defs.classes.get(sym_info.defining_symbol)
             if cls_spec is not None:
-                for meth_name in cls_spec.methods:
-                    known_public_symbols.add(f"{pub_name}.{meth_name}")
+                for meth_name, meth_spec in cls_spec.methods.items():
+                    meth_qual = f"{pub_name}.{meth_name}"
+                    known_public_symbols.add(meth_qual)
+                    pnames = [p.name for p in meth_spec.params if p.name]
+                    if pnames:
+                        symbol_params_sets.setdefault(meth_qual, set()).update(pnames)
+                        if meth_name == "__init__":
+                            symbol_params_sets.setdefault(pub_name, set()).update(pnames)
+
+    # A symbol captured at either version is grounded, not uncaptured.
+    uncaptured_symbols -= known_public_symbols
+    symbol_params = {k: sorted(v) for k, v in sorted(symbol_params_sets.items()) if v}
 
     coverage_notes.append(OUT_OF_SCOPE_NOTE)
 
@@ -872,10 +895,88 @@ def diff_public_api(
         findings=findings,
         evidence=evidence,
         public_symbols=sorted(known_public_symbols),
+        symbol_params=symbol_params,
+        uncaptured_symbols=sorted(uncaptured_symbols),
         coverage_notes=coverage_notes,
         truncated=truncated,
         complete=complete,
     )
+
+
+def _extract_dotted_package_symbols(text: str, *, package: str) -> list[str]:
+    """Extract dotted package names like `httpx.SSLContext` from free text (excluding paths)."""
+    pkg_clean = package.strip().lower()
+    if not pkg_clean:
+        return []
+    pkg_variants = sorted({pkg_clean, pkg_clean.replace("-", "_")}, key=len, reverse=True)
+    alt = "|".join(re.escape(v) for v in pkg_variants)
+    pattern = re.compile(
+        rf"(?<![A-Za-z0-9_./:-])(?:{alt})(?:\.[A-Za-z_][A-Za-z0-9_]*)+",
+        re.IGNORECASE,
+    )
+    found: list[str] = []
+    seen: set[str] = set()
+    for m in pattern.finditer(text):
+        token = m.group(0).rstrip(".,;:")
+        low = token.lower()
+        # Exclude module file names like httpx.py or foo.txt.
+        if low.endswith((".py", ".md", ".rst", ".txt", ".json", ".toml", ".yaml", ".yml")):
+            continue
+        if low not in seen:
+            seen.add(low)
+            found.append(token)
+    return found
+
+
+def _classify_symbol_grounding(
+    raw_sym: str,
+    *,
+    known: set[str],
+    params_by_owner: Mapping[str, set[str]],
+    uncaptured: set[str],
+) -> GroundingStatus:
+    norm = normalize_symbol(raw_sym)
+    if not norm:
+        return "cannot_check"
+    if not known and not uncaptured:
+        return "cannot_check"
+    if norm in known:
+        return "grounded"
+
+    owner, sep, member = norm.rpartition(".")
+    if sep:
+        if owner in known and member in params_by_owner.get(owner, set()):
+            return "grounded"
+        if owner in uncaptured:
+            return "cannot_check"
+
+    if norm in uncaptured:
+        return "cannot_check"
+
+    parts = norm.split(".")
+    if len(parts) >= 2 and f"{parts[0]}.{parts[1]}" in uncaptured:
+        return "cannot_check"
+
+    return "symbol_not_found"
+
+
+def _build_grounding_sets(
+    public_symbols: Sequence[str],
+    symbol_params: Mapping[str, Sequence[str]] | None,
+    uncaptured_symbols: Sequence[str] | None,
+) -> tuple[set[str], dict[str, set[str]], set[str]]:
+    known = {norm for s in public_symbols if (norm := normalize_symbol(s))}
+    uncaptured = {norm for s in (uncaptured_symbols or ()) if (norm := normalize_symbol(s))}
+    uncaptured -= known
+    params_by_owner: dict[str, set[str]] = {}
+    for owner, params in (symbol_params or {}).items():
+        norm_owner = normalize_symbol(owner)
+        if not norm_owner:
+            continue
+        cleaned_params = {p.strip().lower() for p in params if p and p.strip()}
+        if cleaned_params:
+            params_by_owner.setdefault(norm_owner, set()).update(cleaned_params)
+    return known, params_by_owner, uncaptured
 
 
 def ground_llm_findings(
@@ -883,19 +984,21 @@ def ground_llm_findings(
     *,
     package: str,
     public_symbols: Sequence[str],
+    symbol_params: Mapping[str, Sequence[str]] | None = None,
+    uncaptured_symbols: Sequence[str] | None = None,
 ) -> list[Finding]:
-    """Deterministically check LLM findings' package-prefixed symbols against AST public API."""
-    if not public_symbols:
-        return list(findings)
-
+    """Deterministically ground LLM findings' symbols & descriptions against AST public API."""
     pkg_clean = package.strip().lower()
     if not pkg_clean:
         return list(findings)
-    prefixes = (f"{pkg_clean}.", f"{pkg_clean.replace('-', '_')}.")
-    known = {norm for s in public_symbols if (norm := normalize_symbol(s))}
-    if not known:
+
+    known, params_by_owner, uncaptured = _build_grounding_sets(
+        public_symbols, symbol_params, uncaptured_symbols
+    )
+    if not known and not uncaptured:
         return list(findings)
 
+    prefixes = (f"{pkg_clean}.", f"{pkg_clean.replace('-', '_')}.")
     grounded: list[Finding] = []
     for finding in findings:
         if finding.deterministic:
@@ -903,16 +1006,37 @@ def ground_llm_findings(
             continue
 
         pkg_symbols: list[str] = []
+        seen_norms: set[str] = set()
         for raw_sym in finding.affected_symbols:
             norm = normalize_symbol(raw_sym)
-            if norm and any(norm.startswith(prefix) for prefix in prefixes):
+            if norm and norm not in seen_norms and any(norm.startswith(p) for p in prefixes):
+                seen_norms.add(norm)
                 pkg_symbols.append(raw_sym.strip())
+
+        for desc_sym in _extract_dotted_package_symbols(finding.description, package=package):
+            norm = normalize_symbol(desc_sym)
+            if norm and norm not in seen_norms:
+                seen_norms.add(norm)
+                pkg_symbols.append(desc_sym)
 
         if not pkg_symbols:
             grounded.append(finding)
             continue
 
-        missing = [sym for sym in pkg_symbols if normalize_symbol(sym) not in known]
+        missing: list[str] = []
+        cannot_check: list[str] = []
+        for sym in pkg_symbols:
+            status = _classify_symbol_grounding(
+                sym,
+                known=known,
+                params_by_owner=params_by_owner,
+                uncaptured=uncaptured,
+            )
+            if status == "symbol_not_found":
+                missing.append(sym)
+            elif status == "cannot_check":
+                cannot_check.append(sym)
+
         if missing:
             grounded.append(
                 finding.model_copy(
@@ -920,6 +1044,18 @@ def ground_llm_findings(
                         "grounding": "symbol_not_found",
                         "grounding_note": (
                             f"Symbol(s) not found in from/to public API AST: {', '.join(missing)}"
+                        ),
+                    }
+                )
+            )
+        elif cannot_check:
+            grounded.append(
+                finding.model_copy(
+                    update={
+                        "grounding": "cannot_check",
+                        "grounding_note": (
+                            "Symbol(s) could not be checked because defining module is absent "
+                            f"from snapshot: {', '.join(cannot_check)}"
                         ),
                     }
                 )
@@ -934,3 +1070,82 @@ def ground_llm_findings(
                 )
             )
     return grounded
+
+
+def ground_recommended_steps(
+    steps: Sequence[str],
+    *,
+    package: str,
+    public_symbols: Sequence[str],
+    symbol_params: Mapping[str, Sequence[str]] | None = None,
+    uncaptured_symbols: Sequence[str] | None = None,
+) -> tuple[list[str], list[StepGrounding]]:
+    """Scan recommended steps for dotted package names and flag ungrounded ones without removing."""
+    if not steps:
+        return [], []
+
+    known, params_by_owner, uncaptured = _build_grounding_sets(
+        public_symbols, symbol_params, uncaptured_symbols
+    )
+    if not known and not uncaptured:
+        return list(steps), []
+
+    updated_steps: list[str] = []
+    step_groundings: list[StepGrounding] = []
+    for idx, step in enumerate(steps):
+        syms = _extract_dotted_package_symbols(step, package=package)
+        if not syms:
+            updated_steps.append(step)
+            continue
+
+        missing: list[str] = []
+        cannot_check: list[str] = []
+        for sym in syms:
+            status = _classify_symbol_grounding(
+                sym,
+                known=known,
+                params_by_owner=params_by_owner,
+                uncaptured=uncaptured,
+            )
+            if status == "symbol_not_found":
+                missing.append(sym)
+            elif status == "cannot_check":
+                cannot_check.append(sym)
+
+        if missing:
+            flag = f"[ungrounded symbol_not_found: {', '.join(missing)}]"
+            flagged_step = step if flag in step else f"{step} {flag}"
+            updated_steps.append(flagged_step)
+            step_groundings.append(
+                StepGrounding(
+                    index=idx,
+                    step=flagged_step,
+                    grounding="symbol_not_found",
+                    missing_symbols=missing,
+                    cannot_check_symbols=cannot_check,
+                )
+            )
+        elif cannot_check:
+            updated_steps.append(step)
+            step_groundings.append(
+                StepGrounding(
+                    index=idx,
+                    step=step,
+                    grounding="cannot_check",
+                    missing_symbols=[],
+                    cannot_check_symbols=cannot_check,
+                )
+            )
+        else:
+            updated_steps.append(step)
+            step_groundings.append(
+                StepGrounding(
+                    index=idx,
+                    step=step,
+                    grounding="grounded",
+                    missing_symbols=[],
+                    cannot_check_symbols=[],
+                )
+            )
+
+    return updated_steps, step_groundings

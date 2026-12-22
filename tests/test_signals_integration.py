@@ -825,3 +825,171 @@ async def test_large_public_symbols_never_breaks_signals_and_unavailable_signals
     md_fail = render_report_markdown(rep_fail)
     verdict_block = md_fail.split("## Findings", 1)[0]
     assert "unavailable" in verdict_block.lower() and "signals" in verdict_block.lower()
+
+
+@pytest.mark.asyncio
+async def test_three_state_grounding_params_uncaptured_descriptions_and_recommended_steps(
+    tmp_path: Path,
+) -> None:
+    from app.report.render import render_report_markdown
+
+    case = make_fixture_case()
+    assert case.compare_result is not None
+    case.compare_result.files.extend(
+        [
+            ChangedFile(filename="httpx/__init__.py", status="modified"),
+            ChangedFile(filename="httpx/_client.py", status="modified"),
+        ]
+    )
+    # httpx/_missing.py is intentionally NOT captured so ExternalHelper is uncaptured.
+    snap_dir = tmp_path / "snap_three_state"
+    export_snapshot_with_stats(
+        populate_memory_store(case),
+        "httpx",
+        "0.27.0",
+        "0.28.0",
+        snap_dir,
+        snapshot_date=date(2026, 3, 15),
+        file_contents=[
+            SnapshotFileContent(
+                path="httpx/__init__.py",
+                from_ref="0.27.0",
+                to_ref="0.28.0",
+                from_content=(
+                    "from ._client import Client\n"
+                    "from ._missing import ExternalHelper\n"
+                    '__all__ = ["Client", "ExternalHelper"]\n'
+                ),
+                to_content=(
+                    "from ._client import Client\n"
+                    "from ._missing import ExternalHelper\n"
+                    '__all__ = ["Client", "ExternalHelper"]\n'
+                ),
+                from_url="https://github.com/encode/httpx/blob/0.27.0/httpx/__init__.py",
+                to_url="https://github.com/encode/httpx/blob/0.28.0/httpx/__init__.py",
+            ),
+            SnapshotFileContent(
+                path="httpx/_client.py",
+                from_ref="0.27.0",
+                to_ref="0.28.0",
+                from_content=(
+                    "class Client:\n    def __init__(self, *, proxies=None, verify=True): ...\n"
+                ),
+                to_content=(
+                    "class Client:\n    def __init__(self, *, proxy=None, verify=True): ...\n"
+                ),
+                from_url="https://github.com/encode/httpx/blob/0.27.0/httpx/_client.py",
+                to_url="https://github.com/encode/httpx/blob/0.28.0/httpx/_client.py",
+            ),
+        ],
+    )
+
+    ds = EvidenceDataSource(mode="snapshot", snapshot_dir=snap_dir)
+    gateway = InProcessToolGateway(MCPServerContext(data_source=ds))
+
+    class _ThreeStateFakeLLM(_SchemaAwareFakeLLM):
+        def chat(
+            self,
+            messages: Any,
+            *,
+            tools: Any = None,
+            response_schema: Any = None,
+            temperature: float = 0.0,
+        ) -> Any:
+            if response_schema is GroupClassificationOutput and not self._injected:
+                self._injected = True
+                import re
+
+                user_text = "\n".join(
+                    m.content if hasattr(m, "content") else m["content"] for m in messages
+                )
+                match = re.search(r"\[evidence_id=(ev_[a-f0-9]+)\]", user_text)
+                assert match is not None
+                ev_id = match.group(1)
+                self._classify[0] = GroupClassificationOutput(
+                    findings=[
+                        # 1. <owner>.<param> -> grounded (proxies was a param of Client.__init__)
+                        ClassifiedFinding(
+                            category="deprecation",
+                            severity="medium",
+                            affected_symbols=["httpx.Client.proxies"],
+                            evidence_ids=[ev_id],
+                            confidence="high",
+                            description="httpx.Client.proxies was deprecated then removed.",
+                        ),
+                        # 2. Defining module absent from snapshot -> cannot_check
+                        ClassifiedFinding(
+                            category="behavior_changed",
+                            severity="medium",
+                            affected_symbols=["httpx.ExternalHelper"],
+                            evidence_ids=[ev_id],
+                            confidence="medium",
+                            description="Changed behavior of httpx.ExternalHelper.",
+                        ),
+                        # 3. Absent symbol ONLY in description -> symbol_not_found
+                        ClassifiedFinding(
+                            category="config_changed",
+                            severity="medium",
+                            affected_symbols=[],
+                            evidence_ids=[ev_id],
+                            confidence="medium",
+                            description="Pass ssl_context=httpx.SSLContext(...) for custom TLS.",
+                        ),
+                    ]
+                )
+            return super().chat(
+                messages, tools=tools, response_schema=response_schema, temperature=temperature
+            )
+
+    llm = _ThreeStateFakeLLM(
+        classify_responses=[GroupClassificationOutput() for _ in range(4)],
+        synthesize_responses=[
+            SynthesisDraft(
+                verdict="high",
+                summary="Summary",
+                recommended_steps=[
+                    "Migrate TLS config to ssl_context=httpx.SSLContext().",
+                    "Use httpx.Client(proxy=...) instead of proxies.",
+                ],
+            )
+        ],
+        verify_responses=[CitationVerifyBatchOutput(results=[])],
+    )
+    llm._injected = False
+
+    final = await run_agent_graph(
+        gateway,
+        package="httpx",
+        from_version="0.27.0",
+        to_version="0.28.0",
+        llm=llm,
+        signals_enabled=True,
+        evidence_store=EvidenceStore(),
+        budgets=AgentBudgets(max_llm_requests=8, max_replan_loops=0),
+    )
+    report = final["report"]
+    assert report is not None
+
+    f_param = next(f for f in report.findings if "httpx.Client.proxies" in f.affected_symbols)
+    f_uncap = next(f for f in report.findings if "httpx.ExternalHelper" in f.affected_symbols)
+    f_desc = next(f for f in report.findings if "httpx.SSLContext" in f.description)
+
+    assert f_param.grounding == "grounded"
+    assert f_uncap.grounding == "cannot_check"
+    assert f_desc.grounding == "symbol_not_found"
+    assert f_desc.grounding_note is not None and "httpx.SSLContext" in f_desc.grounding_note
+
+    # Recommended step mentioning httpx.SSLContext is flagged, NOT removed!
+    assert len(report.recommended_steps) == 2
+    assert any("httpx.SSLContext" in s for s in report.recommended_steps)
+    assert len(report.step_grounding) == 2
+    assert report.step_grounding[0].grounding == "symbol_not_found"
+    assert "httpx.SSLContext" in report.step_grounding[0].missing_symbols
+    assert report.step_grounding[1].grounding == "grounded"
+
+    md = render_report_markdown(report)
+    assert "cannot_check" in md
+    assert "symbol_not_found" in md
+    steps_block = md.split("## Recommended steps", 1)[1].split("## Coverage", 1)[0]
+    assert "httpx.SSLContext" in steps_block
+    assert "symbol_not_found" in steps_block or "ungrounded" in steps_block.lower()

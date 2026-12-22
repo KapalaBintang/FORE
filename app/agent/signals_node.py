@@ -38,6 +38,10 @@ def make_signals_node(
         collected_findings: list[Finding] = []
         seen_item_keys: set[tuple[str, str]] = set()
         public_api_symbols: set[str] = set(state.get("public_api_symbols", []))
+        public_api_params: dict[str, set[str]] = {
+            k: set(v) for k, v in (state.get("public_api_params") or {}).items()
+        }
+        uncaptured_api_symbols: set[str] = set(state.get("uncaptured_api_symbols", []))
         cov_notes: list[str] = []
 
         cursor: str | None = None
@@ -196,10 +200,26 @@ def make_signals_node(
                     break
                 sym_pages += 1
                 sym_data = sym_res.data
-                for sym in sym_data.get("public_symbols", []):
-                    cleaned_sym = str(sym).strip()
-                    if cleaned_sym:
-                        public_api_symbols.add(cleaned_sym)
+                entries = sym_data.get("symbol_entries") or []
+                if entries:
+                    for raw_entry in entries:
+                        sym_name = str(raw_entry.get("symbol") or "").strip()
+                        if not sym_name:
+                            continue
+                        if raw_entry.get("uncaptured"):
+                            uncaptured_api_symbols.add(sym_name)
+                        else:
+                            public_api_symbols.add(sym_name)
+                        params = [
+                            str(p).strip() for p in raw_entry.get("params", []) if str(p).strip()
+                        ]
+                        if params:
+                            public_api_params.setdefault(sym_name, set()).update(params)
+                else:
+                    for sym in sym_data.get("public_symbols", []):
+                        cleaned_sym = str(sym).strip()
+                        if cleaned_sym:
+                            public_api_symbols.add(cleaned_sym)
                 next_sym_cursor = sym_data.get("next_cursor")
                 if not next_sym_cursor:
                     break
@@ -238,6 +258,8 @@ def make_signals_node(
             "evidence": new_records,
             "findings": [*existing_findings, *collected_findings],
             "public_api_symbols": sorted(public_api_symbols),
+            "public_api_params": {k: sorted(v) for k, v in sorted(public_api_params.items())},
+            "uncaptured_api_symbols": sorted(uncaptured_api_symbols - public_api_symbols),
             "signals_seen": seen_count,
             "signals_total": reported_total,
             "signals_capped": cap_hit,

@@ -11,7 +11,7 @@ Severity = Literal["low", "medium", "high"]
 Confidence = Literal["low", "medium", "high"]
 VerificationStatus = Literal["ran", "skipped"]
 FindingVerificationStatus = Literal["supported", "unsupported", "unverified"]
-GroundingStatus = Literal["grounded", "symbol_not_found"]
+GroundingStatus = Literal["grounded", "symbol_not_found", "cannot_check"]
 SignalsStatus = Literal["ok", "unavailable", "disabled"]
 FindingCategory = Literal[
     "api_removed",
@@ -66,6 +66,14 @@ class LargeFileChange(BaseModel):
     evidence_ids: list[str] = Field(default_factory=list)
 
 
+class StepGrounding(BaseModel):
+    index: int = Field(ge=0)
+    step: str
+    grounding: GroundingStatus
+    missing_symbols: list[str] = Field(default_factory=list)
+    cannot_check_symbols: list[str] = Field(default_factory=list)
+
+
 class FindingSourceCounts(BaseModel):
     deterministic: int = Field(default=0, ge=0)
     llm: int = Field(default=0, ge=0)
@@ -114,6 +122,7 @@ class UpgradeReport(BaseModel):
     large_file_changes: list[LargeFileChange] = Field(default_factory=list)
     regressions: list[Regression] = Field(default_factory=list)
     recommended_steps: list[str] = Field(default_factory=list)
+    step_grounding: list[StepGrounding] = Field(default_factory=list)
     coverage: Coverage
     not_found: list[str] = Field(default_factory=list)
     impact: ImpactResult | None = None

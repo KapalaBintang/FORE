@@ -163,6 +163,8 @@ class AgentState(TypedDict, total=False):
     findings: list[Finding]
     large_file_changes: list[LargeFileChange]
     public_api_symbols: list[str]
+    public_api_params: dict[str, list[str]]
+    uncaptured_api_symbols: list[str]
     signals_seen: int
     signals_total: int
     signals_capped: bool
@@ -220,6 +222,8 @@ def initial_agent_state(
         findings=[],
         large_file_changes=[],
         public_api_symbols=[],
+        public_api_params={},
+        uncaptured_api_symbols=[],
         signals_seen=0,
         signals_total=0,
         signals_capped=False,

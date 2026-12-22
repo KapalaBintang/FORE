@@ -1416,6 +1416,12 @@ class SignalEvidenceItem(EvidenceItem):
     description: str
 
 
+class SymbolGroundingEntry(BaseModel):
+    symbol: str
+    params: list[str] = Field(default_factory=list)
+    uncaptured: bool = False
+
+
 class GetUpgradeSignalsOutput(BaseModel):
     ok: Literal[True] = True
     package: str
@@ -1426,6 +1432,7 @@ class GetUpgradeSignalsOutput(BaseModel):
     api_diff_complete: bool = True
     public_symbols_count: int = Field(default=0, ge=0)
     public_symbols: list[str] = Field(default_factory=list)
+    symbol_entries: list[SymbolGroundingEntry] = Field(default_factory=list)
     coverage_notes: list[str] = Field(default_factory=list)
     items: list[SignalEvidenceItem] = Field(default_factory=list)
     total_items: int = Field(default=0, ge=0)
@@ -1468,24 +1475,38 @@ def _make_get_upgrade_signals_spec(context: MCPServerContext) -> ToolSpec:
             if note not in cov_notes:
                 cov_notes.append(note)
 
+        all_symbol_entries: list[SymbolGroundingEntry] = [
+            SymbolGroundingEntry(
+                symbol=sym,
+                params=list(signals.api_batch.symbol_params.get(sym, [])),
+                uncaptured=False,
+            )
+            for sym in signals.api_batch.public_symbols
+        ]
+        all_symbol_entries.extend(
+            SymbolGroundingEntry(symbol=sym, params=[], uncaptured=True)
+            for sym in signals.api_batch.uncaptured_symbols
+        )
+
         if raw.view == "symbols":
-            all_syms = list(signals.api_batch.public_symbols)
-            sym_budget = max(80, context.max_response_tokens - 220)
-            window_syms = all_syms[offset : offset + raw.limit]
-            selected_syms: list[str] = []
+            sym_budget = max(120, context.max_response_tokens - 260)
+            window_entries = all_symbol_entries[offset : offset + raw.limit]
+            selected_entries: list[SymbolGroundingEntry] = []
             used_sym_tokens = 0
             stopped_by_tokens = False
-            for sym in window_syms:
-                sym_tokens = estimate_tokens_conservative(f'"{sym}",')
-                if selected_syms and used_sym_tokens + sym_tokens > sym_budget:
+            for entry in window_entries:
+                entry_tokens = estimate_tokens_conservative(entry.model_dump_json()) + 4
+                if selected_entries and used_sym_tokens + entry_tokens > sym_budget:
                     stopped_by_tokens = True
                     break
-                selected_syms.append(sym)
-                used_sym_tokens += sym_tokens
+                selected_entries.append(entry)
+                used_sym_tokens += entry_tokens
 
-            next_offset = offset + len(selected_syms)
-            has_more = next_offset < len(all_syms) or stopped_by_tokens
-            sym_next_cursor = encode_cursor(next_offset) if next_offset < len(all_syms) else None
+            next_offset = offset + len(selected_entries)
+            has_more = next_offset < len(all_symbol_entries) or stopped_by_tokens
+            sym_next_cursor = (
+                encode_cursor(next_offset) if next_offset < len(all_symbol_entries) else None
+            )
             out = GetUpgradeSignalsOutput(
                 package=signals.package,
                 version_window=signals.version_window,
@@ -1493,15 +1514,16 @@ def _make_get_upgrade_signals_spec(context: MCPServerContext) -> ToolSpec:
                 view="symbols",
                 metadata_complete=signals.metadata_batch.complete,
                 api_diff_complete=signals.api_batch.complete,
-                public_symbols_count=len(all_syms),
-                public_symbols=selected_syms,
+                public_symbols_count=len(all_symbol_entries),
+                public_symbols=[e.symbol for e in selected_entries if not e.uncaptured],
+                symbol_entries=selected_entries,
                 coverage_notes=[],
                 items=[],
-                total_items=len(all_syms),
+                total_items=len(all_symbol_entries),
                 truncated=has_more,
                 next_cursor=sym_next_cursor,
                 next_page_hint=(
-                    f"More symbols available (offset {next_offset}/{len(all_syms)})."
+                    f"More symbols available (offset {next_offset}/{len(all_symbol_entries)})."
                     if sym_next_cursor
                     else None
                 ),
@@ -1570,7 +1592,7 @@ def _make_get_upgrade_signals_spec(context: MCPServerContext) -> ToolSpec:
             view="signals",
             metadata_complete=signals.metadata_batch.complete,
             api_diff_complete=signals.api_batch.complete,
-            public_symbols_count=len(signals.api_batch.public_symbols),
+            public_symbols_count=len(all_symbol_entries),
             public_symbols=[],
             coverage_notes=page_cov_notes,
             items=selected,
