@@ -455,3 +455,66 @@ def test_check_command_agent_dry_run_makes_no_llm_call() -> None:
     assert "Max LLM requests budget: 6" in result.stdout
     assert "Planned sources: releases, changelog, compare, prs, issues" in result.stdout
     assert "classify:" in result.stdout
+
+
+def test_check_max_tokens_env_and_cli_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.config import Settings
+
+    # 1. Default stays unchanged at 24000.
+    monkeypatch.delenv("AGENT_MAX_TOKENS", raising=False)
+    monkeypatch.setattr(cli_module, "get_settings", lambda: Settings(_env_file=None))
+    res_default = runner.invoke(
+        app,
+        [
+            "check",
+            "httpx",
+            "--from",
+            "0.27.0",
+            "--to",
+            "0.28.0",
+            "--data-source",
+            "snapshot",
+            "--dry-run",
+        ],
+    )
+    assert res_default.exit_code == 0
+    assert "Max tokens budget: 24000" in res_default.stdout
+
+    # 2. Env var AGENT_MAX_TOKENS overrides default.
+    monkeypatch.setenv("AGENT_MAX_TOKENS", "40000")
+    res_env = runner.invoke(
+        app,
+        [
+            "check",
+            "httpx",
+            "--from",
+            "0.27.0",
+            "--to",
+            "0.28.0",
+            "--data-source",
+            "snapshot",
+            "--dry-run",
+        ],
+    )
+    assert res_env.exit_code == 0
+    assert "Max tokens budget: 40000" in res_env.stdout
+
+    # 3. CLI flag --max-tokens overrides env var.
+    res_cli = runner.invoke(
+        app,
+        [
+            "check",
+            "httpx",
+            "--from",
+            "0.27.0",
+            "--to",
+            "0.28.0",
+            "--data-source",
+            "snapshot",
+            "--max-tokens",
+            "60000",
+            "--dry-run",
+        ],
+    )
+    assert res_cli.exit_code == 0
+    assert "Max tokens budget: 60000" in res_cli.stdout

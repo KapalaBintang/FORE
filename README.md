@@ -243,6 +243,8 @@ repo-analyst/
 
 Every push runs the suite. The build **fails** if a gated metric (recall first) drops below its threshold (`evals/thresholds.yaml`).
 
+> **Agent token budget:** `repo-analyst check` caps total tokens per run via `AGENT_MAX_TOKENS` (default `24000`) or `--max-tokens`. Evaluation runs (`repo-analyst eval --suite report`) always use the fixed `AgentBudgets.max_tokens` default (`24000`) so results stay comparable across machines.
+
 ---
 
 ## LLM usage and free-tier limits

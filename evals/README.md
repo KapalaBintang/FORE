@@ -94,6 +94,10 @@ uv run repo-analyst eval --suite report --mode baseline-b --dataset evals/datase
 
 Once recorded, set `LLM_CACHE_MODE=replay` to reproduce all numbers with **0 live LLM requests**.
 
+### Agent token budget (`AGENT_MAX_TOKENS` vs evals)
+- `repo-analyst check` reads `AGENT_MAX_TOKENS` (default `24000`) and allows per-run overrides via `--max-tokens`.
+- `repo-analyst eval --suite report` always uses the fixed `AgentBudgets.max_tokens` default (`24000`, ignoring local `AGENT_MAX_TOKENS`) so evaluation budgets remain consistent across machines and reruns.
+
 ---
 
 ## LLM request budget per command

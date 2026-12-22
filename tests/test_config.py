@@ -34,6 +34,7 @@ def test_defaults_without_env_file(monkeypatch: pytest.MonkeyPatch) -> None:
     assert settings.llm_rpm_limit == 20
     assert settings.llm_cache_mode == "readwrite"
     assert settings.llm_context_token_budget == 6000
+    assert settings.agent_max_tokens == 24_000
     assert (
         settings.database_url
         == "postgresql://repo_analyst:repo_analyst@localhost:5432/repo_analyst"
