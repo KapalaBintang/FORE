@@ -264,6 +264,18 @@ async def test_bare_low_confidence_file_change_findings_moved_to_dedicated_secti
         )
     )
 
+    store.put(
+        StoredEvidence(
+            evidence_id="ev_pr_retry",
+            source_group="prs",
+            source_type="pr",
+            url="https://github.com/encode/httpx/pull/3400",
+            title="PR #3400",
+            snippet="Adjust timeout retry behavior in httpx/_client.py",
+            full_text="Adjust timeout retry behavior in httpx/_client.py.",
+        )
+    )
+
     llm = ScriptedLLM(
         [
             _llm_resp(
@@ -285,11 +297,17 @@ async def test_bare_low_confidence_file_change_findings_moved_to_dedicated_secti
                             confidence="low",
                             description="Significant changes in httpx/_models.py (+80/-60).",
                         ),
+                    ]
+                )
+            ),
+            _llm_resp(
+                GroupClassificationOutput(
+                    findings=[
                         ClassifiedFinding(
                             category="behavior_changed",
                             severity="medium",
                             affected_symbols=["httpx.Client"],
-                            evidence_ids=["ev_cmp_client"],
+                            evidence_ids=["ev_pr_retry"],
                             confidence="low",
                             description=(
                                 "May have altered timeout retry behavior in httpx/_client.py."
@@ -297,7 +315,7 @@ async def test_bare_low_confidence_file_change_findings_moved_to_dedicated_secti
                         ),
                     ]
                 )
-            )
+            ),
         ]
     )
 
@@ -326,3 +344,69 @@ async def test_bare_low_confidence_file_change_findings_moved_to_dedicated_secti
     # Must NOT appear under "## Findings".
     findings_section = md.split("## Findings", 1)[1].split("## ", 1)[0]
     assert "Major modifications to httpx/_client.py" not in findings_section
+
+
+def test_source_blob_only_llm_findings_move_to_large_file_changes() -> None:
+    from app.agent.classify import partition_bare_file_change_findings
+
+    # 1. High-confidence concrete LLM finding citing ONLY source-file blob URLs -> moved!
+    llm_blob_only = Finding(
+        id="F-BLOB",
+        category="behavior_changed",
+        severity="high",
+        confidence="high",
+        deterministic=False,
+        description="Refactored internal transport pooling and retry logic.",
+        affected_symbols=["httpx.Client"],
+        evidence=[
+            "https://github.com/encode/httpx/blob/0.28.0/httpx/_client.py",
+            "https://github.com/encode/httpx/blob/0.27.0/httpx/_compat.py",
+        ],
+        evidence_ids=["ev_blob_1", "ev_blob_2"],
+    )
+    # 2. Deterministic finding citing ONLY source-file blob URL -> KEPT!
+    det_blob_only = Finding(
+        id="SIG-API-001",
+        category="signature_changed",
+        severity="high",
+        confidence="high",
+        deterministic=True,
+        description="Removed parameter `proxies` from `httpx.Client.__init__`.",
+        affected_symbols=["httpx.Client.__init__"],
+        evidence=["https://github.com/encode/httpx/blob/0.28.0/httpx/_client.py"],
+        evidence_ids=["ev_sig_1"],
+    )
+    # 3. LLM finding citing CHANGELOG.md blob URL -> KEPT!
+    llm_changelog = Finding(
+        id="F-CL",
+        category="behavior_changed",
+        severity="medium",
+        confidence="high",
+        deterministic=False,
+        description="Compact JSON request bodies.",
+        affected_symbols=["httpx.Request"],
+        evidence=["https://github.com/encode/httpx/blob/0.28.0/CHANGELOG.md"],
+        evidence_ids=["ev_cl"],
+    )
+    # 4. LLM finding citing source-file blob URL + PR URL -> KEPT!
+    llm_blob_plus_pr = Finding(
+        id="F-PR",
+        category="behavior_changed",
+        severity="medium",
+        confidence="medium",
+        deterministic=False,
+        description="Updated URL percent-escape sets per WHATWG.",
+        affected_symbols=["httpx.URL"],
+        evidence=[
+            "https://github.com/encode/httpx/blob/0.28.0/httpx/_urls.py",
+            "https://github.com/encode/httpx/pull/3371",
+        ],
+        evidence_ids=["ev_urls", "ev_pr"],
+    )
+
+    kept, large_changes = partition_bare_file_change_findings(
+        [llm_blob_only, det_blob_only, llm_changelog, llm_blob_plus_pr]
+    )
+    assert [f.id for f in kept] == ["SIG-API-001", "F-CL", "F-PR"]
+    assert len(large_changes) == 1
+    assert large_changes[0].file_path == "httpx/_client.py"

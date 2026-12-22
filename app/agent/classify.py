@@ -127,13 +127,71 @@ _BARE_FILE_CHANGE_WORDS: frozenset[str] = frozenset(
 )
 
 
+_GITHUB_BLOB_URL_RE = re.compile(
+    r"^https?://github\.com/[^/]+/[^/]+/blob/[^/]+/(.+)$",
+    re.IGNORECASE,
+)
+_DOC_BASENAME_MARKERS: tuple[str, ...] = (
+    "changelog",
+    "changes",
+    "history",
+    "news",
+    "release",
+    "migrat",
+    "upgrad",
+    "breaking",
+)
+_DOC_EXTENSIONS: tuple[str, ...] = (".md", ".rst", ".txt", ".adoc")
+_NON_BLOB_SOURCE_GROUPS: frozenset[str] = frozenset(
+    {"changelog", "releases", "prs", "issues", "pypi_metadata"}
+)
+
+
+def _extract_source_blob_path(url: str) -> str | None:
+    """Return repo-relative path if url is a GitHub source-file blob URL (not changelog/docs)."""
+    cleaned = url.strip().split("#", 1)[0].split("?", 1)[0].rstrip("/")
+    match = _GITHUB_BLOB_URL_RE.match(cleaned)
+    if match is None:
+        return None
+    rel_path = match.group(1).strip("/")
+    if not rel_path:
+        return None
+    basename = rel_path.rsplit("/", 1)[-1].lower()
+    if any(marker in basename for marker in _DOC_BASENAME_MARKERS):
+        return None
+    if basename.endswith(_DOC_EXTENSIONS):
+        return None
+    return rel_path
+
+
 def extract_bare_file_change_path(
     finding: Finding,
     *,
     evidence_store: EvidenceStore | None = None,
 ) -> str | None:
-    """Return file path if finding is a low-confidence bare changed-file notice, else None."""
-    if finding.deterministic or finding.confidence != "low":
+    """Return file path if a non-deterministic finding should move to large_file_changes."""
+    if finding.deterministic:
+        return None
+
+    # Rule 1 (evidence-type): any non-deterministic finding whose evidence URLs are ALL
+    # source-file blob URLs (no CHANGELOG, release, PR, or issue) moves regardless of
+    # wording or confidence.
+    if finding.evidence:
+        blob_paths = [_extract_source_blob_path(url) for url in finding.evidence]
+        has_non_blob_store_source = False
+        if evidence_store is not None and finding.evidence_ids:
+            for ev_id in finding.evidence_ids:
+                stored = evidence_store.get(ev_id)
+                if stored is not None and stored.source_group in _NON_BLOB_SOURCE_GROUPS:
+                    has_non_blob_store_source = True
+                    break
+        if all(p is not None for p in blob_paths) and not has_non_blob_store_source:
+            first_path = blob_paths[0]
+            assert first_path is not None
+            return first_path
+
+    # Rule 2 (wording fallback): low-confidence bare changed-file notices (e.g. compare URL).
+    if finding.confidence != "low":
         return None
 
     desc = finding.description.strip()
