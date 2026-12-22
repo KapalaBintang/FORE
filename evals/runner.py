@@ -359,13 +359,13 @@ def format_report_comparison_markdown(
         ),
         "",
         (
-            "| Mode | Recall | Precision | Hidden Recall | Citation | Verdict | "
+            "| Mode | Recall | Sym Recall | Precision | Hidden Recall | Citation | Verdict | "
             "Controls | Cov. Honesty | Reqs/Report | Followup Skipped | Verify Skipped | "
             "p50 (ms) | p95 (ms) |"
         ),
         (
             "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | "
-            "---: | ---: |"
+            "---: | ---: | ---: |"
         ),
     ]
 
@@ -378,6 +378,7 @@ def format_report_comparison_markdown(
         p95 = f"{s.latency_p95_ms:.1f}" if s.latency_p95_ms is not None else "-"
         lines.append(
             f"| `{out.mode}` | {_fmt_metric(s.mean_finding_recall)} | "
+            f"{_fmt_metric(s.mean_symbol_recall)} | "
             f"{_fmt_metric(s.mean_finding_precision)} | "
             f"{_fmt_metric(s.hidden_finding_recall)} | "
             f"{_fmt_metric(s.mean_citation_accuracy)} | "
@@ -496,6 +497,7 @@ def format_report_table(output: ReportEvalOutput) -> str:
     lines.append(
         f"Cases: {s.total_cases} | "
         f"Recall: {_fmt_metric(s.mean_finding_recall)} | "
+        f"Symbol recall: {_fmt_metric(s.mean_symbol_recall)} | "
         f"Precision: {_fmt_metric(s.mean_finding_precision)} | "
         f"Hidden recall: {_fmt_metric(s.hidden_finding_recall)} | "
         f"Citation: {_fmt_metric(s.mean_citation_accuracy)} | "

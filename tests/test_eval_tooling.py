@@ -815,3 +815,139 @@ def test_eval_snapshot_refuses_directory_with_existing_jsonl(
     assert "already" in combined
     assert "2026-03-01.jsonl" in combined
     assert list(existing_dir.glob("*.jsonl")) == [existing_snap]
+
+
+def test_deterministic_symbol_recall_reported_separately_with_zero_llm_calls() -> None:
+    from app.llm.base import LLMResponse, LLMUsage
+    from app.report.schema import Coverage, Finding, UpgradeReport
+    from evals.report_metrics import (
+        BatchedCitationCheckResult,
+        BatchedFindingMatchResult,
+        CitationVerdict,
+        GoldMatchDecision,
+        ReportedFindingDecision,
+        aggregate_report_metrics,
+        compute_case_symbol_recall,
+        evaluate_report_case,
+    )
+    from evals.runner import (
+        ReportEvalOutput,
+        format_report_comparison_markdown,
+        format_report_table,
+    )
+    from evals.schema import EvalCase, GoldFinding
+
+    case = EvalCase(
+        id="sym-01",
+        package="httpx",
+        from_version="0.27.0",
+        to_version="0.28.0",
+        category="major",
+        split="dev",
+        expected_verdict="high",
+        gold_findings=[
+            GoldFinding(
+                description="Removed proxies on Client and AsyncClient.",
+                category="signature_changed",
+                gold_source_urls=["https://github.com/encode/httpx/blob/0.28.0/CHANGELOG.md"],
+                symbols=["httpx.Client.__init__", "httpx.AsyncClient.__init__"],
+            )
+        ],
+    )
+    report = UpgradeReport(
+        package="httpx",
+        from_version="0.27.0",
+        to_version="0.28.0",
+        mode="agent+signals",
+        verdict="high",
+        summary="Removed proxies on Client.",
+        findings=[
+            Finding(
+                id="F-001",
+                category="signature_changed",
+                severity="high",
+                description="Removed parameter `proxies` from `httpx.Client.__init__`.",
+                affected_symbols=["httpx.Client.__init__"],
+                evidence=["https://github.com/encode/httpx/blob/0.28.0/CHANGELOG.md"],
+                confidence="high",
+                deterministic=True,
+            )
+        ],
+        coverage=Coverage(sources_found=["changelog"]),
+    )
+
+    # 1. Pure deterministic compute_case_symbol_recall makes ZERO LLM calls.
+    sym_recall, matched_cnt, total_cnt = compute_case_symbol_recall(case, report)
+    assert total_cnt == 2
+    assert matched_cnt == 1
+    assert sym_recall == 0.5
+
+    # 2. evaluate_report_case keeps judge-based finding_recall separate from symbol_recall.
+    class _JudgeLLM:
+        def chat(self, messages, *, tools=None, response_schema=None, temperature=0.0):
+            if response_schema is BatchedFindingMatchResult:
+                # Deliberately return judge recall=1.0 while symbol_recall=0.5 to prove separation.
+                parsed = BatchedFindingMatchResult(
+                    gold_matches=[
+                        GoldMatchDecision(
+                            gold_index=0,
+                            matched=True,
+                            matched_finding_id="F-001",
+                            justification="Judge matched prose.",
+                        )
+                    ],
+                    reported_matches=[
+                        ReportedFindingDecision(
+                            finding_id="F-001",
+                            matched=True,
+                            matched_gold_index=0,
+                            justification="Matches gold.",
+                        )
+                    ],
+                )
+            else:
+                parsed = BatchedCitationCheckResult(
+                    results=[
+                        CitationVerdict(
+                            finding_id="F-001", supported=True, justification="Supported."
+                        )
+                    ]
+                )
+            return LLMResponse(
+                text=parsed.model_dump_json(),
+                model="fake:free",
+                usage=LLMUsage(prompt_tokens=10, completion_tokens=10),
+                latency=0.01,
+                parsed=parsed,
+            )
+
+    metrics = evaluate_report_case(
+        case,
+        report,
+        {"https://github.com/encode/httpx/blob/0.28.0/CHANGELOG.md": "Removed proxies."},
+        _JudgeLLM(),  # type: ignore[arg-type]
+    )
+    assert metrics.finding_recall == 1.0
+    assert metrics.symbol_recall == 0.5
+    assert metrics.matched_symbol_count == 1
+    assert metrics.gold_symbol_count == 2
+
+    summary = aggregate_report_metrics([metrics])
+    assert summary.mean_finding_recall == 1.0
+    assert summary.mean_symbol_recall == 0.5
+
+    from datetime import UTC, datetime
+
+    out = ReportEvalOutput(
+        mode="agent+signals",
+        dataset="inline.jsonl",
+        split="dev",
+        run_at=datetime(2026, 3, 20, tzinfo=UTC),
+        summary=summary,
+        cases=[metrics],
+    )
+    md = format_report_comparison_markdown([out], dataset_label="inline.jsonl", split="dev")
+    assert "Sym Recall" in md
+    assert "0.500" in md
+    table = format_report_table(out)
+    assert "Symbol recall: 0.500" in table

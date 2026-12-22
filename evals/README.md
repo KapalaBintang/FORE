@@ -34,6 +34,7 @@ uv run repo-analyst snapshot <package> --from <old-version> --to <new-version> -
    - `description`: specific, concise statement of what breaks and which symbol/behavior is affected.
    - `category`: one of `api_removed`, `signature_changed`, `behavior_changed`, `dependency_changed`, `python_support_dropped`, `config_changed`, `deprecation`, `other`.
    - `gold_source_urls`: exact URL(s) from the frozen snapshot that support the finding (URLs are normalized automatically during scoring—host lowercased, fragments and trailing slashes stripped).
+   - `symbols` *(optional)*: canonical public symbol names affected by the change (for example `["httpx.Client.__init__"]`), used to compute the separate deterministic `symbol_recall` diagnostic metric (0 LLM calls).
 4. Set `expected_verdict` (`low`, `medium`, `high`, or `unknown`) and record any caveats in `notes`.
 
 ### 3. Append the verified case to `evals/datasets/cases.jsonl`
@@ -108,6 +109,8 @@ Once recorded, set `LLM_CACHE_MODE=replay` to reproduce all numbers with **0 liv
 
 ---
 
-## Judge prompt versioning
+## Judge prompt versioning & deterministic `symbol_recall`
 - Prompts live in `evals/judges/` (`finding_match_v1.txt`, `citation_check_v1.txt`) and are always run at `temperature=0.0` with Pydantic structured output.
 - Every result JSON written to `evals/results/` records the exact prompt versions and one-line justifications per finding so judge decisions can be audited and calibrated against manual labels.
+- **Separate deterministic `symbol_recall` and circularity caveat:** When gold findings include the optional `symbols` list, `evals/report_metrics.py` computes `symbol_recall` deterministically with 0 LLM calls (share of normalized gold symbols present in reported `affected_symbols`) and prints it **alongside—never replacing—judge-based `finding_recall`**.
+  - **Circularity warning:** Never copy `symbols` from `repo-analyst`'s own AST diff output (`app/signals/api_diff.py`). Doing so tests the tool against its own naming conventions instead of independent ground truth, artificially inflating `symbol_recall` for `agent+signals` while ignoring behavioral/prose-only breaking changes that have no static AST symbol. Always author `symbols` independently from official migration guides and changelogs, and treat `symbol_recall` as a secondary diagnostic rather than the headline metric.

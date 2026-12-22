@@ -5,6 +5,7 @@ from collections.abc import Mapping, Sequence
 from pydantic import BaseModel, Field
 
 from app.agent.context import estimate_tokens_conservative
+from app.agent.dedup import normalize_symbol
 from app.ingestion.models import IngestedCase
 from app.llm.base import ChatMessage, LLMClient
 from app.report.schema import Finding, UpgradeReport, Verdict
@@ -60,6 +61,9 @@ class ReportCaseMetrics(BaseModel):
     valid_reported_count: int
     finding_recall: float | None = None
     finding_precision: float | None = None
+    gold_symbol_count: int = 0
+    matched_symbol_count: int = 0
+    symbol_recall: float | None = None
     supported_citations: int = 0
     total_findings_checked: int = 0
     citation_accuracy: float | None = None
@@ -82,6 +86,7 @@ class ReportSummaryMetrics(BaseModel):
     total_cases: int
     mean_finding_recall: float | None = None
     mean_finding_precision: float | None = None
+    mean_symbol_recall: float | None = None
     hidden_finding_recall: float | None = None
     mean_citation_accuracy: float | None = None
     verdict_match_rate: float | None = None
@@ -308,6 +313,30 @@ def _run_batched_citation_check(
     return ordered_verdicts, calls
 
 
+def compute_case_symbol_recall(
+    case: EvalCase,
+    report: UpgradeReport,
+) -> tuple[float | None, int, int]:
+    """Deterministic, zero-LLM recall over optional GoldFinding.symbols (separate from judge)."""
+    gold_symbols = {
+        norm
+        for gf in case.gold_findings
+        for raw_sym in gf.symbols
+        if (norm := normalize_symbol(raw_sym))
+    }
+    if not gold_symbols:
+        return None, 0, 0
+    reported_symbols = {
+        norm
+        for finding in report.findings
+        for raw_sym in finding.affected_symbols
+        if (norm := normalize_symbol(raw_sym))
+    }
+    matched = len(gold_symbols & reported_symbols)
+    total = len(gold_symbols)
+    return round(matched / total, 4), matched, total
+
+
 def evaluate_report_case(
     case: EvalCase,
     report: UpgradeReport,
@@ -344,6 +373,9 @@ def evaluate_report_case(
 
     finding_recall = (matched_gold_count / gold_count) if gold_count > 0 else None
     finding_precision = (valid_reported_count / reported_count) if reported_count > 0 else None
+    symbol_recall, matched_symbol_count, gold_symbol_count = compute_case_symbol_recall(
+        case, report
+    )
 
     supported_citations = sum(1 for v in citation_verdicts if v.supported)
     citation_accuracy = (supported_citations / reported_count) if reported_count > 0 else None
@@ -370,6 +402,9 @@ def evaluate_report_case(
         valid_reported_count=valid_reported_count,
         finding_recall=round(finding_recall, 4) if finding_recall is not None else None,
         finding_precision=round(finding_precision, 4) if finding_precision is not None else None,
+        gold_symbol_count=gold_symbol_count,
+        matched_symbol_count=matched_symbol_count,
+        symbol_recall=symbol_recall,
         supported_citations=supported_citations,
         total_findings_checked=reported_count,
         citation_accuracy=(round(citation_accuracy, 4) if citation_accuracy is not None else None),
@@ -406,6 +441,7 @@ def _percentile(values: Sequence[float], pct: float) -> float | None:
 def aggregate_report_metrics(results: Sequence[ReportCaseMetrics]) -> ReportSummaryMetrics:
     recalls = [r.finding_recall for r in results if r.finding_recall is not None]
     precisions = [r.finding_precision for r in results if r.finding_precision is not None]
+    symbol_recalls = [r.symbol_recall for r in results if r.symbol_recall is not None]
     hidden_recalls = [
         r.finding_recall for r in results if r.category == "hidden" and r.finding_recall is not None
     ]
@@ -420,6 +456,7 @@ def aggregate_report_metrics(results: Sequence[ReportCaseMetrics]) -> ReportSumm
         total_cases=len(results),
         mean_finding_recall=_mean_or_none(recalls),
         mean_finding_precision=_mean_or_none(precisions),
+        mean_symbol_recall=_mean_or_none(symbol_recalls),
         hidden_finding_recall=_mean_or_none(hidden_recalls),
         mean_citation_accuracy=_mean_or_none(citations),
         verdict_match_rate=_mean_or_none(verdicts),

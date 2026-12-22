@@ -15,6 +15,7 @@ class GoldFinding(BaseModel):
     description: str
     category: FindingCategory
     gold_source_urls: list[str] = Field(default_factory=list)
+    symbols: list[str] = Field(default_factory=list)
 
 
 class EvalCase(BaseModel):
