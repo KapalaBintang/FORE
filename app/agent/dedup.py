@@ -6,6 +6,15 @@ from app.report.schema import Confidence, Finding, Severity
 _SEVERITY_RANK: dict[Severity, int] = {"high": 3, "medium": 2, "low": 1}
 _CONFIDENCE_RANK: dict[Confidence, int] = {"high": 3, "medium": 2, "low": 1}
 _WHITESPACE_RE = re.compile(r"\s+")
+_BACKTICK_TOKEN_RE = re.compile(r"`([^`]+)`")
+
+
+def _extract_backtick_tokens(description: str) -> set[str]:
+    return {
+        m.group(1).strip().lower()
+        for m in _BACKTICK_TOKEN_RE.finditer(description)
+        if m.group(1).strip()
+    }
 
 
 def normalize_symbol(symbol: str) -> str:
@@ -48,14 +57,29 @@ def deduplicate_findings(findings: Sequence[Finding]) -> list[Finding]:
         desc_key = _normalize_desc(finding.description)
 
         match_idx: int | None = None
+        incoming_tokens = _extract_backtick_tokens(finding.description)
+        best_token_overlap = -1
         for idx, existing in enumerate(merged):
             if existing.category != finding.category:
                 continue
             existing_syms = merged_sym_sets[idx]
+            # Never collapse two distinct deterministic AST/metadata findings that target
+            # different parameters/changes on the same symbol unless they share evidence_id or desc.
+            if existing.deterministic and finding.deterministic:
+                shared_ev = bool(set(existing.evidence_ids) & set(finding.evidence_ids))
+                same_desc = _normalize_desc(existing.description) == desc_key
+                if shared_ev or same_desc:
+                    match_idx = idx
+                    break
+                continue
+
             if sym_set and existing_syms and (sym_set & existing_syms):
-                match_idx = idx
-                break
-            if (
+                existing_tokens = _extract_backtick_tokens(existing.description)
+                overlap = len((incoming_tokens & existing_tokens) - sym_set)
+                if overlap > best_token_overlap:
+                    best_token_overlap = overlap
+                    match_idx = idx
+            elif (
                 not sym_set
                 and not existing_syms
                 and _normalize_desc(existing.description) == desc_key
@@ -76,7 +100,17 @@ def deduplicate_findings(findings: Sequence[Finding]) -> list[Finding]:
             if _CONFIDENCE_RANK[finding.confidence] > _CONFIDENCE_RANK[existing.confidence]
             else existing.confidence
         )
-        best_description = finding.description if incoming_higher else existing.description
+        # Prefer deterministic description over an equal-severity LLM phrasing.
+        if existing.deterministic and not finding.deterministic and not incoming_higher:
+            best_description = existing.description
+        elif (
+            finding.deterministic
+            and not existing.deterministic
+            and _SEVERITY_RANK[finding.severity] >= _SEVERITY_RANK[existing.severity]
+        ):
+            best_description = finding.description
+        else:
+            best_description = finding.description if incoming_higher else existing.description
 
         merged[match_idx] = existing.model_copy(
             update={
