@@ -5,7 +5,7 @@ import pytest
 from psycopg import sql
 
 from app.config import Settings
-from app.db.chunk_store import PostgresChunkStore
+from app.db.chunk_store import PostgresChunkStore, hnsw_index_name_for
 from app.db.llm_store import LLMUsageRecord, PostgresLLMStore
 from app.db.migrations import run_migrations
 from app.db.repository import PostgresIngestionStore
@@ -205,6 +205,8 @@ def test_chunk_store_hnsw_search_and_model_mismatch_against_postgres() -> None:
 
     store = PostgresChunkStore(url)
     embedder = HashEmbedder(model_name="test/hash-8", dimension=8)
+    idx = "__test_hnsw_8__"
+    idx_sql_name = hnsw_index_name_for(idx)
     pkg = "__test_chunk_pkg__"
     window = "1.0.0..2.0.0"
 
@@ -241,11 +243,12 @@ def test_chunk_store_hnsw_search_and_model_mismatch_against_postgres() -> None:
             embedding_model=embedder.model_name,
             embedding_dim=embedder.dimension,
             chunker_name="fixed_300_50",
+            index_name=idx,
             embedder_max_seq_length=512,
             chunks_exceeding_max_length=1,
             rebuild=True,
         )
-        meta = store.get_index_metadata()
+        meta = store.get_index_metadata(index_name=idx)
         assert meta is not None
         assert meta.embedder_max_seq_length == 512
         assert meta.chunks_exceeding_max_length == 1
@@ -255,14 +258,16 @@ def test_chunk_store_hnsw_search_and_model_mismatch_against_postgres() -> None:
             embeddings,
             embedding_model=embedder.model_name,
             embedding_dim=embedder.dimension,
+            index_name=idx,
         )
         store.upsert_chunks(
             chunks,
             embeddings,
             embedding_model=embedder.model_name,
             embedding_dim=embedder.dimension,
+            index_name=idx,
         )
-        assert store.count_chunks(package=pkg, version_window=window) == 2
+        assert store.count_chunks(package=pkg, version_window=window, index_name=idx) == 2
 
         q_vec = embedder.embed_query("Removed proxies argument from Client")
         hits = store.search_vector(
@@ -272,6 +277,7 @@ def test_chunk_store_hnsw_search_and_model_mismatch_against_postgres() -> None:
             top_k=2,
             package=pkg,
             version_window=window,
+            index_name=idx,
         )
         assert len(hits) == 2
         assert hits[0].chunk.chunk_id == "__test_chunk_1__"
@@ -282,11 +288,13 @@ def test_chunk_store_hnsw_search_and_model_mismatch_against_postgres() -> None:
                 q_vec,
                 embedding_model="different/model",
                 embedding_dim=embedder.dimension,
+                index_name=idx,
             )
     finally:
         with psycopg.connect(url) as conn, conn.cursor() as cur:
-            cur.execute("DELETE FROM chunks WHERE package = %s", (pkg,))
-            cur.execute("DELETE FROM chunk_indexes WHERE index_name = 'default'")
+            cur.execute(sql.SQL("DROP INDEX IF EXISTS {}").format(sql.Identifier(idx_sql_name)))
+            cur.execute("DELETE FROM chunks WHERE index_name = %s", (idx,))
+            cur.execute("DELETE FROM chunk_indexes WHERE index_name = %s", (idx,))
             conn.commit()
 
 
@@ -296,6 +304,8 @@ def test_vector_query_explain_matches_hnsw_index_expression() -> None:
 
     store = PostgresChunkStore(url)
     embedder = HashEmbedder(model_name="test/explain-8", dimension=8)
+    idx = "__test_explain_8__"
+    idx_sql_name = hnsw_index_name_for(idx)
     pkg = "__test_explain_pkg__"
     window = "1.0.0..2.0.0"
     chunks = [
@@ -320,6 +330,7 @@ def test_vector_query_explain_matches_hnsw_index_expression() -> None:
             embedding_model=embedder.model_name,
             embedding_dim=embedder.dimension,
             chunker_name="fixed_300_50",
+            index_name=idx,
             rebuild=True,
         )
         store.upsert_chunks(
@@ -327,6 +338,7 @@ def test_vector_query_explain_matches_hnsw_index_expression() -> None:
             embeddings,
             embedding_model=embedder.model_name,
             embedding_dim=embedder.dimension,
+            index_name=idx,
         )
 
         q_vec = embedder.embed_query("Breaking change removing API")
@@ -334,12 +346,14 @@ def test_vector_query_explain_matches_hnsw_index_expression() -> None:
             q_vec,
             embedding_dim=embedder.dimension,
             top_k=5,
+            index_name=idx,
         )
 
         with psycopg.connect(url) as conn, conn.cursor() as cur:
             cur.execute("ANALYZE chunks")
             cur.execute(
-                "SELECT indexdef FROM pg_indexes WHERE indexname = 'idx_chunks_embedding_hnsw'"
+                "SELECT indexdef FROM pg_indexes WHERE indexname = %s",
+                (idx_sql_name,),
             )
             idx_row = cur.fetchone()
             assert idx_row is not None
@@ -348,21 +362,24 @@ def test_vector_query_explain_matches_hnsw_index_expression() -> None:
             assert "vector(8)" in indexdef
             assert "vector_cosine_ops" in indexdef
 
-            # On tiny corpora Postgres's cost planner may prefer a sequential scan over
-            # traversing the HNSW graph; disabling seqscan proves the query expression is
-            # structurally eligible for the cosine HNSW expression index.
+            # On tiny corpora Postgres's cost planner may prefer a sequential/btree scan + sort
+            # over traversing the HNSW graph; disabling seqscan/bitmapscan/sort proves the query
+            # expression is structurally eligible for the cosine HNSW expression index.
             cur.execute("SET LOCAL enable_seqscan = off")
+            cur.execute("SET LOCAL enable_bitmapscan = off")
+            cur.execute("SET LOCAL enable_sort = off")
             explain_sql = sql.SQL("EXPLAIN ") + query
             cur.execute(explain_sql, params)
             plan_lines = [str(row[0]) for row in cur.fetchall()]
             plan_text = "\n".join(plan_lines)
 
-        assert "Index Scan using idx_chunks_embedding_hnsw" in plan_text
+        assert f"Index Scan using {idx_sql_name}" in plan_text
         assert "((embedding)::vector(8) <=>" in plan_text
     finally:
         with psycopg.connect(url) as conn, conn.cursor() as cur:
-            cur.execute("DELETE FROM chunks WHERE package = %s", (pkg,))
-            cur.execute("DELETE FROM chunk_indexes WHERE index_name = 'default'")
+            cur.execute(sql.SQL("DROP INDEX IF EXISTS {}").format(sql.Identifier(idx_sql_name)))
+            cur.execute("DELETE FROM chunks WHERE index_name = %s", (idx,))
+            cur.execute("DELETE FROM chunk_indexes WHERE index_name = %s", (idx,))
             conn.commit()
 
 
@@ -371,6 +388,8 @@ def test_filtered_search_returns_k_results_when_filter_drops_most_candidates() -
     run_migrations(url)
 
     store = PostgresChunkStore(url)
+    idx = "__test_filter_8__"
+    idx_sql_name = hnsw_index_name_for(idx)
     target_pkg = "__test_filter_pkg__"
     distractor_pkg = "__test_distractor_pkg__"
     target_window = "1.0.0..2.0.0"
@@ -437,6 +456,7 @@ def test_filtered_search_returns_k_results_when_filter_drops_most_candidates() -
             embedding_model=_FixedDimEmbedder.model_name,
             embedding_dim=_FixedDimEmbedder.dimension,
             chunker_name="fixed_300_50",
+            index_name=idx,
             rebuild=True,
         )
         store.upsert_chunks(
@@ -444,10 +464,11 @@ def test_filtered_search_returns_k_results_when_filter_drops_most_candidates() -
             vectors,
             embedding_model=_FixedDimEmbedder.model_name,
             embedding_dim=_FixedDimEmbedder.dimension,
+            index_name=idx,
         )
 
         # Verify retriever returns all k=5 filtered results in descending score order.
-        retriever = VectorRetriever(embedder=_FixedDimEmbedder(), store=store)
+        retriever = VectorRetriever(embedder=_FixedDimEmbedder(), store=store, index_name=idx)
         hits = retriever.retrieve(
             "breaking",
             top_k=5,
@@ -471,6 +492,7 @@ def test_filtered_search_returns_k_results_when_filter_drops_most_candidates() -
             package=target_pkg,
             version_window=target_window,
             source_types=["changelog"],
+            index_name=idx,
         )
         with psycopg.connect(url) as conn, conn.cursor() as cur:
             cur.execute("ANALYZE chunks")
@@ -483,10 +505,9 @@ def test_filtered_search_returns_k_results_when_filter_drops_most_candidates() -
         assert len(iterative_rows) == 5
     finally:
         with psycopg.connect(url) as conn, conn.cursor() as cur:
-            cur.execute(
-                "DELETE FROM chunks WHERE package IN (%s, %s)", (target_pkg, distractor_pkg)
-            )
-            cur.execute("DELETE FROM chunk_indexes WHERE index_name = 'default'")
+            cur.execute(sql.SQL("DROP INDEX IF EXISTS {}").format(sql.Identifier(idx_sql_name)))
+            cur.execute("DELETE FROM chunks WHERE index_name = %s", (idx,))
+            cur.execute("DELETE FROM chunk_indexes WHERE index_name = %s", (idx,))
             conn.commit()
 
 
