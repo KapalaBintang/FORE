@@ -187,7 +187,8 @@ def make_signals_node(
             sym_cursor: str | None = None
             sym_seen_cursors: set[str] = set()
             sym_pages = 0
-            while sym_pages < max_pages:
+            sym_max_pages = max(max_pages, 100)
+            while sym_pages < sym_max_pages:
                 sym_args: dict[str, Any] = {
                     **base_args,
                     "view": "symbols",

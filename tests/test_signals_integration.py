@@ -707,12 +707,16 @@ async def test_large_public_symbols_never_breaks_signals_and_unavailable_signals
     init_src = f"from ._big import {', '.join(all_names)}\n__all__ = {all_names!r}\n"
     big_from = (
         "class Client:\n    def __init__(self, *, proxies=None): ...\n\n"
-        + "\n".join(f"def {n}(): pass" for n in extra_names)
+        + "\n".join(
+            f"def {n}(alpha=1, beta=2, gamma=3, delta=4, epsilon=5): pass" for n in extra_names
+        )
         + "\n"
     )
     big_to = (
         "class Client:\n    def __init__(self): ...\n\n"
-        + "\n".join(f"def {n}(): pass" for n in extra_names)
+        + "\n".join(
+            f"def {n}(alpha=1, beta=2, gamma=3, delta=4, epsilon=5): pass" for n in extra_names
+        )
         + "\n"
     )
 

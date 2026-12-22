@@ -1489,7 +1489,7 @@ def _make_get_upgrade_signals_spec(context: MCPServerContext) -> ToolSpec:
         )
 
         if raw.view == "symbols":
-            sym_budget = max(120, context.max_response_tokens - 260)
+            sym_budget = max(120, context.max_response_tokens - 320)
             window_entries = all_symbol_entries[offset : offset + raw.limit]
             selected_entries: list[SymbolGroundingEntry] = []
             used_sym_tokens = 0
@@ -1515,7 +1515,7 @@ def _make_get_upgrade_signals_spec(context: MCPServerContext) -> ToolSpec:
                 metadata_complete=signals.metadata_batch.complete,
                 api_diff_complete=signals.api_batch.complete,
                 public_symbols_count=len(all_symbol_entries),
-                public_symbols=[e.symbol for e in selected_entries if not e.uncaptured],
+                public_symbols=[],
                 symbol_entries=selected_entries,
                 coverage_notes=[],
                 items=[],
