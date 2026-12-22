@@ -1,7 +1,7 @@
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from app.impact.models import ImpactResult
 from app.ingestion.models import IngestedCase
@@ -52,6 +52,18 @@ class LargeFileChange(BaseModel):
     evidence_ids: list[str] = Field(default_factory=list)
 
 
+class FindingSourceCounts(BaseModel):
+    deterministic: int = Field(default=0, ge=0)
+    llm: int = Field(default=0, ge=0)
+    total: int = Field(default=0, ge=0)
+
+
+def compute_finding_counts(findings: Sequence[Finding]) -> FindingSourceCounts:
+    det = sum(1 for f in findings if f.deterministic)
+    total = len(findings)
+    return FindingSourceCounts(deterministic=det, llm=total - det, total=total)
+
+
 class Coverage(BaseModel):
     sources_found: list[str] = Field(default_factory=list)
     sources_missing: list[str] = Field(default_factory=list)
@@ -81,6 +93,7 @@ class UpgradeReport(BaseModel):
     summary: str
     verification: VerificationStatus = "skipped"
     verification_reason: str | None = None
+    finding_counts: FindingSourceCounts = Field(default_factory=FindingSourceCounts)
     findings: list[Finding] = Field(default_factory=list)
     large_file_changes: list[LargeFileChange] = Field(default_factory=list)
     regressions: list[Regression] = Field(default_factory=list)
@@ -89,6 +102,11 @@ class UpgradeReport(BaseModel):
     not_found: list[str] = Field(default_factory=list)
     impact: ImpactResult | None = None
     run_trace: dict[str, Any] | None = None
+
+    @model_validator(mode="after")
+    def _sync_finding_counts(self) -> "UpgradeReport":
+        self.finding_counts = compute_finding_counts(self.findings)
+        return self
 
 
 def compute_coverage_from_sources(

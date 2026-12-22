@@ -1406,6 +1406,7 @@ class SignalEvidenceItem(EvidenceItem):
     severity: Severity
     confidence: Confidence
     affected_symbols: list[str] = Field(default_factory=list)
+    evidence_urls: list[str] = Field(default_factory=list)
     title: str | None = None
     description: str
 
@@ -1480,16 +1481,25 @@ def _make_get_upgrade_signals_spec(context: MCPServerContext) -> ToolSpec:
                     severity=finding.severity,
                     confidence=finding.confidence,
                     affected_symbols=list(finding.affected_symbols),
+                    evidence_urls=list(finding.evidence)
+                    if finding.evidence
+                    else ([url] if url else []),
                     title=stored.title if stored is not None else None,
                     description=finding.description,
                 )
             )
+
+        def _clip_signal_item(item: SignalEvidenceItem, budget: int) -> SignalEvidenceItem:
+            # Ensure a grouped signal item with many symbols/URLs always makes forward progress.
+            clipped_snippet, _ = clip_text_to_tokens(item.snippet, max(24, budget // 4))
+            return item.model_copy(update={"snippet": clipped_snippet})
 
         selected, truncated, next_cursor, next_hint, _ = pack_bounded_items(
             items,
             limit=raw.limit,
             offset=offset,
             max_tokens=context.max_response_tokens,
+            clip_oversized_first=_clip_signal_item,
         )
         cov_notes: list[str] = []
         for note in (*signals.metadata_batch.coverage_notes, *signals.api_batch.coverage_notes):

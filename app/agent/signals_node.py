@@ -127,6 +127,7 @@ def make_signals_node(
                         untrusted=False,
                     )
                 )
+                raw_ev_urls = [str(u) for u in raw_item.get("evidence_urls", []) if str(u).strip()]
                 collected_findings.append(
                     Finding(
                         id=finding_id,
@@ -134,7 +135,7 @@ def make_signals_node(
                         severity=raw_item["severity"],
                         description=desc,
                         affected_symbols=list(raw_item.get("affected_symbols", [])),
-                        evidence=[url],
+                        evidence=raw_ev_urls or [url],
                         evidence_ids=[ev_id],
                         confidence=raw_item.get("confidence", "high"),
                         deterministic=True,

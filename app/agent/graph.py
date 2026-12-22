@@ -40,7 +40,7 @@ from app.agent.synthesize import build_deterministic_report, make_synthesize_nod
 from app.agent.trace import NodeStreamEvent, build_run_trace, wrap_traced_node
 from app.agent.verify import make_verify_node
 from app.llm.base import LLMClient
-from app.report.schema import VerificationStatus
+from app.report.schema import VerificationStatus, compute_finding_counts
 
 _SUPPORTED_FINDING_RE = re.compile(r"\bsupported\s+finding\(s\)", re.IGNORECASE)
 _SUPPORTED_BREAKING_RE = re.compile(r"\bsupported\s+breaking\s+findings\b", re.IGNORECASE)
@@ -190,6 +190,7 @@ def make_finalize_node(clock_fn: ClockFn = time.monotonic) -> NodeFn:
                 "summary": summary,
                 "verification": verification,
                 "verification_reason": verification_reason,
+                "finding_counts": compute_finding_counts(report.findings),
                 "run_trace": trace.model_dump(mode="json"),
             }
         )

@@ -43,6 +43,7 @@ class FuncSpec:
     name: str
     is_async: bool
     params: list[ParamSpec] = field(default_factory=list)
+    lineno: int | None = None
 
 
 @dataclass(slots=True)
@@ -152,6 +153,7 @@ def _extract_func_spec(
         name=node.name,
         is_async=isinstance(node, ast.AsyncFunctionDef),
         params=params,
+        lineno=getattr(node, "lineno", None),
     )
 
 
@@ -572,6 +574,12 @@ def diff_public_api(
     evidence: list[StoredEvidence] = []
     symbols_checked = 0
     finding_idx = 1
+    # Collect removed-parameter hits so removals of the same param across many functions
+    # are grouped into one finding with a symbol list and one evidence URL per symbol.
+    param_removed_groups: dict[
+        str,
+        list[tuple[str, str, int | None, Sequence[str | None]]],
+    ] = {}
 
     def _add_finding(
         *,
@@ -582,9 +590,14 @@ def diff_public_api(
         symbol: str,
         description: str,
         evidence_urls: Sequence[str | None],
+        affected_symbols: Sequence[str] | None = None,
+        exact_evidence_urls: Sequence[str] | None = None,
     ) -> None:
         nonlocal finding_idx
-        urls = _dedupe_urls([*evidence_urls, compare_url])
+        if exact_evidence_urls is not None:
+            urls = list(exact_evidence_urls)
+        else:
+            urls = _dedupe_urls([*evidence_urls, compare_url])
         primary_url = urls[0] if urls else "https://github.com"
         ev_id = make_evidence_id(f"signal:{key}", primary_url, version_window)
         ev = StoredEvidence(
@@ -605,7 +618,9 @@ def diff_public_api(
                 category=category,
                 severity=severity,
                 description=description,
-                affected_symbols=[symbol],
+                affected_symbols=list(affected_symbols)
+                if affected_symbols is not None
+                else [symbol],
                 evidence=urls or [primary_url],
                 evidence_ids=[ev.evidence_id],
                 confidence=confidence,
@@ -613,6 +628,34 @@ def diff_public_api(
             )
         )
         finding_idx += 1
+
+    def _record_signature_changes(
+        *,
+        qual_symbol: str,
+        old_spec: FuncSpec,
+        new_spec: FuncSpec,
+        from_url: str | None,
+        to_url: str | None,
+        ev_urls: Sequence[str | None],
+    ) -> None:
+        for cat, sev, conf, key, desc in _diff_func_signatures(qual_symbol, old_spec, new_spec):
+            if key.startswith("param_removed:"):
+                param_name = key.rsplit(":", 1)[-1]
+                primary_base = normalize_url(to_url or from_url or compare_url or "")
+                line = new_spec.lineno if to_url else old_spec.lineno
+                param_removed_groups.setdefault(param_name, []).append(
+                    (qual_symbol, primary_base, line, ev_urls)
+                )
+                continue
+            _add_finding(
+                category=cat,
+                severity=sev,
+                confidence=conf,
+                key=key,
+                symbol=qual_symbol,
+                description=desc,
+                evidence_urls=ev_urls,
+            )
 
     for pub_name in sorted(from_map.symbols):
         from_sym = from_map.symbols[pub_name]
@@ -708,16 +751,14 @@ def diff_public_api(
         new_cls = new_defs.classes.get(to_sym.defining_symbol)
 
         if old_fn is not None and new_fn is not None:
-            for cat, sev, conf, key, desc in _diff_func_signatures(pub_name, old_fn, new_fn):
-                _add_finding(
-                    category=cat,
-                    severity=sev,
-                    confidence=conf,
-                    key=key,
-                    symbol=pub_name,
-                    description=desc,
-                    evidence_urls=ev_urls,
-                )
+            _record_signature_changes(
+                qual_symbol=pub_name,
+                old_spec=old_fn,
+                new_spec=new_fn,
+                from_url=from_def_url,
+                to_url=to_def_url,
+                ev_urls=ev_urls,
+            )
         elif old_cls is not None and new_cls is not None:
             for meth_name in sorted(old_cls.methods):
                 if symbols_checked >= resolved_limits.max_symbols:
@@ -740,18 +781,14 @@ def diff_public_api(
                         evidence_urls=ev_urls,
                     )
                     continue
-                for cat, sev, conf, key, desc in _diff_func_signatures(
-                    meth_qual, old_cls.methods[meth_name], new_cls.methods[meth_name]
-                ):
-                    _add_finding(
-                        category=cat,
-                        severity=sev,
-                        confidence=conf,
-                        key=key,
-                        symbol=meth_qual,
-                        description=desc,
-                        evidence_urls=ev_urls,
-                    )
+                _record_signature_changes(
+                    qual_symbol=meth_qual,
+                    old_spec=old_cls.methods[meth_name],
+                    new_spec=new_cls.methods[meth_name],
+                    from_url=from_def_url,
+                    to_url=to_def_url,
+                    ev_urls=ev_urls,
+                )
         elif (old_fn is not None and new_cls is not None) or (
             old_cls is not None and new_fn is not None
         ):
@@ -764,6 +801,52 @@ def diff_public_api(
                 description=f"Public symbol `{pub_name}` changed between function and class.",
                 evidence_urls=ev_urls,
             )
+
+    for param_name in sorted(param_removed_groups):
+        entries = sorted(param_removed_groups[param_name], key=lambda item: item[0])
+        if len(entries) == 1:
+            sym, _, _, ev_urls = entries[0]
+            _add_finding(
+                category="signature_changed",
+                severity="high",
+                confidence="high",
+                key=f"param_removed:{sym}:{param_name}",
+                symbol=sym,
+                description=f"Removed parameter `{param_name}` from `{sym}`.",
+                evidence_urls=ev_urls,
+            )
+            continue
+
+        symbols = [item[0] for item in entries]
+        base_url_counts: dict[str, int] = {}
+        for _, base_url, _, _ in entries:
+            if base_url:
+                base_url_counts[base_url] = base_url_counts.get(base_url, 0) + 1
+
+        per_symbol_urls: list[str] = []
+        for _, base_url, lineno, _ in entries:
+            if not base_url:
+                url = compare_url or "https://github.com"
+            elif base_url_counts.get(base_url, 0) > 1 and lineno is not None:
+                url = f"{base_url}#L{lineno}"
+            else:
+                url = base_url
+            per_symbol_urls.append(url)
+
+        sym_list = ", ".join(f"`{s}`" for s in symbols)
+        _add_finding(
+            category="signature_changed",
+            severity="high",
+            confidence="high",
+            key=f"param_removed_group:{param_name}:{','.join(symbols)}",
+            symbol=f"{param_name} ({len(symbols)} symbols)",
+            description=(
+                f"Removed parameter `{param_name}` from {len(symbols)} public symbols: {sym_list}."
+            ),
+            evidence_urls=(),
+            affected_symbols=symbols,
+            exact_evidence_urls=per_symbol_urls,
+        )
 
     coverage_notes.append(OUT_OF_SCOPE_NOTE)
 

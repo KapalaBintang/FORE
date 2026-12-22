@@ -13,7 +13,7 @@ from app.agent.synthesize import derive_verdict_from_findings
 from app.llm.base import ChatMessage, LLMClient
 from app.llm.exceptions import LLMError
 from app.mcp_server.models import clip_text_to_tokens
-from app.report.schema import Finding
+from app.report.schema import Finding, compute_finding_counts
 
 
 class CitationCheckDecision(BaseModel):
@@ -182,11 +182,17 @@ def make_verify_node(
                 update={
                     "verdict": recomputed_verdict,
                     "findings": checked,
+                    "finding_counts": compute_finding_counts(checked),
                     "not_found": not_found,
                 }
             )
         elif report is not None:
-            report = report.model_copy(update={"findings": checked})
+            report = report.model_copy(
+                update={
+                    "findings": checked,
+                    "finding_counts": compute_finding_counts(checked),
+                }
+            )
 
         if report is not None and failure_reason is not None:
             not_found = list(report.not_found)

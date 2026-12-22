@@ -479,13 +479,23 @@ async def test_graph_and_impact_scan_detect_client_proxies_across_multipage_sign
     )
     report = final["report"]
     assert report is not None
-    # All deterministic signals (metadata + 2 Client + 2 get + 2 post = 8) collected across pages.
+    # All deterministic signals (metadata + grouped proxies/cert + app) collected across pages.
     assert final["signals_seen"] == final["signals_total"]
-    assert final["signals_total"] >= 7
-    assert any(
-        "`proxies`" in f.description and f.affected_symbols == ["httpx.Client.__init__"]
+    assert final["signals_total"] >= 5
+    proxies_findings = [
+        f
         for f in report.findings
-    )
+        if "`proxies`" in f.description and "httpx.Client.__init__" in f.affected_symbols
+    ]
+    assert len(proxies_findings) == 1
+    assert set(proxies_findings[0].affected_symbols) == {
+        "httpx.Client.__init__",
+        "httpx.get",
+        "httpx.post",
+    }
+    assert len(proxies_findings[0].evidence) == 3
+    assert report.finding_counts.deterministic == len(report.findings)
+    assert report.finding_counts.llm == 0
     assert any(
         "`app`" in f.description and f.affected_symbols == ["httpx.Client.__init__"]
         for f in report.findings
