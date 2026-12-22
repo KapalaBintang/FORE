@@ -161,6 +161,9 @@ class AgentState(TypedDict, total=False):
     evidence: Annotated[list[EvidenceRecord], merge_evidence]
     source_outcomes: Annotated[list[SourceOutcome], append_outcomes]
     findings: list[Finding]
+    signals_seen: int
+    signals_total: int
+    signals_capped: bool
     regressions: list[Regression]
     coverage: Coverage | None
     unclassified_notes: list[str]
@@ -212,6 +215,9 @@ def initial_agent_state(
         evidence=[],
         source_outcomes=[],
         findings=[],
+        signals_seen=0,
+        signals_total=0,
+        signals_capped=False,
         regressions=[],
         coverage=None,
         unclassified_notes=[],

@@ -6,10 +6,16 @@ from app.agent.nodes import NodeFn, call_tool_with_retry
 from app.agent.state import AgentState, EvidenceRecord
 from app.report.schema import Finding
 
+DEFAULT_SIGNALS_MAX_PAGES = 20
+DEFAULT_SIGNALS_MAX_ITEMS = 500
+
 
 def make_signals_node(
     gateway: ToolGateway,
     evidence_store: EvidenceStore,
+    *,
+    max_pages: int = DEFAULT_SIGNALS_MAX_PAGES,
+    max_items: int = DEFAULT_SIGNALS_MAX_ITEMS,
 ) -> NodeFn:
     """Run deterministic metadata + AST API diff signals via ToolGateway (zero LLM calls)."""
 
@@ -17,101 +23,180 @@ def make_signals_node(
         if not state.get("signals_enabled", True):
             return {"steps_used": 1}
 
-        args: dict[str, Any] = {
+        base_args: dict[str, Any] = {
             "package": state["package"],
             "from_version": state["from_version"],
             "to_version": state["to_version"],
             "limit": 50,
         }
         if state.get("repo_override"):
-            args["repo_override"] = state["repo_override"]
+            base_args["repo_override"] = state["repo_override"]
 
-        result, _ = await call_tool_with_retry(gateway, "get_upgrade_signals", args)
         coverage = state.get("coverage")
-
-        if not result.ok:
-            # Do not fail the run if signals tool is unavailable; record note in coverage.
-            if coverage is not None and result.error is not None:
-                note = f"Deterministic signals unavailable ({result.error.code})."
-                if note not in coverage.truncation_notes:
-                    coverage = coverage.model_copy(
-                        update={
-                            "truncation_notes": [*coverage.truncation_notes, note],
-                        }
-                    )
-            update: dict[str, Any] = {"steps_used": 1}
-            if coverage is not None:
-                update["coverage"] = coverage
-            return update
-
-        data = result.data
         new_records: list[EvidenceRecord] = []
-        new_findings: list[Finding] = list(state.get("findings", []))
+        existing_findings: list[Finding] = list(state.get("findings", []))
+        collected_findings: list[Finding] = []
+        seen_item_keys: set[tuple[str, str]] = set()
+        cov_notes: list[str] = []
 
-        for raw_item in data.get("items", []):
-            ev_id = str(raw_item.get("evidence_id", ""))
-            url = str(raw_item.get("url", ""))
-            desc = str(raw_item.get("description") or raw_item.get("snippet") or "")
-            if not ev_id or not url or not desc:
-                continue
+        cursor: str | None = None
+        seen_cursors: set[str] = set()
+        pages_fetched = 0
+        total_items: int | None = None
+        cap_hit = False
+        cap_reason: str | None = None
+        upstream_truncated = False
 
-            stored = StoredEvidence(
-                evidence_id=ev_id,
-                source_group="signals",
-                source_type="signal",
-                url=url,
-                title=str(raw_item.get("title") or raw_item.get("category") or "signal"),
-                snippet=str(raw_item.get("snippet") or desc),
-                full_text=desc,
-                untrusted=False,
-                metadata={"deterministic": True},
-            )
-            evidence_store.put(stored)
-            new_records.append(
-                EvidenceRecord.bounded(
+        while pages_fetched < max_pages and len(collected_findings) < max_items:
+            page_args = dict(base_args)
+            if cursor is not None:
+                page_args["cursor"] = cursor
+
+            result, _ = await call_tool_with_retry(gateway, "get_upgrade_signals", page_args)
+            if not result.ok:
+                err_code = result.error.code if result.error is not None else "unknown_error"
+                if pages_fetched == 0:
+                    if coverage is not None:
+                        note = f"Deterministic signals unavailable ({err_code})."
+                        if note not in coverage.truncation_notes:
+                            coverage = coverage.model_copy(
+                                update={"truncation_notes": [*coverage.truncation_notes, note]}
+                            )
+                    update: dict[str, Any] = {
+                        "steps_used": 1,
+                        "signals_seen": 0,
+                        "signals_total": 0,
+                        "signals_capped": False,
+                    }
+                    if coverage is not None:
+                        update["coverage"] = coverage
+                    return update
+                cap_hit = True
+                cap_reason = f"page {pages_fetched + 1} failed ({err_code})"
+                break
+
+            pages_fetched += 1
+            data = result.data
+            if total_items is None and data.get("total_items") is not None:
+                total_items = int(data["total_items"])
+
+            for note in data.get("coverage_notes", []):
+                text = str(note).strip()
+                if text and text not in cov_notes:
+                    cov_notes.append(text)
+
+            for raw_item in data.get("items", []):
+                if len(collected_findings) >= max_items:
+                    cap_hit = True
+                    cap_reason = f"max_items={max_items}"
+                    break
+                ev_id = str(raw_item.get("evidence_id", ""))
+                url = str(raw_item.get("url", ""))
+                desc = str(raw_item.get("description") or raw_item.get("snippet") or "")
+                if not ev_id or not url or not desc:
+                    continue
+                finding_id = str(
+                    raw_item.get("finding_id") or f"SIG-{len(collected_findings) + 1:03d}"
+                )
+                item_key = (finding_id, ev_id)
+                if item_key in seen_item_keys:
+                    continue
+                seen_item_keys.add(item_key)
+
+                stored = StoredEvidence(
                     evidence_id=ev_id,
                     source_group="signals",
                     source_type="signal",
                     url=url,
-                    title=stored.title,
-                    snippet=stored.snippet,
-                    raw_text=desc,
+                    title=str(raw_item.get("title") or raw_item.get("category") or "signal"),
+                    snippet=str(raw_item.get("snippet") or desc),
+                    full_text=desc,
                     untrusted=False,
+                    metadata={"deterministic": True},
                 )
-            )
-            new_findings.append(
-                Finding(
-                    id=str(raw_item.get("finding_id") or f"SIG-{len(new_findings) + 1:03d}"),
-                    category=raw_item["category"],
-                    severity=raw_item["severity"],
-                    description=desc,
-                    affected_symbols=list(raw_item.get("affected_symbols", [])),
-                    evidence=[url],
-                    evidence_ids=[ev_id],
-                    confidence=raw_item.get("confidence", "high"),
-                    deterministic=True,
+                evidence_store.put(stored)
+                new_records.append(
+                    EvidenceRecord.bounded(
+                        evidence_id=ev_id,
+                        source_group="signals",
+                        source_type="signal",
+                        url=url,
+                        title=stored.title,
+                        snippet=stored.snippet,
+                        raw_text=desc,
+                        untrusted=False,
+                    )
                 )
+                collected_findings.append(
+                    Finding(
+                        id=finding_id,
+                        category=raw_item["category"],
+                        severity=raw_item["severity"],
+                        description=desc,
+                        affected_symbols=list(raw_item.get("affected_symbols", [])),
+                        evidence=[url],
+                        evidence_ids=[ev_id],
+                        confidence=raw_item.get("confidence", "high"),
+                        deterministic=True,
+                    )
+                )
+
+            next_cursor = data.get("next_cursor")
+            if not next_cursor:
+                # Only treat truncated=True on the final page as genuine upstream truncation
+                # (e.g. AST file/byte/symbol cap), never intermediate token-budget pagination.
+                if bool(data.get("truncated")) and not data.get("next_page_hint"):
+                    upstream_truncated = True
+                break
+
+            next_cursor_str = str(next_cursor)
+            if next_cursor_str in seen_cursors:
+                cap_hit = True
+                cap_reason = "repeated pagination cursor"
+                break
+            seen_cursors.add(next_cursor_str)
+            cursor = next_cursor_str
+
+            if pages_fetched >= max_pages:
+                cap_hit = True
+                cap_reason = f"max_pages={max_pages}"
+                break
+            if len(collected_findings) >= max_items:
+                cap_hit = True
+                cap_reason = f"max_items={max_items}"
+                break
+
+        seen_count = len(collected_findings)
+        reported_total = total_items if total_items is not None else seen_count
+        if seen_count < reported_total and not cap_hit:
+            cap_hit = True
+            cap_reason = cap_reason or "incomplete pagination"
+
+        if cap_hit:
+            cov_notes.append(
+                f"Deterministic signals capped: collected {seen_count}/{reported_total} "
+                f"signal finding(s) ({cap_reason or f'max_pages={max_pages}'}); "
+                "remaining deterministic findings were not included."
             )
 
-        cov_notes = [str(n) for n in data.get("coverage_notes", []) if str(n).strip()]
-        if bool(data.get("truncated")) and data.get("next_page_hint"):
-            cov_notes.append(str(data["next_page_hint"]))
-
-        if coverage is not None and cov_notes:
+        if coverage is not None and (cov_notes or cap_hit or upstream_truncated):
             merged_notes = list(coverage.truncation_notes)
             for note in cov_notes:
                 if note not in merged_notes:
                     merged_notes.append(note)
             coverage = coverage.model_copy(
                 update={
-                    "truncated": coverage.truncated or bool(data.get("truncated")),
+                    "truncated": coverage.truncated or cap_hit or upstream_truncated,
                     "truncation_notes": merged_notes,
                 }
             )
 
         out: dict[str, Any] = {
             "evidence": new_records,
-            "findings": new_findings,
+            "findings": [*existing_findings, *collected_findings],
+            "signals_seen": seen_count,
+            "signals_total": reported_total,
+            "signals_capped": cap_hit,
             "steps_used": 1,
         }
         if coverage is not None:

@@ -96,6 +96,21 @@ def _render_findings_only_prompt(
     return "\n".join(lines)
 
 
+def _apply_signals_cap_caveat(summary: str, coverage: Coverage) -> str:
+    cap_notes = [
+        note
+        for note in coverage.truncation_notes
+        if note.startswith(("Deterministic signals capped:", "Deterministic signals incomplete:"))
+    ]
+    if not cap_notes:
+        return summary
+    clean = summary.strip()
+    for note in cap_notes:
+        if note not in clean:
+            clean = f"{clean} {note}".strip() if clean else note
+    return clean
+
+
 def build_deterministic_report(
     state: AgentState,
     *,
@@ -137,7 +152,7 @@ def build_deterministic_report(
 
     draft = LLMReportDraft(
         verdict=verdict,
-        summary=" ".join(parts).strip(),
+        summary=_apply_signals_cap_caveat(" ".join(parts).strip(), coverage),
         findings=findings,
         regressions=regressions,
         recommended_steps=(
@@ -240,7 +255,7 @@ def make_synthesize_node(
 
         draft = LLMReportDraft(
             verdict=proposed_verdict,
-            summary=parsed.summary,
+            summary=_apply_signals_cap_caveat(parsed.summary, coverage),
             findings=findings,
             regressions=regressions,
             recommended_steps=parsed.recommended_steps,
