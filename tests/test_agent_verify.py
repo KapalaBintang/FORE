@@ -329,3 +329,78 @@ async def test_verify_receives_full_cited_changelog_text_intact_across_many_find
     assert "The deprecated `proxies` argument has been removed." in user_prompt
     assert "JSON request bodies now use a compact representation." in user_prompt
     assert changelog_full.strip() in user_prompt
+
+
+@pytest.mark.asyncio
+async def test_unsupported_findings_marked_inline_with_reason_and_ordered_after_supported() -> None:
+    import json
+
+    from app.agent.graph import make_finalize_node
+    from app.agent.trace import NodeTraceEntry
+    from app.report.render import render_report_markdown
+
+    coverage = Coverage(
+        sources_found=["mapped_tags", "releases", "changelog", "compare"],
+        sources_missing=[],
+        is_low_coverage=False,
+    )
+    f_unsupported_high = Finding(
+        id="F-001",
+        category="signature_changed",
+        severity="high",
+        description="verify no longer accepts string paths.",
+        affected_symbols=["httpx.Client"],
+        evidence=["https://github.com/encode/httpx/blob/0.28.0/CHANGELOG.md"],
+        evidence_ids=["ev_cl"],
+        unsupported=True,
+        verification_note="Changelog says string paths are deprecated, not removed.",
+    )
+    f_supported_med = Finding(
+        id="F-002",
+        category="behavior_changed",
+        severity="medium",
+        description="JSON request bodies now use a compact representation.",
+        affected_symbols=["httpx.Request"],
+        evidence=["https://github.com/encode/httpx/blob/0.28.0/CHANGELOG.md"],
+        evidence_ids=["ev_cl"],
+        unsupported=False,
+    )
+
+    state = initial_agent_state("httpx", "0.27.0", "0.28.0")
+    state["findings"] = [f_unsupported_high, f_supported_med]
+    state["unsupported_finding_ids"] = ["F-001"]
+    state["coverage"] = coverage
+    state["node_traces"] = [
+        NodeTraceEntry(node="classify", status="ran", llm_requests=1, tokens=500),
+        NodeTraceEntry(node="synthesize", status="ran", llm_requests=1, tokens=200),
+        NodeTraceEntry(node="verify", status="ran", llm_requests=1, tokens=200),
+    ]
+    state["report"] = UpgradeReport(
+        package="httpx",
+        from_version="0.27.0",
+        to_version="0.28.0",
+        mode="agent",
+        verdict="medium",
+        summary="Verified summary.",
+        findings=[f_unsupported_high, f_supported_med],
+        coverage=coverage,
+    )
+
+    out = await make_finalize_node()(state)
+    report = out["report"]
+    assert report is not None
+
+    # Unsupported findings are kept (never deleted), ordered AFTER supported findings.
+    assert [f.id for f in report.findings] == ["F-002", "F-001"]
+    assert report.findings[0].verification == "supported"
+    assert report.findings[1].verification == "unsupported"
+
+    payload = json.loads(report.model_dump_json())
+    assert payload["findings"][0]["verification"] == "supported"
+    assert payload["findings"][1]["verification"] == "unsupported"
+
+    md = render_report_markdown(report)
+    findings_block = md.split("## Findings", 1)[1].split("## Regressions", 1)[0]
+    assert findings_block.index("F-002") < findings_block.index("F-001")
+    assert 'verification="unsupported"' in findings_block
+    assert "Changelog says string paths are deprecated, not removed." in findings_block

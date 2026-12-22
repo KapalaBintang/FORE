@@ -10,6 +10,7 @@ Verdict = Literal["low", "medium", "high", "unknown"]
 Severity = Literal["low", "medium", "high"]
 Confidence = Literal["low", "medium", "high"]
 VerificationStatus = Literal["ran", "skipped"]
+FindingVerificationStatus = Literal["supported", "unsupported", "unverified"]
 GroundingStatus = Literal["grounded", "symbol_not_found"]
 SignalsStatus = Literal["ok", "unavailable", "disabled"]
 FindingCategory = Literal[
@@ -37,9 +38,18 @@ class Finding(BaseModel):
     confidence: Confidence = "medium"
     deterministic: bool = False
     unsupported: bool = False
+    verification: FindingVerificationStatus | None = None
     verification_note: str | None = None
     grounding: GroundingStatus | None = None
     grounding_note: str | None = None
+
+    @model_validator(mode="after")
+    def _sync_verification_flag(self) -> "Finding":
+        if self.unsupported:
+            self.verification = "unsupported"
+        elif self.verification == "unsupported":
+            self.unsupported = True
+        return self
 
 
 class Regression(BaseModel):

@@ -35,7 +35,11 @@ def render_report_markdown(report: UpgradeReport) -> str:
     else:
         ordered = sorted(
             report.findings,
-            key=lambda f: (_SEVERITY_RANK.get(f.severity, 3), f.id),
+            key=lambda f: (
+                1 if (f.unsupported or f.verification == "unsupported") else 0,
+                _SEVERITY_RANK.get(f.severity, 3),
+                f.id,
+            ),
         )
         for finding in ordered:
             symbols = (
@@ -43,10 +47,15 @@ def render_report_markdown(report: UpgradeReport) -> str:
                 if finding.affected_symbols
                 else ""
             )
+            is_unsupported = finding.unsupported or finding.verification == "unsupported"
+            verif_inline = ' | verification="unsupported"' if is_unsupported else ""
             lines.append(
                 f"- **[{finding.severity.upper()}] {finding.category}** (`{finding.id}`, "
-                f"confidence: {finding.confidence}{symbols}): {finding.description}"
+                f"confidence: {finding.confidence}{verif_inline}{symbols}): {finding.description}"
             )
+            if is_unsupported:
+                reason = finding.verification_note or "citation check failed"
+                lines.append(f'  - Verification (`verification="unsupported"`): {reason}')
             if finding.evidence:
                 links = ", ".join(finding.evidence)
                 lines.append(f"  - Evidence: {links}")

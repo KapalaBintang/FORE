@@ -207,6 +207,23 @@ def make_finalize_node(clock_fn: ClockFn = time.monotonic) -> NodeFn:
             package=state["package"],
             public_symbols=state.get("public_api_symbols", []),
         )
+        tagged_findings = [
+            f.model_copy(
+                update={
+                    "verification": (
+                        "unsupported"
+                        if f.unsupported
+                        else ("supported" if verification == "ran" else "unverified")
+                    )
+                }
+            )
+            for f in grounded_findings
+        ]
+        # Order supported/unverified findings before unsupported ones (never delete them).
+        ordered_findings = sorted(
+            tagged_findings,
+            key=lambda f: 1 if f.unsupported else 0,
+        )
         report = report.model_copy(
             update={
                 "summary": summary,
@@ -214,8 +231,8 @@ def make_finalize_node(clock_fn: ClockFn = time.monotonic) -> NodeFn:
                 "verification_reason": verification_reason,
                 "signals_status": signals_status,
                 "signals_unavailable_reason": signals_unavailable_reason,
-                "findings": grounded_findings,
-                "finding_counts": compute_finding_counts(grounded_findings),
+                "findings": ordered_findings,
+                "finding_counts": compute_finding_counts(ordered_findings),
                 "run_trace": trace.model_dump(mode="json"),
             }
         )

@@ -130,7 +130,11 @@ def make_verify_node(
                     else "finding has no cited evidence_ids"
                 )
                 flagged = finding.model_copy(
-                    update={"unsupported": True, "verification_note": note}
+                    update={
+                        "unsupported": True,
+                        "verification": "unsupported",
+                        "verification_note": note,
+                    }
                 )
                 checked.append(flagged)
                 unsupported_ids.append(flagged.id)
@@ -195,6 +199,7 @@ def make_verify_node(
                         flagged = finding.model_copy(
                             update={
                                 "unsupported": True,
+                                "verification": "unsupported",
                                 "verification_note": decision.reason.strip()
                                 or "citation does not support finding",
                             }
@@ -203,8 +208,15 @@ def make_verify_node(
                         if flagged.id not in unsupported_ids:
                             unsupported_ids.append(flagged.id)
                     else:
-                        updated_checked.append(finding)
+                        updated_checked.append(
+                            finding.model_copy(update={"verification": "supported"})
+                        )
                 checked = updated_checked
+        elif failure_reason is None:
+            checked = [
+                f if f.unsupported else f.model_copy(update={"verification": "supported"})
+                for f in checked
+            ]
 
         # Update report immediately so unsupported findings are flagged and excluded from verdict.
         report = state.get("report")
