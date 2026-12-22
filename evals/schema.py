@@ -28,6 +28,7 @@ class EvalCase(BaseModel):
     split: CaseSplit | None = None
     notes: str = ""
     snapshot_path: str | None = None
+    snapshot_sha256: str | None = None
 
     @property
     def version_window(self) -> str:

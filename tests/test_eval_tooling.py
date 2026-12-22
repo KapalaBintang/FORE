@@ -1,0 +1,207 @@
+import hashlib
+import json
+from datetime import date
+from pathlib import Path
+
+from typer.testing import CliRunner
+
+from app.cli import app as cli_app
+from app.ingestion.models import ChangedFile, SnapshotFileContent
+from app.ingestion.snapshot import export_snapshot_with_stats
+from tests.test_mcp_tools import make_fixture_case, populate_memory_store
+
+
+def _write_case_snapshot(
+    snap_dir: Path, *, snapshot_date: date = date(2026, 3, 20)
+) -> tuple[Path, str]:
+    case = make_fixture_case()
+    assert case.compare_result is not None
+    case.compare_result.files.append(ChangedFile(filename="httpx/__init__.py", status="modified"))
+    stats = export_snapshot_with_stats(
+        populate_memory_store(case),
+        "httpx",
+        "0.27.0",
+        "0.28.0",
+        snap_dir,
+        snapshot_date=snapshot_date,
+        file_contents=[
+            SnapshotFileContent(
+                path="httpx/__init__.py",
+                from_ref="0.27.0",
+                to_ref="0.28.0",
+                from_content="def old(): pass\n",
+                to_content="",
+                from_url="https://github.com/encode/httpx/blob/0.27.0/httpx/__init__.py",
+                to_url="https://github.com/encode/httpx/blob/0.28.0/httpx/__init__.py",
+            )
+        ],
+    )
+    digest = hashlib.sha256(stats.path.read_bytes()).hexdigest()
+    return stats.path, digest
+
+
+def test_eval_validate_checks_all_dataset_rules_and_cli(tmp_path: Path) -> None:
+    from evals.validate import validate_eval_dataset
+
+    # 1. Valid dataset with 2 cases (dev + test), valid sha256, URLs present in snapshot.
+    snap_ok_dir = tmp_path / "snaps" / "case-ok"
+    snap_ok, sha_ok = _write_case_snapshot(snap_ok_dir)
+
+    snap_ctrl_dir = tmp_path / "snaps" / "case-ctrl"
+    snap_ctrl, sha_ctrl = _write_case_snapshot(snap_ctrl_dir)
+
+    valid_dataset = tmp_path / "valid.jsonl"
+    valid_rows = [
+        {
+            "id": "case-ok",
+            "package": "httpx",
+            "from_version": "0.27.0",
+            "to_version": "0.28.0",
+            "category": "major",
+            "split": "dev",
+            "expected_verdict": "high",
+            "snapshot_path": str(snap_ok),
+            "snapshot_sha256": sha_ok,
+            "gold_findings": [
+                {
+                    "description": "Removed proxies parameter.",
+                    "category": "signature_changed",
+                    "gold_source_urls": [
+                        "https://github.com/encode/httpx/blob/0.28.0/CHANGELOG.md#0280",
+                        "https://github.com/encode/httpx/blob/0.27.0/httpx/__init__.py",
+                    ],
+                }
+            ],
+        },
+        {
+            "id": "case-ctrl",
+            "package": "httpx",
+            "from_version": "0.27.0",
+            "to_version": "0.28.0",
+            "category": "minor_control",
+            "split": "test",
+            "expected_verdict": "low",
+            "snapshot_path": str(snap_ctrl),
+            "snapshot_sha256": sha_ctrl,
+            "gold_findings": [],
+        },
+    ]
+    valid_dataset.write_text("\n".join(json.dumps(r) for r in valid_rows) + "\n", encoding="utf-8")
+
+    ok_result = validate_eval_dataset(valid_dataset)
+    assert ok_result.ok is True
+    assert ok_result.violations == []
+
+    runner = CliRunner()
+    cli_ok = runner.invoke(cli_app, ["eval-validate", str(valid_dataset)])
+    assert cli_ok.exit_code == 0, cli_ok.stdout
+
+    # 2. Invalid dataset triggering EVERY rule (all reported with case_id).
+    multi_dir = tmp_path / "snaps" / "case-multi"
+    snap_m1, sha_m1 = _write_case_snapshot(multi_dir, snapshot_date=date(2026, 3, 20))
+    _write_case_snapshot(multi_dir, snapshot_date=date(2026, 3, 21))
+
+    bad_dataset = tmp_path / "bad.jsonl"
+    bad_rows = [
+        # Duplicate id #1 + missing split + missing snapshot_sha256 + wrong URL in snapshot
+        {
+            "id": "dup-case",
+            "package": "httpx",
+            "from_version": "0.27.0",
+            "to_version": "0.28.0",
+            "category": "major",
+            "expected_verdict": "high",
+            "snapshot_path": str(snap_ok),
+            "gold_findings": [
+                {
+                    "description": "Missing URL finding.",
+                    "category": "api_removed",
+                    "gold_source_urls": ["https://github.com/encode/httpx/issues/999999"],
+                }
+            ],
+        },
+        # Duplicate id #2 + missing snapshot file
+        {
+            "id": "dup-case",
+            "package": "httpx",
+            "from_version": "0.27.0",
+            "to_version": "0.28.0",
+            "category": "major",
+            "split": "dev",
+            "expected_verdict": "high",
+            "snapshot_path": str(tmp_path / "snaps" / "does-not-exist.jsonl"),
+            "snapshot_sha256": "0" * 64,
+            "gold_findings": [],
+        },
+        # Bad sha256 + multiple .jsonl files in directory
+        {
+            "id": "bad-sha-multi",
+            "package": "httpx",
+            "from_version": "0.27.0",
+            "to_version": "0.28.0",
+            "category": "major",
+            "split": "dev",
+            "expected_verdict": "high",
+            "snapshot_path": str(snap_m1),
+            "snapshot_sha256": "deadbeef" * 8,
+            "gold_findings": [],
+        },
+        # low_coverage must expect unknown
+        {
+            "id": "bad-low-cov",
+            "package": "httpx",
+            "from_version": "0.27.0",
+            "to_version": "0.28.0",
+            "category": "low_coverage",
+            "split": "test",
+            "expected_verdict": "low",
+            "snapshot_path": str(snap_ok),
+            "snapshot_sha256": sha_ok,
+            "gold_findings": [],
+        },
+        # minor_control must have no gold_findings
+        {
+            "id": "bad-ctrl",
+            "package": "httpx",
+            "from_version": "0.27.0",
+            "to_version": "0.28.0",
+            "category": "minor_control",
+            "split": "test",
+            "expected_verdict": "low",
+            "snapshot_path": str(snap_ok),
+            "snapshot_sha256": sha_ok,
+            "gold_findings": [
+                {
+                    "description": "Should not exist in minor_control.",
+                    "category": "other",
+                    "gold_source_urls": [
+                        "https://github.com/encode/httpx/blob/0.28.0/CHANGELOG.md"
+                    ],
+                }
+            ],
+        },
+    ]
+    bad_dataset.write_text("\n".join(json.dumps(r) for r in bad_rows) + "\n", encoding="utf-8")
+
+    bad_result = validate_eval_dataset(bad_dataset)
+    assert bad_result.ok is False
+    by_case: dict[str, list[str]] = {}
+    for v in bad_result.violations:
+        by_case.setdefault(v.case_id, []).append(v.rule)
+
+    assert "duplicate_id" in by_case["dup-case"]
+    assert "missing_split" in by_case["dup-case"]
+    assert "missing_snapshot_sha256" in by_case["dup-case"]
+    assert "missing_gold_source_url" in by_case["dup-case"]
+    assert "missing_snapshot_file" in by_case["dup-case"]
+    assert "snapshot_sha256_mismatch" in by_case["bad-sha-multi"]
+    assert "multiple_snapshots_in_dir" in by_case["bad-sha-multi"]
+    assert "low_coverage_verdict" in by_case["bad-low-cov"]
+    assert "minor_control_has_gold_findings" in by_case["bad-ctrl"]
+
+    cli_bad = runner.invoke(cli_app, ["eval-validate", str(bad_dataset)])
+    assert cli_bad.exit_code == 1
+    assert "dup-case" in (cli_bad.stdout + cli_bad.stderr)
+    assert "bad-sha-multi" in (cli_bad.stdout + cli_bad.stderr)
+    assert "bad-low-cov" in (cli_bad.stdout + cli_bad.stderr)
+    assert "bad-ctrl" in (cli_bad.stdout + cli_bad.stderr)

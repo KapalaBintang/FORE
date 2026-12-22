@@ -65,6 +65,7 @@ from evals.runner import (
     run_retrieval_eval,
 )
 from evals.schema import SplitFilter, load_eval_cases
+from evals.validate import format_validation_report, validate_eval_dataset
 
 app = typer.Typer(
     name="repo-analyst",
@@ -938,6 +939,26 @@ def eval_cmd(
     else:
         typer.echo(format_report_table(output))
         typer.echo(f"\nResults written to {result_path}")
+
+
+@app.command(name="eval-validate")
+def eval_validate_cmd(
+    dataset: Annotated[
+        Path,
+        typer.Argument(help="Path to JSONL evaluation dataset file to validate."),
+    ],
+) -> None:
+    """Validate an evaluation dataset without calling any LLM."""
+    try:
+        result = validate_eval_dataset(dataset)
+    except (FileNotFoundError, ValueError) as exc:
+        typer.secho(f"Error: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from exc
+
+    if not result.ok:
+        typer.secho(format_validation_report(result), fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1)
+    typer.echo(format_validation_report(result))
 
 
 def _execute_experiments(
