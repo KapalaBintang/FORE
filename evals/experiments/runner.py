@@ -31,7 +31,7 @@ from evals.retrieval_metrics import (
     compute_case_retrieval_metrics,
 )
 from evals.runner import CaseLoader
-from evals.schema import load_eval_cases
+from evals.schema import SplitFilter, filter_cases_by_split, load_eval_cases
 
 DEFAULT_EXPERIMENTS_DIR = Path("evals/experiments")
 DEFAULT_RESULTS_DIR = Path("evals/results")
@@ -74,6 +74,7 @@ class ExperimentComparisonReport(BaseModel):
     run_at: datetime
     dataset_path: str
     dataset_size: int = Field(ge=0)
+    split: SplitFilter | None = None
     results: list[ExperimentRunResult] = Field(default_factory=list)
 
 
@@ -278,6 +279,7 @@ def run_retrieval_experiments(
     dataset_path: Path,
     case_loader: CaseLoader,
     chunk_store: ChunkStore,
+    split: SplitFilter | None = None,
     rebuild: bool = False,
     out_dir: Path = DEFAULT_RESULTS_DIR,
     report_out: Path | None = None,
@@ -285,6 +287,11 @@ def run_retrieval_experiments(
     reranker_factory: Callable[[RerankerConfig], Reranker] | None = None,
     clock_fn: Callable[[], float] | None = None,
 ) -> tuple[ExperimentComparisonReport, Path, Path]:
+    if split == "test":
+        raise ValueError(
+            "Retrieval experiments cannot run on split='test' (reserved for held-out evaluation); "
+            "use --split dev."
+        )
     if not configs:
         raise ValueError("At least one experiment config is required.")
     if not dataset_path.is_file():
@@ -294,8 +301,17 @@ def run_retrieval_experiments(
         )
 
     cases = load_eval_cases(dataset_path)
+    if split is not None:
+        cases = filter_cases_by_split(cases, split)
+        if any(c.split == "test" for c in cases):
+            raise ValueError(
+                "Retrieval experiments refuse split='all' when the dataset includes split='test' "
+                "cases; use --split dev."
+            )
     if not cases:
-        raise ValueError(f"Evaluation dataset {dataset_path} contains no cases.")
+        raise ValueError(
+            f"Evaluation dataset {dataset_path} contains no cases for split={split!r}."
+        )
 
     # Load unique ingested cases once so all experiment configs evaluate the exact same corpus.
     unique_ingested: dict[tuple[str, str], IngestedCase] = {}
@@ -412,6 +428,7 @@ def run_retrieval_experiments(
         run_at=now,
         dataset_path=str(dataset_path),
         dataset_size=len(cases),
+        split=split,
         results=run_results,
     )
 

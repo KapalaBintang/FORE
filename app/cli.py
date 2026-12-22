@@ -1107,7 +1107,13 @@ def _execute_experiments(
     rebuild: bool,
     out_dir: Path,
     report_out: Path | None,
+    split: SplitFilter = "dev",
 ) -> tuple[ExperimentComparisonReport, Path, Path]:
+    if split == "test":
+        raise ValueError(
+            "Experiments cannot run on split='test' (reserved for final held-out evaluation); "
+            "use --split dev."
+        )
     if not dataset.is_file():
         raise FileNotFoundError(
             f"Evaluation dataset not found: {dataset}. "
@@ -1125,6 +1131,7 @@ def _execute_experiments(
         dataset_path=dataset,
         case_loader=make_default_case_loader(ingestion_store),
         chunk_store=chunk_store,
+        split=split,
         rebuild=rebuild,
         out_dir=out_dir,
         report_out=report_out,
@@ -1147,6 +1154,13 @@ def experiments(
             help="YAML experiment config file or directory of YAML configs.",
         ),
     ] = DEFAULT_EXPERIMENTS_DIR,
+    split: Annotated[
+        SplitFilter,
+        typer.Option(
+            "--split",
+            help="Dataset split for retrieval experiments (defaults to dev; refuses test).",
+        ),
+    ] = "dev",
     rebuild: Annotated[
         bool,
         typer.Option(
@@ -1184,6 +1198,7 @@ def experiments(
             settings,
             dataset=dataset,
             configs_path=configs,
+            split=split,
             rebuild=rebuild,
             out_dir=out_dir,
             report_out=report_out,

@@ -661,3 +661,101 @@ def test_test_split_guard_triggers_on_split_all_when_test_cases_selected(
         test_ledger_path=ledger,
     )
     assert len(load_test_split_runs(ledger)) == 2
+
+
+def test_experiments_split_defaults_to_dev_and_refuses_test(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import pytest
+
+    import app.cli as cli_mod
+    from app.config import Settings
+    from app.db.chunk_store import InMemoryChunkStore
+    from app.retrieval.embedder import HashEmbedder
+    from evals.experiments.config import load_experiment_configs
+    from evals.experiments.runner import DEFAULT_EXPERIMENTS_DIR, run_retrieval_experiments
+
+    snap_dev, sha_dev = _write_case_snapshot(tmp_path / "snaps" / "dev-exp")
+    snap_test, sha_test = _write_case_snapshot(tmp_path / "snaps" / "test-exp")
+    dataset = tmp_path / "exp_cases.jsonl"
+    dataset.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "id": "dev-exp",
+                        "package": "httpx",
+                        "from_version": "0.27.0",
+                        "to_version": "0.28.0",
+                        "category": "major",
+                        "split": "dev",
+                        "expected_verdict": "high",
+                        "snapshot_path": str(snap_dev),
+                        "snapshot_sha256": sha_dev,
+                        "gold_findings": [
+                            {
+                                "description": "Removed proxies.",
+                                "category": "signature_changed",
+                                "gold_source_urls": [
+                                    "https://github.com/encode/httpx/blob/0.28.0/CHANGELOG.md"
+                                ],
+                            }
+                        ],
+                    }
+                ),
+                json.dumps(
+                    {
+                        "id": "test-exp",
+                        "package": "httpx",
+                        "from_version": "0.27.0",
+                        "to_version": "0.28.0",
+                        "category": "minor_control",
+                        "split": "test",
+                        "expected_verdict": "low",
+                        "snapshot_path": str(snap_test),
+                        "snapshot_sha256": sha_test,
+                        "gold_findings": [],
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # 1. CLI refuses --split test cleanly before touching DB or configs.
+    monkeypatch.setattr(cli_mod, "get_settings", lambda: Settings(_env_file=None))
+    runner = CliRunner()
+    res_test = runner.invoke(
+        cli_app,
+        ["experiments", "--dataset", str(dataset), "--split", "test"],
+    )
+    assert res_test.exit_code == 1
+    assert "test" in (res_test.stdout + (res_test.stderr or "")).lower()
+
+    # 2. run_retrieval_experiments refuses split="test" and filters to dev when split="dev".
+    cfg = load_experiment_configs(DEFAULT_EXPERIMENTS_DIR)[0]
+    case_data = make_fixture_case()
+    with pytest.raises(ValueError, match="test"):
+        run_retrieval_experiments(
+            [cfg],
+            dataset_path=dataset,
+            case_loader=lambda _c: case_data,
+            chunk_store=InMemoryChunkStore(),
+            split="test",
+            out_dir=tmp_path / "out_err",
+            embedder_factory=lambda c: HashEmbedder(model_name=c.model_name, dimension=8),
+        )
+
+    report, _, _ = run_retrieval_experiments(
+        [cfg],
+        dataset_path=dataset,
+        case_loader=lambda _c: case_data,
+        chunk_store=InMemoryChunkStore(),
+        split="dev",
+        out_dir=tmp_path / "out_dev",
+        embedder_factory=lambda c: HashEmbedder(model_name=c.model_name, dimension=8),
+    )
+    assert report.dataset_size == 1
+    assert [c.case_id for c in report.results[0].cases] == ["dev-exp"]
