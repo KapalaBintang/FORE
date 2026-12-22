@@ -40,6 +40,12 @@ def render_report_markdown(report: UpgradeReport) -> str:
             if finding.evidence:
                 links = ", ".join(finding.evidence)
                 lines.append(f"  - Evidence: {links}")
+            if finding.grounding == "symbol_not_found":
+                note = (
+                    finding.grounding_note
+                    or "Affected symbol was not found in the from/to public API AST."
+                )
+                lines.append(f"  - Grounding (`symbol_not_found`): {note}")
 
     if report.large_file_changes:
         lines.extend(["", "## Files with large changes (no specific change identified)"])

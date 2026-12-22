@@ -525,3 +525,161 @@ async def test_graph_and_impact_scan_detect_client_proxies_across_multipage_sign
         and h.symbol == "httpx.Client.__init__"
         for h in impact.affects_project
     )
+
+
+@pytest.mark.asyncio
+async def test_deterministic_symbol_grounding_marks_absent_package_symbols_without_dropping(
+    tmp_path: Path,
+) -> None:
+    from app.report.render import render_report_markdown
+
+    case = make_fixture_case()
+    assert case.compare_result is not None
+    case.compare_result.files.extend(
+        [
+            ChangedFile(filename="httpx/__init__.py", status="modified"),
+            ChangedFile(filename="httpx/_client.py", status="modified"),
+        ]
+    )
+    snap_dir = tmp_path / "snap_grounding"
+    export_snapshot_with_stats(
+        populate_memory_store(case),
+        "httpx",
+        "0.27.0",
+        "0.28.0",
+        snap_dir,
+        snapshot_date=date(2026, 3, 15),
+        file_contents=[
+            SnapshotFileContent(
+                path="httpx/__init__.py",
+                from_ref="0.27.0",
+                to_ref="0.28.0",
+                from_content='from ._client import Client\n__all__ = ["Client"]\n',
+                to_content='from ._client import Client\n__all__ = ["Client"]\n',
+                from_url="https://github.com/encode/httpx/blob/0.27.0/httpx/__init__.py",
+                to_url="https://github.com/encode/httpx/blob/0.28.0/httpx/__init__.py",
+            ),
+            SnapshotFileContent(
+                path="httpx/_client.py",
+                from_ref="0.27.0",
+                to_ref="0.28.0",
+                from_content="class Client:\n    def __init__(self, *, verify=True): ...\n",
+                to_content="class Client:\n    def __init__(self, *, verify=True): ...\n",
+                from_url="https://github.com/encode/httpx/blob/0.27.0/httpx/_client.py",
+                to_url="https://github.com/encode/httpx/blob/0.28.0/httpx/_client.py",
+            ),
+        ],
+    )
+
+    ds = EvidenceDataSource(mode="snapshot", snapshot_dir=snap_dir)
+    gateway = InProcessToolGateway(MCPServerContext(data_source=ds))
+
+    # Inspect the real changelog evidence_id by letting the fake LLM extract it from the prompt.
+    class _GroundingFakeLLM(_SchemaAwareFakeLLM):
+        def chat(
+            self,
+            messages: Any,
+            *,
+            tools: Any = None,
+            response_schema: Any = None,
+            temperature: float = 0.0,
+        ) -> Any:
+            if response_schema is GroupClassificationOutput and not self._injected:
+                self._injected = True
+                import re
+
+                user_text = "\n".join(
+                    m.content if hasattr(m, "content") else m["content"] for m in messages
+                )
+                match = re.search(r"\[evidence_id=(ev_[a-f0-9]+)\]", user_text)
+                assert match is not None
+                ev_id = match.group(1)
+                self._classify[0] = GroupClassificationOutput(
+                    findings=[
+                        ClassifiedFinding(
+                            category="api_removed",
+                            severity="medium",
+                            affected_symbols=["httpx.SSLContext"],
+                            evidence_ids=[ev_id],
+                            confidence="medium",
+                            description="Removed httpx.SSLContext helper.",
+                        ),
+                        ClassifiedFinding(
+                            category="deprecation",
+                            severity="medium",
+                            affected_symbols=["httpx.Client"],
+                            evidence_ids=[ev_id],
+                            confidence="high",
+                            description="Passing verify as a string to httpx.Client is deprecated.",
+                        ),
+                    ]
+                )
+            return super().chat(
+                messages, tools=tools, response_schema=response_schema, temperature=temperature
+            )
+
+    llm = _GroundingFakeLLM(
+        classify_responses=[GroupClassificationOutput() for _ in range(4)],
+        synthesize_responses=[
+            SynthesisDraft(
+                verdict="high",
+                summary="Summary with LLM findings.",
+                recommended_steps=["Verify SSL configuration."],
+            )
+        ],
+        verify_responses=[
+            CitationVerifyBatchOutput(
+                results=[
+                    CitationCheckDecision(finding_id="F-001", supported=True),
+                    CitationCheckDecision(finding_id="F-002", supported=True),
+                ]
+            )
+        ],
+    )
+    llm._injected = False
+
+    final = await run_agent_graph(
+        gateway,
+        package="httpx",
+        from_version="0.27.0",
+        to_version="0.28.0",
+        llm=llm,
+        signals_enabled=True,
+        evidence_store=EvidenceStore(),
+        budgets=AgentBudgets(max_llm_requests=8, max_replan_loops=0),
+    )
+    report = final["report"]
+    assert report is not None
+
+    # Both LLM findings are kept (not dropped).
+    ssl_finding = next(
+        (f for f in report.findings if "httpx.SSLContext" in f.affected_symbols), None
+    )
+    client_finding = next(
+        (
+            f
+            for f in report.findings
+            if not f.deterministic and "httpx.Client" in f.affected_symbols
+        ),
+        None,
+    )
+    assert ssl_finding is not None
+    assert client_finding is not None
+
+    # Absent symbol is marked symbol_not_found in JSON and markdown; present symbol is grounded.
+    assert ssl_finding.grounding == "symbol_not_found"
+    assert ssl_finding.grounding_note is not None
+    assert "httpx.SSLContext" in ssl_finding.grounding_note
+    assert client_finding.grounding != "symbol_not_found"
+
+    payload = json.loads(report.model_dump_json())
+    ssl_json = next(
+        item for item in payload["findings"] if "httpx.SSLContext" in item["affected_symbols"]
+    )
+    assert ssl_json["grounding"] == "symbol_not_found"
+
+    md = render_report_markdown(report)
+    assert "symbol_not_found" in md
+    assert "httpx.SSLContext" in md
+    # Zero extra LLM calls for grounding (4 classify + 1 synthesize + 1 verify = 6).
+    assert final["requests_used"] == 6

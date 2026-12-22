@@ -37,6 +37,7 @@ def make_signals_node(
         existing_findings: list[Finding] = list(state.get("findings", []))
         collected_findings: list[Finding] = []
         seen_item_keys: set[tuple[str, str]] = set()
+        public_api_symbols: set[str] = set(state.get("public_api_symbols", []))
         cov_notes: list[str] = []
 
         cursor: str | None = None
@@ -84,6 +85,10 @@ def make_signals_node(
                 text = str(note).strip()
                 if text and text not in cov_notes:
                     cov_notes.append(text)
+            for sym in data.get("public_symbols", []):
+                cleaned_sym = str(sym).strip()
+                if cleaned_sym:
+                    public_api_symbols.add(cleaned_sym)
 
             for raw_item in data.get("items", []):
                 if len(collected_findings) >= max_items:
@@ -195,6 +200,7 @@ def make_signals_node(
         out: dict[str, Any] = {
             "evidence": new_records,
             "findings": [*existing_findings, *collected_findings],
+            "public_api_symbols": sorted(public_api_symbols),
             "signals_seen": seen_count,
             "signals_total": reported_total,
             "signals_capped": cap_hit,

@@ -1416,6 +1416,7 @@ class GetUpgradeSignalsOutput(BaseModel):
     source_mode: DataSourceMode
     metadata_complete: bool = True
     api_diff_complete: bool = True
+    public_symbols: list[str] = Field(default_factory=list)
     coverage_notes: list[str] = Field(default_factory=list)
     items: list[SignalEvidenceItem] = Field(default_factory=list)
     total_items: int = Field(default=0, ge=0)
@@ -1510,6 +1511,7 @@ def _make_get_upgrade_signals_spec(context: MCPServerContext) -> ToolSpec:
             source_mode=signals.source_mode_used,
             metadata_complete=signals.metadata_batch.complete,
             api_diff_complete=signals.api_batch.complete,
+            public_symbols=list(signals.api_batch.public_symbols) if offset == 0 else [],
             coverage_notes=cov_notes,
             items=selected,
             total_items=len(items),

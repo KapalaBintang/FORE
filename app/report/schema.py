@@ -10,6 +10,7 @@ Verdict = Literal["low", "medium", "high", "unknown"]
 Severity = Literal["low", "medium", "high"]
 Confidence = Literal["low", "medium", "high"]
 VerificationStatus = Literal["ran", "skipped"]
+GroundingStatus = Literal["grounded", "symbol_not_found"]
 FindingCategory = Literal[
     "api_removed",
     "signature_changed",
@@ -36,6 +37,8 @@ class Finding(BaseModel):
     deterministic: bool = False
     unsupported: bool = False
     verification_note: str | None = None
+    grounding: GroundingStatus | None = None
+    grounding_note: str | None = None
 
 
 class Regression(BaseModel):

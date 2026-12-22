@@ -5,6 +5,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from app.agent.dedup import normalize_symbol
 from app.agent.evidence_store import StoredEvidence
 from app.ingestion.models import CompareResult, SnapshotFileContent
 from app.ingestion.snapshot import is_package_python_path, is_public_python_module_path
@@ -848,12 +849,88 @@ def diff_public_api(
             exact_evidence_urls=per_symbol_urls,
         )
 
+    # Collect all public API names from both from_tag and to_tag for deterministic grounding.
+    known_public_symbols: set[str] = (
+        set(from_map.symbols)
+        | set(to_map.symbols)
+        | set(from_map.unresolved_names)
+        | set(to_map.unresolved_names)
+    )
+    for side, sym_map in (("from", from_map), ("to", to_map)):
+        for pub_name, sym_info in sym_map.symbols.items():
+            defs = _get_defs(side, sym_info.defining_path)
+            if defs is None:
+                continue
+            cls_spec = defs.classes.get(sym_info.defining_symbol)
+            if cls_spec is not None:
+                for meth_name in cls_spec.methods:
+                    known_public_symbols.add(f"{pub_name}.{meth_name}")
+
     coverage_notes.append(OUT_OF_SCOPE_NOTE)
 
     return SignalBatch(
         findings=findings,
         evidence=evidence,
+        public_symbols=sorted(known_public_symbols),
         coverage_notes=coverage_notes,
         truncated=truncated,
         complete=complete,
     )
+
+
+def ground_llm_findings(
+    findings: Sequence[Finding],
+    *,
+    package: str,
+    public_symbols: Sequence[str],
+) -> list[Finding]:
+    """Deterministically check LLM findings' package-prefixed symbols against AST public API."""
+    if not public_symbols:
+        return list(findings)
+
+    pkg_clean = package.strip().lower()
+    if not pkg_clean:
+        return list(findings)
+    prefixes = (f"{pkg_clean}.", f"{pkg_clean.replace('-', '_')}.")
+    known = {norm for s in public_symbols if (norm := normalize_symbol(s))}
+    if not known:
+        return list(findings)
+
+    grounded: list[Finding] = []
+    for finding in findings:
+        if finding.deterministic:
+            grounded.append(finding)
+            continue
+
+        pkg_symbols: list[str] = []
+        for raw_sym in finding.affected_symbols:
+            norm = normalize_symbol(raw_sym)
+            if norm and any(norm.startswith(prefix) for prefix in prefixes):
+                pkg_symbols.append(raw_sym.strip())
+
+        if not pkg_symbols:
+            grounded.append(finding)
+            continue
+
+        missing = [sym for sym in pkg_symbols if normalize_symbol(sym) not in known]
+        if missing:
+            grounded.append(
+                finding.model_copy(
+                    update={
+                        "grounding": "symbol_not_found",
+                        "grounding_note": (
+                            f"Symbol(s) not found in from/to public API AST: {', '.join(missing)}"
+                        ),
+                    }
+                )
+            )
+        else:
+            grounded.append(
+                finding.model_copy(
+                    update={
+                        "grounding": "grounded",
+                        "grounding_note": None,
+                    }
+                )
+            )
+    return grounded

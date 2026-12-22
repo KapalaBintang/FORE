@@ -162,6 +162,7 @@ class AgentState(TypedDict, total=False):
     source_outcomes: Annotated[list[SourceOutcome], append_outcomes]
     findings: list[Finding]
     large_file_changes: list[LargeFileChange]
+    public_api_symbols: list[str]
     signals_seen: int
     signals_total: int
     signals_capped: bool
@@ -217,6 +218,7 @@ def initial_agent_state(
         source_outcomes=[],
         findings=[],
         large_file_changes=[],
+        public_api_symbols=[],
         signals_seen=0,
         signals_total=0,
         signals_capped=False,

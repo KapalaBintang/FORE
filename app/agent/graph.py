@@ -41,6 +41,7 @@ from app.agent.trace import NodeStreamEvent, build_run_trace, wrap_traced_node
 from app.agent.verify import make_verify_node
 from app.llm.base import LLMClient
 from app.report.schema import VerificationStatus, compute_finding_counts
+from app.signals.api_diff import ground_llm_findings
 
 _SUPPORTED_FINDING_RE = re.compile(r"\bsupported\s+finding\(s\)", re.IGNORECASE)
 _SUPPORTED_BREAKING_RE = re.compile(r"\bsupported\s+breaking\s+findings\b", re.IGNORECASE)
@@ -187,12 +188,18 @@ def make_finalize_node(clock_fn: ClockFn = time.monotonic) -> NodeFn:
                     note = f"Citation verification was skipped ({verification_reason})."
                 summary = f"{summary} {note}".strip()
 
+        grounded_findings = ground_llm_findings(
+            report.findings,
+            package=state["package"],
+            public_symbols=state.get("public_api_symbols", []),
+        )
         report = report.model_copy(
             update={
                 "summary": summary,
                 "verification": verification,
                 "verification_reason": verification_reason,
-                "finding_counts": compute_finding_counts(report.findings),
+                "findings": grounded_findings,
+                "finding_counts": compute_finding_counts(grounded_findings),
                 "run_trace": trace.model_dump(mode="json"),
             }
         )
