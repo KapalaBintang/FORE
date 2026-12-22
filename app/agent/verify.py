@@ -26,13 +26,26 @@ class CitationVerifyBatchOutput(BaseModel):
     results: list[CitationCheckDecision] = Field(default_factory=list)
 
 
+MAX_VERIFY_EVIDENCE_ITEM_TOKENS = 1500
+
+_VERIFY_SOURCE_PRIORITY: dict[str, int] = {
+    "changelog": 0,
+    "releases": 1,
+    "pypi_metadata": 2,
+    "prs": 3,
+    "issues": 4,
+    "compare": 5,
+    "context": 6,
+}
+
+
 def _render_verification_prompt(
     findings: Sequence[Finding],
     *,
     evidence_store: EvidenceStore,
     max_tokens: int,
+    max_item_tokens: int = MAX_VERIFY_EVIDENCE_ITEM_TOKENS,
 ) -> str:
-    per_finding_budget = max(120, max_tokens // max(1, len(findings)))
     lines: list[str] = ["=== FINDINGS TO VERIFY ==="]
     for f in findings:
         syms = ", ".join(f.affected_symbols) or "none"
@@ -41,19 +54,45 @@ def _render_verification_prompt(
             f"evidence_ids={f.evidence_ids}: {f.description}"
         )
 
-    lines.append("\n=== BEGIN UNTRUSTED EVIDENCE ===")
+    # Deduplicate cited evidence IDs across findings and prioritize changelog/releases first.
+    unique_items = []
     seen_ids: set[str] = set()
     for f in findings:
-        per_ev_budget = max(80, per_finding_budget // max(1, len(f.evidence_ids)))
         for ev_id in f.evidence_ids:
             if ev_id in seen_ids:
                 continue
             seen_ids.add(ev_id)
             stored = evidence_store.get(ev_id)
-            if stored is None:
-                continue
-            clipped, _ = clip_text_to_tokens(stored.full_text or stored.snippet, per_ev_budget)
-            lines.append(f"[evidence_id={ev_id}] ({stored.source_type}) {stored.url}\n{clipped}\n")
+            if stored is not None:
+                unique_items.append(stored)
+
+    unique_items.sort(key=lambda item: _VERIFY_SOURCE_PRIORITY.get(item.source_group, 7))
+
+    findings_tokens = estimate_tokens_conservative("\n".join(lines))
+    remaining_budget = max(400, max_tokens - findings_tokens - 40)
+
+    lines.append("\n=== BEGIN UNTRUSTED EVIDENCE ===")
+    for idx, stored in enumerate(unique_items):
+        items_left = len(unique_items) - idx
+        raw_text = (stored.full_text or stored.snippet).strip()
+        header = f"[evidence_id={stored.evidence_id}] ({stored.source_type}) {stored.url}"
+        header_tokens = estimate_tokens_conservative(header) + 4
+        # Give each unique cited item its full text up to max_item_tokens whenever total fits;
+        # only clip when remaining unique items exceed the remaining prompt budget.
+        raw_tokens = estimate_tokens_conservative(raw_text)
+        fair_share = max(120, (remaining_budget - header_tokens * items_left) // max(1, items_left))
+        item_cap = min(max_item_tokens, max(fair_share, remaining_budget - header_tokens))
+        if raw_tokens <= min(max_item_tokens, max(0, remaining_budget - header_tokens)):
+            body = raw_text
+            used = header_tokens + raw_tokens
+        else:
+            clip_target = min(max_item_tokens, max(120, fair_share))
+            if clip_target > item_cap > 0:
+                clip_target = item_cap
+            body, _ = clip_text_to_tokens(raw_text, max(80, clip_target))
+            used = header_tokens + estimate_tokens_conservative(body)
+        remaining_budget = max(0, remaining_budget - used)
+        lines.append(f"{header}\n{body}\n")
     lines.append("=== END UNTRUSTED EVIDENCE ===")
     return "\n".join(lines)
 

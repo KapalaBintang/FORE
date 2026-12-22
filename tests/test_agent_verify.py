@@ -233,3 +233,99 @@ async def test_skipped_verify_sets_report_fields_and_does_not_claim_supported_fi
     assert rep_ran is not None
     assert rep_ran.verification == "ran"
     assert rep_ran.verification_reason is None
+
+
+@pytest.mark.asyncio
+async def test_verify_receives_full_cited_changelog_text_intact_across_many_findings() -> None:
+    store = EvidenceStore()
+    changelog_full = (
+        "## 0.28.0 (28th November, 2024)\n\n"
+        "The 0.28 release includes a limited set of deprecations and removals.\n\n"
+        "**Deprecations**:\n\n"
+        "We are working towards a simplified SSL configuration API.\n"
+        "For users of the standard verify=True or verify=False cases, nothing changes.\n"
+        "Use ssl.create_default_context() for custom SSL configuration.\n"
+        + ("Additional context about SSL migration guidance and examples.\n" * 12)
+        + "\n**Removed**:\n"
+        "- The deprecated `proxies` argument has been removed.\n"
+        "- The deprecated `app` argument has been removed.\n\n"
+        "**Changed**:\n"
+        "- JSON request bodies now use a compact representation.\n"
+    )
+    release_full = "Release 0.28.0 notes mirror the changelog.\n" + ("Release detail.\n" * 20)
+    store.put(
+        StoredEvidence(
+            evidence_id="ev_cl_028",
+            source_group="changelog",
+            source_type="changelog",
+            url="https://github.com/encode/httpx/blob/0.28.0/CHANGELOG.md",
+            snippet="The 0.28 release includes a limited set of deprecations.",
+            full_text=changelog_full,
+        )
+    )
+    store.put(
+        StoredEvidence(
+            evidence_id="ev_rel_028",
+            source_group="releases",
+            source_type="release",
+            url="https://github.com/encode/httpx/releases/tag/0.28.0",
+            snippet="Release 0.28.0",
+            full_text=release_full,
+        )
+    )
+
+    # 20 findings all citing the same 2 evidence items (previously triggered 80-token clipping!).
+    findings = [
+        Finding(
+            id=f"F-{i:03d}",
+            category="behavior_changed",
+            severity="medium",
+            description=f"Finding {i}: JSON request bodies now use a compact representation.",
+            evidence=[
+                "https://github.com/encode/httpx/blob/0.28.0/CHANGELOG.md",
+                "https://github.com/encode/httpx/releases/tag/0.28.0",
+            ],
+            evidence_ids=["ev_cl_028", "ev_rel_028"],
+        )
+        for i in range(1, 21)
+    ]
+
+    state = initial_agent_state(
+        "httpx",
+        "0.27.0",
+        "0.28.0",
+        budgets=AgentBudgets(max_llm_requests=8, context_token_budget=5500),
+    )
+    state["findings"] = findings
+    state["coverage"] = Coverage(sources_found=["mapped_tags", "changelog", "releases"])
+    state["report"] = UpgradeReport(
+        package="httpx",
+        from_version="0.27.0",
+        to_version="0.28.0",
+        mode="agent",
+        verdict="medium",
+        summary="Summary",
+        findings=findings,
+        coverage=state["coverage"],
+    )
+
+    llm = ScriptedLLM(
+        [
+            _verify_resp(
+                CitationVerifyBatchOutput(
+                    results=[
+                        CitationCheckDecision(finding_id=f.id, supported=True, reason="ok")
+                        for f in findings
+                    ]
+                )
+            )
+        ]
+    )
+
+    await make_verify_node(llm, store)(state)
+    assert len(llm.calls) == 1
+    user_prompt = llm.calls[0][-1].content
+    # Entire cited changelog must reach the verifier intact (not clipped to 80 tokens).
+    assert "The deprecated `proxies` argument has been removed." in user_prompt
+    assert "JSON request bodies now use a compact representation." in user_prompt
+    assert changelog_full.strip() in user_prompt
