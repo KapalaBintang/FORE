@@ -8,10 +8,12 @@ def render_report_markdown(report: UpgradeReport) -> str:
         f"# Upgrade Risk Report: `{report.package}` "
         f"`{report.from_version}` -> `{report.to_version}`"
     )
+    verif_detail = f" ({report.verification_reason})" if report.verification_reason else ""
     lines: list[str] = [
         title,
         "",
         f"**Verdict:** `{report.verdict}` (mode: `{report.mode}`)",
+        f"**Verification:** `{report.verification}`{verif_detail}",
         "",
         report.summary,
         "",

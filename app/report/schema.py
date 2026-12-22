@@ -9,6 +9,7 @@ from app.ingestion.models import IngestedCase
 Verdict = Literal["low", "medium", "high", "unknown"]
 Severity = Literal["low", "medium", "high"]
 Confidence = Literal["low", "medium", "high"]
+VerificationStatus = Literal["ran", "skipped"]
 FindingCategory = Literal[
     "api_removed",
     "signature_changed",
@@ -71,6 +72,8 @@ class UpgradeReport(BaseModel):
     mode: str = "unknown"
     verdict: Verdict
     summary: str
+    verification: VerificationStatus = "skipped"
+    verification_reason: str | None = None
     findings: list[Finding] = Field(default_factory=list)
     regressions: list[Regression] = Field(default_factory=list)
     recommended_steps: list[str] = Field(default_factory=list)

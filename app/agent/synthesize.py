@@ -116,6 +116,8 @@ def build_deterministic_report(
     *,
     caveat: str | None = None,
     mode: str = "agent",
+    verification_ran: bool = False,
+    verification_reason: str | None = None,
 ) -> UpgradeReport:
     """Build a deterministic report from findings + coverage without calling the LLM."""
     coverage = state.get("coverage") or compute_state_coverage(state)
@@ -129,20 +131,40 @@ def build_deterministic_report(
     if caveat:
         parts.append(caveat.strip())
     if supported:
-        parts.append(
-            f"Identified {len(supported)} supported finding(s) for "
-            f"{state['package']} {state['from_version']} -> {state['to_version']}."
-        )
+        if verification_ran:
+            parts.append(
+                f"Identified {len(supported)} supported finding(s) for "
+                f"{state['package']} {state['from_version']} -> {state['to_version']}."
+            )
+        else:
+            parts.append(
+                f"Identified {len(supported)} finding(s) for "
+                f"{state['package']} {state['from_version']} -> {state['to_version']}."
+            )
     else:
-        parts.append(
-            f"No supported breaking findings identified for "
-            f"{state['package']} {state['from_version']} -> {state['to_version']}."
-        )
+        if verification_ran:
+            parts.append(
+                f"No supported breaking findings identified for "
+                f"{state['package']} {state['from_version']} -> {state['to_version']}."
+            )
+        else:
+            parts.append(
+                f"No breaking findings identified for "
+                f"{state['package']} {state['from_version']} -> {state['to_version']}."
+            )
     if unsupported:
         parts.append(
             f"{len(unsupported)} finding(s) failed citation verification and were excluded "
             "from the verdict."
         )
+    if not verification_ran and verification_reason:
+        if supported:
+            parts.append(
+                f"Citation verification was skipped ({verification_reason}); "
+                f"{len(supported)} finding(s) are unverified."
+            )
+        else:
+            parts.append(f"Citation verification was skipped ({verification_reason}).")
 
     not_found = list(coverage.sources_missing)
     for f in unsupported:

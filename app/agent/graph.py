@@ -1,3 +1,4 @@
+import re
 import time
 from collections.abc import Callable
 from typing import Any, Literal
@@ -39,6 +40,10 @@ from app.agent.synthesize import build_deterministic_report, make_synthesize_nod
 from app.agent.trace import NodeStreamEvent, build_run_trace, wrap_traced_node
 from app.agent.verify import make_verify_node
 from app.llm.base import LLMClient
+from app.report.schema import VerificationStatus
+
+_SUPPORTED_FINDING_RE = re.compile(r"\bsupported\s+finding\(s\)", re.IGNORECASE)
+_SUPPORTED_BREAKING_RE = re.compile(r"\bsupported\s+breaking\s+findings\b", re.IGNORECASE)
 
 
 class AgentDryRunPlan(BaseModel):
@@ -154,7 +159,40 @@ def make_finalize_node(clock_fn: ClockFn = time.monotonic) -> NodeFn:
             thread_id=state.get("thread_id"),
             include_optional_llm_nodes=True,
         )
-        report = report.model_copy(update={"run_trace": trace.model_dump(mode="json")})
+
+        verify_entry = next((e for e in trace.nodes if e.node == "verify"), None)
+        summary = report.summary
+        if verify_entry is not None and verify_entry.status == "ran":
+            verification: VerificationStatus = "ran"
+            verification_reason: str | None = None
+        else:
+            verification = "skipped"
+            verification_reason = (
+                verify_entry.reason
+                if verify_entry is not None and verify_entry.reason
+                else (budget_reason or stop_reason)
+            )
+            summary = _SUPPORTED_FINDING_RE.sub("finding(s)", summary)
+            summary = _SUPPORTED_BREAKING_RE.sub("breaking findings", summary)
+            unverified_count = sum(1 for f in report.findings if not f.unsupported)
+            if "citation verification was skipped" not in summary.lower():
+                if unverified_count > 0:
+                    note = (
+                        f"Citation verification was skipped ({verification_reason}); "
+                        f"{unverified_count} finding(s) are unverified."
+                    )
+                else:
+                    note = f"Citation verification was skipped ({verification_reason})."
+                summary = f"{summary} {note}".strip()
+
+        report = report.model_copy(
+            update={
+                "summary": summary,
+                "verification": verification,
+                "verification_reason": verification_reason,
+                "run_trace": trace.model_dump(mode="json"),
+            }
+        )
 
         return {
             "coverage": coverage,

@@ -132,3 +132,104 @@ async def test_verify_flags_missing_and_unsupported_citations_and_removes_from_v
     state["revision_count"] = out["revision_count"]
     state["requests_used"] = out["requests_used"]
     assert route_after_verify(state) == "synthesize"
+
+
+@pytest.mark.asyncio
+async def test_skipped_verify_sets_report_fields_and_does_not_claim_supported_findings() -> None:
+    from app.agent.graph import make_finalize_node
+    from app.agent.synthesize import build_deterministic_report
+    from app.agent.trace import NodeTraceEntry
+
+    coverage = Coverage(
+        sources_found=["mapped_tags", "releases", "changelog", "compare"],
+        sources_missing=[],
+        is_low_coverage=False,
+    )
+    findings = [
+        Finding(
+            id="F-001",
+            category="signature_changed",
+            severity="high",
+            description="Removed parameter `proxies` from `httpx.Client.__init__`.",
+            affected_symbols=["httpx.Client.__init__"],
+            evidence=["https://github.com/encode/httpx/blob/0.27.0/httpx/_client.py"],
+            evidence_ids=["ev_1"],
+            deterministic=True,
+        ),
+        Finding(
+            id="F-002",
+            category="behavior_changed",
+            severity="medium",
+            description="JSON bodies now use compact representation.",
+            affected_symbols=["httpx.Request"],
+            evidence=["https://github.com/encode/httpx/blob/0.28.0/CHANGELOG.md"],
+            evidence_ids=["ev_2"],
+            deterministic=False,
+        ),
+    ]
+
+    # Case A: verify skipped due to budget_tokens_exhausted (deterministic synthesis path).
+    state = initial_agent_state(
+        "httpx",
+        "0.27.0",
+        "0.28.0",
+        budgets=AgentBudgets(max_tokens=24_000, max_llm_requests=8),
+    )
+    state["findings"] = findings
+    state["coverage"] = coverage
+    state["requests_used"] = 5
+    state["tokens_used"] = 25_680
+    state["node_traces"] = [
+        NodeTraceEntry(node="classify", status="ran", llm_requests=4, tokens=20_079),
+        NodeTraceEntry(node="followup", status="ran", llm_requests=1, tokens=5_601),
+        NodeTraceEntry(node="synthesize", status="ran", llm_requests=0, tokens=0),
+    ]
+    state["report"] = build_deterministic_report(
+        state,
+        caveat=(
+            "Synthesized deterministically with partial budget because the LLM budget was "
+            "exhausted before synthesis (budget_tokens_exhausted)."
+        ),
+    )
+
+    out_skipped = await make_finalize_node()(state)
+    rep_skipped = out_skipped["report"]
+    assert rep_skipped is not None
+    assert rep_skipped.verification == "skipped"
+    assert rep_skipped.verification_reason == "budget_tokens_exhausted"
+    assert "supported finding(s)" not in rep_skipped.summary.lower()
+    assert "unverified" in rep_skipped.summary.lower()
+    assert "2" in rep_skipped.summary
+    assert "budget_tokens_exhausted" in rep_skipped.summary
+
+    # Case B: verify ran cleanly -> report.verification == "ran" and reason is None.
+    state_ran = initial_agent_state(
+        "httpx",
+        "0.27.0",
+        "0.28.0",
+        budgets=AgentBudgets(max_tokens=24_000, max_llm_requests=8),
+    )
+    state_ran["findings"] = findings
+    state_ran["coverage"] = coverage
+    state_ran["requests_used"] = 6
+    state_ran["tokens_used"] = 12_000
+    state_ran["node_traces"] = [
+        NodeTraceEntry(node="classify", status="ran", llm_requests=4, tokens=8_000),
+        NodeTraceEntry(node="synthesize", status="ran", llm_requests=1, tokens=2_000),
+        NodeTraceEntry(node="verify", status="ran", llm_requests=1, tokens=2_000),
+    ]
+    state_ran["report"] = UpgradeReport(
+        package="httpx",
+        from_version="0.27.0",
+        to_version="0.28.0",
+        mode="agent",
+        verdict="high",
+        summary="Verified upgrade summary.",
+        findings=findings,
+        coverage=coverage,
+    )
+    out_ran = await make_finalize_node()(state_ran)
+    rep_ran = out_ran["report"]
+    assert rep_ran is not None
+    assert rep_ran.verification == "ran"
+    assert rep_ran.verification_reason is None
