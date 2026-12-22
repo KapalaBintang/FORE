@@ -399,3 +399,140 @@ def test_test_split_guard_records_runs_and_blocks_duplicate_unless_allowed(
         test_ledger_path=ledger,
     )
     assert len(load_test_split_runs(ledger)) == 3
+
+
+def test_eval_snapshot_helper_creates_case_snapshot_prints_sha256_and_leaves_dataset_untouched(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import app.cli as cli_mod
+    from app.config import Settings
+    from app.ingestion.models import TagMatch
+    from app.ingestion.sync import SyncSummary
+
+    dataset = tmp_path / "cases.jsonl"
+    original_text = (
+        json.dumps(
+            {
+                "id": "httpx-027-028",
+                "package": "httpx",
+                "from_version": "0.27.0",
+                "to_version": "0.28.0",
+                "category": "major",
+                "split": "dev",
+                "expected_verdict": "high",
+                "gold_findings": [],
+            }
+        )
+        + "\n"
+    )
+    dataset.write_text(original_text, encoding="utf-8")
+
+    case_data = make_fixture_case()
+    assert case_data.compare_result is not None
+    case_data.compare_result.files.append(
+        ChangedFile(filename="httpx/__init__.py", status="modified")
+    )
+    mem_store = populate_memory_store(case_data)
+    synced_calls: list[tuple[str, str, str]] = []
+
+    class _FakeSyncService:
+        def __init__(self, *, pypi, github, store, limits=None, memory_store=None) -> None:
+            self._store = store
+
+        async def sync(
+            self,
+            package: str,
+            from_version: str,
+            to_version: str,
+            *,
+            repo_override: str | None = None,
+        ) -> SyncSummary:
+            synced_calls.append((package, from_version, to_version))
+            return SyncSummary(
+                package=package,
+                from_version=from_version,
+                to_version=to_version,
+                version_window=f"{from_version}..{to_version}",
+                from_tag=TagMatch(
+                    version=from_version,
+                    tag="0.27.0",
+                    matched=True,
+                    confidence="high",
+                    strategy="exact",
+                ),
+                to_tag=TagMatch(
+                    version=to_version,
+                    tag="0.28.0",
+                    matched=True,
+                    confidence="high",
+                    strategy="exact",
+                ),
+                status="complete",
+            )
+
+    class _NoopAsyncClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args) -> None:
+            return None
+
+    async def _fake_fetch_files(case, github, *, caps=None):
+        return (
+            [
+                SnapshotFileContent(
+                    path="httpx/__init__.py",
+                    from_ref="0.27.0",
+                    to_ref="0.28.0",
+                    from_content="def old(): pass\n",
+                    to_content="",
+                    from_url="https://github.com/encode/httpx/blob/0.27.0/httpx/__init__.py",
+                    to_url="https://github.com/encode/httpx/blob/0.28.0/httpx/__init__.py",
+                )
+            ],
+            False,
+            None,
+        )
+
+    monkeypatch.setattr(cli_mod, "get_settings", lambda: Settings(_env_file=None))
+    monkeypatch.setattr(cli_mod, "run_migrations", lambda _url: [])
+    monkeypatch.setattr(cli_mod, "PostgresIngestionStore", lambda _url: mem_store)
+    monkeypatch.setattr(cli_mod, "PyPIClient", _NoopAsyncClient)
+    monkeypatch.setattr(cli_mod, "GitHubClient", _NoopAsyncClient)
+    monkeypatch.setattr(cli_mod, "SyncService", _FakeSyncService)
+    monkeypatch.setattr(cli_mod, "fetch_changed_py_file_contents", _fake_fetch_files)
+
+    out_root = tmp_path / "snapshots"
+    runner = CliRunner()
+    res = runner.invoke(
+        cli_app,
+        [
+            "eval-snapshot",
+            str(dataset),
+            "--case",
+            "httpx-027-028",
+            "--out-root",
+            str(out_root),
+        ],
+    )
+    assert res.exit_code == 0, f"stdout={res.stdout!r}\nstderr={res.stderr!r}"
+    assert synced_calls == [("httpx", "0.27.0", "0.28.0")]
+
+    case_dir = out_root / "httpx-027-028"
+    snap_files = list(case_dir.glob("*.jsonl"))
+    assert len(snap_files) == 1
+    expected_sha = hashlib.sha256(snap_files[0].read_bytes()).hexdigest()
+    assert expected_sha in res.stdout
+    # Must NEVER edit the dataset file.
+    assert dataset.read_text(encoding="utf-8") == original_text
+
+    # Unknown case id fails cleanly.
+    res_missing = runner.invoke(
+        cli_app,
+        ["eval-snapshot", str(dataset), "--case", "nonexistent-id", "--out-root", str(out_root)],
+    )
+    assert res_missing.exit_code == 1

@@ -67,6 +67,7 @@ from evals.runner import (
 from evals.schema import SplitFilter, load_eval_cases
 from evals.validate import (
     DatasetValidationError,
+    compute_file_sha256,
     format_validation_report,
     validate_eval_dataset,
 )
@@ -979,6 +980,123 @@ def eval_validate_cmd(
         typer.secho(format_validation_report(result), fg=typer.colors.RED, err=True)
         raise typer.Exit(code=1)
     typer.echo(format_validation_report(result))
+
+
+@app.command(name="eval-snapshot")
+def eval_snapshot_cmd(
+    dataset: Annotated[
+        Path,
+        typer.Argument(help="Path to JSONL evaluation dataset file (read-only)."),
+    ],
+    case_id: Annotated[
+        str,
+        typer.Option("--case", help="Case id in the dataset to ingest and snapshot."),
+    ],
+    out_root: Annotated[
+        Path,
+        typer.Option(
+            "--out-root",
+            help="Parent directory; snapshot is written under <out-root>/<case-id>/.",
+        ),
+    ] = Path("evals/datasets/snapshots"),
+    repo: Annotated[
+        str | None,
+        typer.Option("--repo", help="Optional GitHub repository override (owner/name)."),
+    ] = None,
+    max_files: Annotated[
+        int | None,
+        typer.Option("--max-files", min=1, help="Max changed .py files to capture."),
+    ] = None,
+    max_bytes_per_file: Annotated[
+        int | None,
+        typer.Option("--max-bytes-per-file", min=1024, help="Max bytes per file side."),
+    ] = None,
+    max_total_bytes: Annotated[
+        int | None,
+        typer.Option("--max-total-bytes", min=1024, help="Max total file-content bytes."),
+    ] = None,
+) -> None:
+    """Ingest and freeze a v2 snapshot (with file contents) for one eval case; prints sha256."""
+    if "/" in case_id or "\\" in case_id or ".." in Path(case_id).parts:
+        typer.secho(f"Error: invalid case id for snapshot directory: {case_id!r}", err=True)
+        raise typer.Exit(code=1)
+
+    try:
+        cases = load_eval_cases(dataset)
+    except (FileNotFoundError, ValueError) as exc:
+        typer.secho(f"Error: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from exc
+
+    target_case = next((c for c in cases if c.id == case_id), None)
+    if target_case is None:
+        typer.secho(
+            f"Error: case id {case_id!r} not found in {dataset}.",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    settings = get_settings()
+    caps = SnapshotFileCaps(
+        max_files=max_files if max_files is not None else settings.snapshot_max_files,
+        max_bytes_per_file=(
+            max_bytes_per_file
+            if max_bytes_per_file is not None
+            else settings.snapshot_max_bytes_per_file
+        ),
+        max_total_bytes=(
+            max_total_bytes if max_total_bytes is not None else settings.snapshot_max_total_bytes
+        ),
+    )
+
+    try:
+        run_migrations(settings.database_url)
+        store = PostgresIngestionStore(settings.database_url)
+        token = settings.github_token.get_secret_value() if settings.github_token else None
+
+        async def _ingest_and_fetch() -> list[SnapshotFileContent]:
+            async with PyPIClient() as pypi, GitHubClient(token=token) as github:
+                service = SyncService(pypi=pypi, github=github, store=store)
+                await service.sync(
+                    target_case.package,
+                    target_case.from_version,
+                    target_case.to_version,
+                    repo_override=repo,
+                )
+                loaded = store.load_case_data(target_case.package, target_case.version_window)
+                if loaded is None:
+                    raise IngestionError(
+                        f"Ingested data missing for {target_case.package!r} "
+                        f"({target_case.version_window})."
+                    )
+                items, _, _ = await fetch_changed_py_file_contents(loaded, github, caps=caps)
+                return items
+
+        file_contents = asyncio.run(_ingest_and_fetch())
+        case_out_dir = out_root / target_case.id
+        stats = export_snapshot_with_stats(
+            store,
+            target_case.package,
+            target_case.from_version,
+            target_case.to_version,
+            case_out_dir,
+            file_contents=file_contents,
+            caps=caps,
+        )
+        sha256_hex = compute_file_sha256(stats.path)
+    except (IngestionError, psycopg.OperationalError, ValueError) as exc:
+        typer.secho(f"Error: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(f"Snapshot written to {stats.path} (schema_version={stats.schema_version})")
+    typer.echo(
+        f"Size report: total={stats.total_bytes} bytes, "
+        f"file_contents={stats.file_contents_bytes} bytes "
+        f"({stats.files_captured} file(s) captured, {stats.files_skipped} skipped)"
+    )
+    if stats.note:
+        typer.echo(f"Note: {stats.note}")
+    typer.echo(f"snapshot_sha256: {sha256_hex}")
 
 
 def _execute_experiments(
