@@ -115,6 +115,7 @@ def run_retrieval_eval(
         mode=None,
         dataset_label=dataset_label,
         cases=cases,
+        selected_cases=selected,
         model_name=getattr(getattr(retriever, "_embedder", None), "model_name", None),
         extra_config={"k": k, "limit": limit},
         allow_test_rerun=allow_test_rerun,
@@ -207,6 +208,7 @@ def run_report_eval(
         mode=mode,
         dataset_label=dataset_label,
         cases=cases,
+        selected_cases=selected,
         model_name=model_name,
         prompt_versions=prompt_versions,
         extra_config={

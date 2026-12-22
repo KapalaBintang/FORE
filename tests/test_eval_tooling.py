@@ -536,3 +536,128 @@ def test_eval_snapshot_helper_creates_case_snapshot_prints_sha256_and_leaves_dat
         ["eval-snapshot", str(dataset), "--case", "nonexistent-id", "--out-root", str(out_root)],
     )
     assert res_missing.exit_code == 1
+
+
+def test_test_split_guard_triggers_on_split_all_when_test_cases_selected(
+    tmp_path: Path,
+) -> None:
+    import pytest
+
+    from app.llm.base import LLMResponse, LLMUsage
+    from app.report.schema import LLMReportDraft
+    from evals.runner import run_report_eval, run_retrieval_eval
+    from evals.schema import EvalCase
+    from evals.test_guard import TestSplitRerunError, load_test_split_runs
+
+    class _FakeRetriever:
+        def retrieve(
+            self,
+            query: str,
+            *,
+            top_k: int = 5,
+            package=None,
+            version_window=None,
+            source_types=None,
+        ):
+            return []
+
+    class _FakeLLM:
+        def chat(self, messages, *, tools=None, response_schema=None, temperature=0.0):
+            parsed = LLMReportDraft(verdict="low", summary="Clean", findings=[])
+            return LLMResponse(
+                text=parsed.model_dump_json(),
+                model="fake:free",
+                usage=LLMUsage(prompt_tokens=5, completion_tokens=5),
+                latency=0.01,
+                parsed=parsed,
+            )
+
+    case_data = make_fixture_case()
+    ledger = tmp_path / "results" / "test_split_runs.jsonl"
+    mixed_cases = [
+        EvalCase(
+            id="dev-1",
+            package="httpx",
+            from_version="0.27.0",
+            to_version="0.28.0",
+            category="minor_control",
+            split="dev",
+            expected_verdict="low",
+            gold_findings=[],
+        ),
+        EvalCase(
+            id="test-1",
+            package="httpx",
+            from_version="0.27.0",
+            to_version="0.28.0",
+            category="minor_control",
+            split="test",
+            expected_verdict="low",
+            gold_findings=[],
+        ),
+    ]
+
+    # 1. Retrieval eval with split="all" including a test case triggers ledger + duplicate guard.
+    run_retrieval_eval(
+        mixed_cases,
+        _FakeRetriever(),  # type: ignore[arg-type]
+        dataset_label="mixed.jsonl",
+        split="all",
+        out_path=tmp_path / "ret_all_1.json",
+        test_ledger_path=ledger,
+    )
+    assert len(load_test_split_runs(ledger)) == 1
+
+    with pytest.raises(TestSplitRerunError, match="allow-test-rerun"):
+        run_retrieval_eval(
+            mixed_cases,
+            _FakeRetriever(),  # type: ignore[arg-type]
+            dataset_label="mixed.jsonl",
+            split="all",
+            out_path=tmp_path / "ret_all_2.json",
+            test_ledger_path=ledger,
+        )
+
+    # 2. Report eval refuses --split all when dataset contains test cases unless allow_test_rerun.
+    with pytest.raises(TestSplitRerunError, match="allow-test-rerun"):
+        run_report_eval(
+            mixed_cases,
+            dataset_label="mixed.jsonl",
+            case_loader=lambda _c: case_data,
+            llm=_FakeLLM(),  # type: ignore[arg-type]
+            mode="baseline-a",
+            split="all",
+            out_path=tmp_path / "rep_all_blocked.json",
+            test_ledger_path=ledger,
+        )
+
+    # Passing allow_test_rerun=True allows it and records the run in the ledger.
+    run_report_eval(
+        mixed_cases,
+        dataset_label="mixed.jsonl",
+        case_loader=lambda _c: case_data,
+        llm=_FakeLLM(),  # type: ignore[arg-type]
+        mode="baseline-a",
+        split="all",
+        out_path=tmp_path / "rep_all_ok.json",
+        allow_test_rerun=True,
+        test_ledger_path=ledger,
+    )
+    records = load_test_split_runs(ledger)
+    assert len(records) == 2
+    assert records[1].suite == "report"
+    assert records[1].split == "all"
+    assert records[1].allow_test_rerun is True
+
+    # 3. Dev-only dataset with split="all" does NOT trigger the test-split guard.
+    run_report_eval(
+        [mixed_cases[0]],
+        dataset_label="dev_only.jsonl",
+        case_loader=lambda _c: case_data,
+        llm=_FakeLLM(),  # type: ignore[arg-type]
+        mode="baseline-a",
+        split="all",
+        out_path=tmp_path / "rep_dev_only.json",
+        test_ledger_path=ledger,
+    )
+    assert len(load_test_split_runs(ledger)) == 2

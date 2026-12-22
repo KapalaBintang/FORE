@@ -25,8 +25,10 @@ class TestSplitRunRecord(BaseModel):
     dataset: str
     dataset_sha256: str
     suite: str
+    split: SplitFilter = "test"
     mode: str | None = None
     config_hash: str
+    test_case_ids: list[str] = Field(default_factory=list)
     prompt_versions: dict[str, str] = Field(default_factory=dict)
     allow_test_rerun: bool = False
 
@@ -98,6 +100,7 @@ def guard_and_record_test_split_run(
     mode: str | None,
     dataset_label: str,
     cases: Sequence[EvalCase],
+    selected_cases: Sequence[EvalCase] | None = None,
     model_name: str | None = None,
     prompt_versions: Mapping[str, str] | None = None,
     extra_config: Mapping[str, Any] | None = None,
@@ -106,27 +109,41 @@ def guard_and_record_test_split_run(
     now: datetime | None = None,
     git_commit: str | None = None,
 ) -> TestSplitRunRecord | None:
-    """Enforce single-run discipline on split=test and append an audit entry on each test run."""
-    if split != "test":
+    """Enforce test-split discipline whenever selected cases include any split=test case."""
+    effective_selected = list(selected_cases) if selected_cases is not None else list(cases)
+    test_case_ids = [c.id for c in effective_selected if c.split == "test"]
+    includes_test = split == "test" or bool(test_case_ids)
+    if not includes_test:
         return None
+
+    if suite == "report" and split == "all" and test_case_ids and not allow_test_rerun:
+        preview = ", ".join(test_case_ids[:5])
+        extra = f" (+{len(test_case_ids) - 5} more)" if len(test_case_ids) > 5 else ""
+        raise TestSplitRerunError(
+            f"Refusing report eval with --split all because selected cases include "
+            f"{len(test_case_ids)} split=test case(s) ({preview}{extra}). "
+            "Use --split dev, run --split test intentionally, or pass --allow-test-rerun."
+        )
 
     target_ledger = ledger_path or DEFAULT_TEST_RUNS_LEDGER
     ds_hash = compute_dataset_hash(dataset_label, cases)
+    merged_extra = dict(extra_config or {})
+    merged_extra["split"] = split
     cfg_hash = compute_eval_config_hash(
         suite=suite,
         mode=mode,
         dataset_sha256=ds_hash,
         model_name=model_name,
         prompt_versions=prompt_versions,
-        extra_config=extra_config,
+        extra_config=merged_extra,
     )
 
     existing = load_test_split_runs(target_ledger)
     prior = next((r for r in existing if r.config_hash == cfg_hash), None)
     if prior is not None and not allow_test_rerun:
         raise TestSplitRerunError(
-            f"Refusing second split=test evaluation for identical prompt/config hash "
-            f"{cfg_hash[:12]} (previously run at {prior.run_at.isoformat()} on commit "
+            f"Refusing second test-split evaluation (split={split}) for identical prompt/config "
+            f"hash {cfg_hash[:12]} (previously run at {prior.run_at.isoformat()} on commit "
             f"{prior.git_commit[:12]}). Pass --allow-test-rerun to override."
         )
 
@@ -137,8 +154,10 @@ def guard_and_record_test_split_run(
         dataset=dataset_label,
         dataset_sha256=ds_hash,
         suite=suite,
+        split=split,
         mode=mode,
         config_hash=cfg_hash,
+        test_case_ids=test_case_ids,
         prompt_versions=dict(sorted((prompt_versions or {}).items())),
         allow_test_rerun=allow_test_rerun,
     )
