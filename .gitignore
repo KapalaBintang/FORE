@@ -14,7 +14,8 @@ build/
 
 # Local caches and results
 .cache/
-evals/results/
+evals/results/*
+!evals/results/test_split_runs.jsonl
 *.sqlite
 
 # OS and editors
@@ -27,4 +28,5 @@ docs/*
 !docs/mcp-tools.md
 !docs/agent-graph.md
 !docs/memory.md
+!docs/decisions.md
 /prompts/
