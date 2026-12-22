@@ -6,11 +6,11 @@ services:
       POSTGRES_PASSWORD: repo_analyst
       POSTGRES_DB: repo_analyst
     ports:
-      - "5432:5432"
+      - "5433:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U repo_analyst"]
+      test: [ "CMD-SHELL", "pg_isready -U repo_analyst" ]
       interval: 5s
       timeout: 3s
       retries: 10
