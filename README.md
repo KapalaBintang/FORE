@@ -4,7 +4,7 @@ Before you upgrade a Python library, find out what can break, with sources.
 
 Give it a package and two versions. It finds the project's repository, gathers release notes, changelogs, migration guides, commits, merged PRs, and post-release issues, then produces a **risk report**: a verdict, a list of breaking changes, and a citation for every finding. When the evidence is thin, it says so instead of calling the upgrade safe.
 
-> **Status:** work in progress. All numbers in the Results section come from real runs; cells marked `TBD` have not been measured yet.
+> **Status:** under construction. Evaluation numbers in the Results section are `TBD` and have not been measured yet; no claim about accuracy or safety should be assumed.
 
 ---
 
