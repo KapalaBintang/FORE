@@ -190,6 +190,7 @@ def build_deterministic_report(
         to_version=state["to_version"],
         mode=mode,
         coverage=coverage,
+        large_file_changes=list(state.get("large_file_changes", [])),
     )
 
 
@@ -290,6 +291,7 @@ def make_synthesize_node(
             to_version=state["to_version"],
             mode="agent",
             coverage=coverage,
+            large_file_changes=list(state.get("large_file_changes", [])),
         )
         return {
             "report": report,

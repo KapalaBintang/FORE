@@ -41,6 +41,12 @@ def render_report_markdown(report: UpgradeReport) -> str:
                 links = ", ".join(finding.evidence)
                 lines.append(f"  - Evidence: {links}")
 
+    if report.large_file_changes:
+        lines.extend(["", "## Files with large changes (no specific change identified)"])
+        for item in report.large_file_changes:
+            ev_part = f" ({', '.join(item.evidence)})" if item.evidence else ""
+            lines.append(f"- `{item.file_path}`: {item.description}{ev_part}")
+
     lines.extend(["", "## Regressions"])
     if not report.regressions:
         lines.append("- None reported.")

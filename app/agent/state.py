@@ -5,7 +5,7 @@ from pydantic import BaseModel, Field
 from app.agent.evidence_store import SourceGroup
 from app.agent.trace import AgentRunTrace, NodeTraceEntry
 from app.mcp_server.models import clip_text_to_tokens
-from app.report.schema import Coverage, Finding, Regression, UpgradeReport
+from app.report.schema import Coverage, Finding, LargeFileChange, Regression, UpgradeReport
 
 PlanSource = Literal["releases", "changelog", "compare", "prs", "issues", "context"]
 
@@ -161,6 +161,7 @@ class AgentState(TypedDict, total=False):
     evidence: Annotated[list[EvidenceRecord], merge_evidence]
     source_outcomes: Annotated[list[SourceOutcome], append_outcomes]
     findings: list[Finding]
+    large_file_changes: list[LargeFileChange]
     signals_seen: int
     signals_total: int
     signals_capped: bool
@@ -215,6 +216,7 @@ def initial_agent_state(
         evidence=[],
         source_outcomes=[],
         findings=[],
+        large_file_changes=[],
         signals_seen=0,
         signals_total=0,
         signals_capped=False,

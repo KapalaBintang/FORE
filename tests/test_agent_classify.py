@@ -231,3 +231,98 @@ def test_deduplicate_findings_merges_overlapping_symbols_and_keeps_higher_severi
     assert api_removed.evidence_ids == ["ev_rel_1", "ev_pr_3301"]
     assert len(api_removed.evidence) == 2
     assert len(api_removed.affected_symbols) == 2
+
+
+@pytest.mark.asyncio
+async def test_bare_low_confidence_file_change_findings_moved_to_dedicated_section() -> None:
+    from app.agent.synthesize import build_deterministic_report
+    from app.report.render import render_report_markdown
+
+    store = EvidenceStore()
+    store.put(
+        StoredEvidence(
+            evidence_id="ev_cmp_client",
+            source_group="compare",
+            source_type="compare_file",
+            url="https://github.com/encode/httpx/blob/0.28.0/httpx/_client.py",
+            title="httpx/_client.py",
+            snippet="httpx/_client.py (modified: +120/-95, 215 changes)",
+            full_text="httpx/_client.py (modified: +120/-95, 215 changes)",
+            metadata={"filename": "httpx/_client.py", "status": "modified"},
+        )
+    )
+    store.put(
+        StoredEvidence(
+            evidence_id="ev_cmp_models",
+            source_group="compare",
+            source_type="compare_file",
+            url="https://github.com/encode/httpx/blob/0.28.0/httpx/_models.py",
+            title="httpx/_models.py",
+            snippet="httpx/_models.py (modified: +80/-60, 140 changes)",
+            full_text="httpx/_models.py (modified: +80/-60, 140 changes)",
+            metadata={"filename": "httpx/_models.py", "status": "modified"},
+        )
+    )
+
+    llm = ScriptedLLM(
+        [
+            _llm_resp(
+                GroupClassificationOutput(
+                    findings=[
+                        ClassifiedFinding(
+                            category="other",
+                            severity="medium",
+                            affected_symbols=["httpx/_client.py"],
+                            evidence_ids=["ev_cmp_client"],
+                            confidence="low",
+                            description="Major modifications to httpx/_client.py",
+                        ),
+                        ClassifiedFinding(
+                            category="other",
+                            severity="low",
+                            affected_symbols=[],
+                            evidence_ids=["ev_cmp_models"],
+                            confidence="low",
+                            description="Significant changes in httpx/_models.py (+80/-60).",
+                        ),
+                        ClassifiedFinding(
+                            category="behavior_changed",
+                            severity="medium",
+                            affected_symbols=["httpx.Client"],
+                            evidence_ids=["ev_cmp_client"],
+                            confidence="low",
+                            description=(
+                                "May have altered timeout retry behavior in httpx/_client.py."
+                            ),
+                        ),
+                    ]
+                )
+            )
+        ]
+    )
+
+    state = initial_agent_state("httpx", "0.27.0", "0.28.0")
+    state["coverage"] = Coverage(sources_found=["mapped_tags", "compare"])
+
+    out = await make_classify_node(llm, store)(state)
+    # Only the concrete behavior finding remains in findings; bare file-name ones are separated.
+    assert len(out["findings"]) == 1
+    assert "timeout retry" in out["findings"][0].description
+    assert len(out["large_file_changes"]) == 2
+    assert {item.file_path for item in out["large_file_changes"]} == {
+        "httpx/_client.py",
+        "httpx/_models.py",
+    }
+
+    state["findings"] = out["findings"]
+    state["large_file_changes"] = out["large_file_changes"]
+    report = build_deterministic_report(state)
+    assert len(report.findings) == 1
+    assert len(report.large_file_changes) == 2
+
+    md = render_report_markdown(report)
+    assert "## Files with large changes (no specific change identified)" in md
+    assert "Major modifications to httpx/_client.py" in md
+    # Must NOT appear under "## Findings".
+    findings_section = md.split("## Findings", 1)[1].split("## ", 1)[0]
+    assert "Major modifications to httpx/_client.py" not in findings_section

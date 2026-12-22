@@ -45,6 +45,13 @@ class Regression(BaseModel):
     evidence_id: str | None = None
 
 
+class LargeFileChange(BaseModel):
+    file_path: str
+    description: str
+    evidence: list[str] = Field(default_factory=list)
+    evidence_ids: list[str] = Field(default_factory=list)
+
+
 class Coverage(BaseModel):
     sources_found: list[str] = Field(default_factory=list)
     sources_missing: list[str] = Field(default_factory=list)
@@ -75,6 +82,7 @@ class UpgradeReport(BaseModel):
     verification: VerificationStatus = "skipped"
     verification_reason: str | None = None
     findings: list[Finding] = Field(default_factory=list)
+    large_file_changes: list[LargeFileChange] = Field(default_factory=list)
     regressions: list[Regression] = Field(default_factory=list)
     recommended_steps: list[str] = Field(default_factory=list)
     coverage: Coverage
@@ -161,6 +169,7 @@ def enforce_coverage_rule(
     to_version: str,
     mode: str,
     coverage: Coverage,
+    large_file_changes: Sequence[LargeFileChange] = (),
 ) -> UpgradeReport:
     """Enforce the low-coverage honesty rule in code regardless of model output."""
     verdict = draft.verdict
@@ -180,6 +189,7 @@ def enforce_coverage_rule(
         verdict=verdict,
         summary=summary,
         findings=draft.findings,
+        large_file_changes=list(large_file_changes),
         regressions=draft.regressions,
         recommended_steps=draft.recommended_steps,
         coverage=coverage,

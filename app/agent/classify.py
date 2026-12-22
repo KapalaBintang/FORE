@@ -1,4 +1,5 @@
 import logging
+import re
 from collections.abc import Callable, Sequence
 from typing import Any
 
@@ -18,6 +19,7 @@ from app.report.schema import (
     Confidence,
     Finding,
     FindingCategory,
+    LargeFileChange,
     Regression,
     Severity,
 )
@@ -42,6 +44,154 @@ _ITEM_PRIORITY: dict[str, int] = {
     "issues": 4,
     "context": 5,
 }
+
+
+_FILE_PATH_RE = re.compile(
+    r"`?([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+\.[A-Za-z0-9_]+|[A-Za-z0-9_-]+\.py)`?"
+)
+_DIFF_STAT_PAREN_RE = re.compile(r"\([^)]*(?:\+\d+|-\d+|\bchanges?\b|\bmodified\b)[^)]*\)")
+_WORD_RE = re.compile(r"[a-z]+")
+_BARE_FILE_CHANGE_WORDS: frozenset[str] = frozenset(
+    {
+        "a",
+        "an",
+        "and",
+        "are",
+        "broad",
+        "change",
+        "changed",
+        "changes",
+        "code",
+        "count",
+        "counts",
+        "detected",
+        "diff",
+        "edit",
+        "edited",
+        "edits",
+        "extensive",
+        "extensively",
+        "file",
+        "files",
+        "for",
+        "found",
+        "general",
+        "had",
+        "has",
+        "have",
+        "heavily",
+        "heavy",
+        "impact",
+        "in",
+        "is",
+        "large",
+        "line",
+        "lines",
+        "major",
+        "many",
+        "modification",
+        "modifications",
+        "modified",
+        "module",
+        "multiple",
+        "no",
+        "noted",
+        "observed",
+        "of",
+        "on",
+        "or",
+        "overall",
+        "possible",
+        "potential",
+        "refactor",
+        "refactored",
+        "refactoring",
+        "rewrite",
+        "rewritten",
+        "significant",
+        "significantly",
+        "source",
+        "stats",
+        "substantial",
+        "substantially",
+        "the",
+        "to",
+        "update",
+        "updated",
+        "updates",
+        "various",
+        "was",
+        "were",
+        "with",
+    }
+)
+
+
+def extract_bare_file_change_path(
+    finding: Finding,
+    *,
+    evidence_store: EvidenceStore | None = None,
+) -> str | None:
+    """Return file path if finding is a low-confidence bare changed-file notice, else None."""
+    if finding.deterministic or finding.confidence != "low":
+        return None
+
+    desc = finding.description.strip()
+    path_matches = list(_FILE_PATH_RE.finditer(desc))
+    file_path: str | None = path_matches[0].group(1) if path_matches else None
+
+    if file_path is None and evidence_store is not None and finding.evidence_ids:
+        stored_items = [evidence_store.get(ev_id) for ev_id in finding.evidence_ids]
+        if stored_items and all(
+            item is not None and item.source_type == "compare_file" for item in stored_items
+        ):
+            first = stored_items[0]
+            assert first is not None
+            fname = str(first.metadata.get("filename") or first.title or "").strip()
+            if fname:
+                file_path = fname
+
+    if not file_path:
+        return None
+
+    stripped = _FILE_PATH_RE.sub(" ", desc)
+    stripped = _DIFF_STAT_PAREN_RE.sub(" ", stripped)
+    words = _WORD_RE.findall(stripped.lower())
+    if not words:
+        return file_path
+    if all(w in _BARE_FILE_CHANGE_WORDS for w in words):
+        return file_path
+    return None
+
+
+def partition_bare_file_change_findings(
+    findings: Sequence[Finding],
+    *,
+    existing: Sequence[LargeFileChange] = (),
+    evidence_store: EvidenceStore | None = None,
+) -> tuple[list[Finding], list[LargeFileChange]]:
+    """Move low-confidence bare file-change notices out of findings into LargeFileChange."""
+    kept: list[Finding] = []
+    large_changes: list[LargeFileChange] = list(existing)
+    seen_paths: set[str] = {item.file_path.strip().lower() for item in large_changes}
+
+    for finding in findings:
+        file_path = extract_bare_file_change_path(finding, evidence_store=evidence_store)
+        if file_path is None:
+            kept.append(finding)
+            continue
+        key = file_path.strip().lower()
+        if key not in seen_paths:
+            seen_paths.add(key)
+            large_changes.append(
+                LargeFileChange(
+                    file_path=file_path,
+                    description=finding.description.strip(),
+                    evidence=list(finding.evidence),
+                    evidence_ids=list(finding.evidence_ids),
+                )
+            )
+    return kept, large_changes
 
 
 class ClassifiedFinding(BaseModel):
@@ -280,6 +430,7 @@ def make_classify_node(
         new_requests = 0
         new_tokens = 0
         all_findings: list[Finding] = list(state.get("findings", []))
+        large_file_changes: list[LargeFileChange] = list(state.get("large_file_changes", []))
         all_regressions: list[Regression] = list(state.get("regressions", []))
         unclassified_notes: list[str] = list(state.get("unclassified_notes", []))
 
@@ -349,6 +500,11 @@ def make_classify_node(
                 all_findings.extend(batch_findings)
                 all_regressions.extend(batch_regs)
 
+        all_findings, large_file_changes = partition_bare_file_change_findings(
+            all_findings,
+            existing=large_file_changes,
+            evidence_store=evidence_store,
+        )
         dedup = deduplicate_fn if deduplicate_fn is not None else deduplicate_findings
         all_findings = dedup(all_findings)
 
@@ -367,6 +523,7 @@ def make_classify_node(
 
         update: dict[str, Any] = {
             "findings": all_findings,
+            "large_file_changes": large_file_changes,
             "regressions": all_regressions,
             "unclassified_notes": unclassified_notes,
             "requests_used": new_requests,

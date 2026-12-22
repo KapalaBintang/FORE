@@ -6,6 +6,7 @@ from app.agent.classify import (
     classify_evidence_batch,
     deduplicate_regressions,
     pack_evidence_batches,
+    partition_bare_file_change_findings,
 )
 from app.agent.context import estimate_tokens_conservative
 from app.agent.dedup import deduplicate_findings, normalize_symbol
@@ -147,6 +148,7 @@ def make_followup_node(
                         new_records.append(rec)
 
         findings = list(state.get("findings", []))
+        large_file_changes = list(state.get("large_file_changes", []))
         regressions = list(state.get("regressions", []))
         new_requests = 0
         new_tokens = 0
@@ -192,7 +194,12 @@ def make_followup_node(
                 else:
                     new_requests += reqs
                     new_tokens += toks
-                    findings = deduplicate_findings([*findings, *extra_findings])
+                    filtered_extra, large_file_changes = partition_bare_file_change_findings(
+                        extra_findings,
+                        existing=large_file_changes,
+                        evidence_store=evidence_store,
+                    )
+                    findings = deduplicate_findings([*findings, *filtered_extra])
                     regressions = deduplicate_regressions(
                         [*regressions, *extra_regs],
                         evidence_store=evidence_store,
@@ -201,6 +208,7 @@ def make_followup_node(
         update: dict[str, Any] = {
             "evidence": new_records,
             "findings": findings,
+            "large_file_changes": large_file_changes,
             "regressions": regressions,
             "followup_queries": [],
             "replan_count": state.get("replan_count", 0) + 1,
