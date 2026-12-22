@@ -668,16 +668,20 @@ def _make_compare_versions_spec(context: MCPServerContext) -> ToolSpec:
         next_cursor: str | None = None
         next_hint: str | None = None
 
+        def _file_blob_url(filename: str, status: str) -> str:
+            if not (repo_owner and repo_name):
+                return comp_url
+            ref = comp.base_tag if status == "removed" else comp.head_tag
+            if not ref:
+                return comp_url
+            return normalize_url(
+                f"https://github.com/{repo_owner}/{repo_name}/blob/{ref}/{filename}"
+            )
+
         if view in ("summary", "files"):
             all_files: list[CompareFileEvidenceItem] = []
             for f in comp.files:
-                file_url = (
-                    normalize_url(
-                        f"https://github.com/{repo_owner}/{repo_name}/blob/{comp.head_tag}/{f.filename}"
-                    )
-                    if repo_owner and repo_name
-                    else comp_url
-                )
+                file_url = _file_blob_url(f.filename, f.status)
                 summary_line = (
                     f"{f.filename} ({f.status}: +{f.additions}/-{f.deletions}, {f.changes} changes)"
                 )
@@ -749,13 +753,7 @@ def _make_compare_versions_spec(context: MCPServerContext) -> ToolSpec:
                     f"No diff patch is available for {matched.filename!r} (binary or omitted).",
                     hint="Use get_file_at_tag to inspect the file directly at from_tag or to_tag.",
                 )
-            file_url = (
-                normalize_url(
-                    f"https://github.com/{repo_owner}/{repo_name}/blob/{comp.head_tag}/{matched.filename}"
-                )
-                if repo_owner and repo_name
-                else comp_url
-            )
+            file_url = _file_blob_url(matched.filename, matched.status)
             patch_lines = sanitize_upstream_text(matched.patch).splitlines()
             all_chunks: list[FileDiffChunkItem] = []
             for chunk_idx, start_i in enumerate(range(0, len(patch_lines), _DIFF_CHUNK_LINES)):

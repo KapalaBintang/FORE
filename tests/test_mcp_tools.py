@@ -557,3 +557,60 @@ async def test_search_code_context_uses_hybrid_retriever_and_filters_by_package_
         pr_data = json.loads(pr_only.content[0].text)
         assert len(pr_data["items"]) >= 1
         assert all(item["origin_source_type"] == "pr" for item in pr_data["items"])
+
+
+@pytest.mark.asyncio
+async def test_compare_versions_removed_file_uses_base_tag_never_head_tag() -> None:
+    case = make_fixture_case()
+    assert case.compare_result is not None
+    case.compare_result.files.append(
+        ChangedFile(
+            filename="httpx/_compat.py",
+            status="removed",
+            additions=0,
+            deletions=41,
+            changes=41,
+            patch="@@ -1,3 +0,0 @@\n-import ssl\n-def old(): pass\n",
+        )
+    )
+    ds = EvidenceDataSource(mode="db", ingestion_store=populate_memory_store(case))
+    server = create_mcp_server(MCPServerContext(data_source=ds, max_response_tokens=2000))
+
+    async with Client(server) as session:
+        summary_res = await session.call_tool(
+            "compare_versions",
+            {
+                "package": "httpx",
+                "from_version": "0.27.0",
+                "to_version": "0.28.0",
+                "view": "summary",
+            },
+        )
+        assert summary_res.is_error is False
+        summary_data = json.loads(summary_res.content[0].text)
+        by_name = {item["filename"]: item for item in summary_data["files"]}
+        removed_url = by_name["httpx/_compat.py"]["url"]
+        modified_url = by_name["httpx/_client.py"]["url"]
+
+        # Removed file URL must NEVER point to head_tag (0.28.0); it must use base_tag (0.27.0).
+        assert "/blob/0.28.0/" not in removed_url
+        assert removed_url == "https://github.com/encode/httpx/blob/0.27.0/httpx/_compat.py"
+        assert modified_url == "https://github.com/encode/httpx/blob/0.28.0/httpx/_client.py"
+
+        # file_diff view for a removed file also uses base_tag (never head_tag).
+        diff_res = await session.call_tool(
+            "compare_versions",
+            {
+                "package": "httpx",
+                "from_version": "0.27.0",
+                "to_version": "0.28.0",
+                "view": "file_diff",
+                "file_path": "httpx/_compat.py",
+            },
+        )
+        assert diff_res.is_error is False
+        diff_data = json.loads(diff_res.content[0].text)
+        assert len(diff_data["diff_chunks"]) == 1
+        chunk_url = diff_data["diff_chunks"][0]["url"]
+        assert "/blob/0.28.0/" not in chunk_url
+        assert chunk_url == "https://github.com/encode/httpx/blob/0.27.0/httpx/_compat.py"
