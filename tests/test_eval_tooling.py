@@ -759,3 +759,59 @@ def test_experiments_split_defaults_to_dev_and_refuses_test(
     )
     assert report.dataset_size == 1
     assert [c.case_id for c in report.results[0].cases] == ["dev-exp"]
+
+
+def test_eval_snapshot_refuses_directory_with_existing_jsonl(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import app.cli as cli_mod
+    from app.config import Settings
+
+    dataset = tmp_path / "cases.jsonl"
+    dataset.write_text(
+        json.dumps(
+            {
+                "id": "httpx-027-028",
+                "package": "httpx",
+                "from_version": "0.27.0",
+                "to_version": "0.28.0",
+                "category": "major",
+                "split": "dev",
+                "expected_verdict": "high",
+                "gold_findings": [],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    out_root = tmp_path / "snapshots"
+    existing_dir = out_root / "httpx-027-028"
+    existing_dir.mkdir(parents=True)
+    existing_snap = existing_dir / "2026-03-01.jsonl"
+    existing_snap.write_text('{"record_type": "sync_state"}\n', encoding="utf-8")
+
+    def _forbid_db(_url: str):
+        raise AssertionError("eval-snapshot must refuse before touching DB or GitHub")
+
+    monkeypatch.setattr(cli_mod, "get_settings", lambda: Settings(_env_file=None))
+    monkeypatch.setattr(cli_mod, "run_migrations", _forbid_db)
+
+    runner = CliRunner()
+    res = runner.invoke(
+        cli_app,
+        [
+            "eval-snapshot",
+            str(dataset),
+            "--case",
+            "httpx-027-028",
+            "--out-root",
+            str(out_root),
+        ],
+    )
+    assert res.exit_code == 1
+    combined = (res.stdout + (res.stderr or "")).lower()
+    assert "already" in combined
+    assert "2026-03-01.jsonl" in combined
+    assert list(existing_dir.glob("*.jsonl")) == [existing_snap]

@@ -1036,6 +1036,19 @@ def eval_snapshot_cmd(
         )
         raise typer.Exit(code=1)
 
+    case_out_dir = out_root / target_case.id
+    if case_out_dir.is_dir():
+        existing_jsonls = sorted(p.name for p in case_out_dir.glob("*.jsonl") if p.is_file())
+        if existing_jsonls:
+            typer.secho(
+                f"Error: snapshot directory {case_out_dir} already contains .jsonl file(s): "
+                f"{', '.join(existing_jsonls)}. Remove or archive existing snapshots first so each "
+                "case directory keeps exactly one .jsonl file.",
+                fg=typer.colors.RED,
+                err=True,
+            )
+            raise typer.Exit(code=1)
+
     settings = get_settings()
     caps = SnapshotFileCaps(
         max_files=max_files if max_files is not None else settings.snapshot_max_files,
@@ -1073,7 +1086,6 @@ def eval_snapshot_cmd(
                 return items
 
         file_contents = asyncio.run(_ingest_and_fetch())
-        case_out_dir = out_root / target_case.id
         stats = export_snapshot_with_stats(
             store,
             target_case.package,
