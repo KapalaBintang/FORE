@@ -12,6 +12,11 @@ from app.agent.baseline_b import build_rag_query, run_baseline_b
 from app.agent.checkpointer import run_async
 from app.agent.gateway import InProcessToolGateway
 from app.agent.graph import run_agent_graph
+from app.agent.prompts import (
+    CLASSIFY_PROMPT_VERSION,
+    SYNTHESIZE_PROMPT_VERSION,
+    VERIFY_PROMPT_VERSION,
+)
 from app.agent.state import AgentBudgets
 from app.db.chunk_store import ChunkStore
 from app.db.repository import IngestionStore
@@ -38,6 +43,7 @@ from evals.retrieval_metrics import (
     compute_case_retrieval_metrics,
 )
 from evals.schema import EvalCase, SplitFilter, filter_cases_by_split
+from evals.test_guard import guard_and_record_test_split_run
 
 DEFAULT_RESULTS_DIR = Path("evals/results")
 DEFAULT_REPORTS_DIR = Path("evals/reports")
@@ -97,10 +103,24 @@ def run_retrieval_eval(
     k: int = 5,
     limit: int | None = None,
     out_path: Path | None = None,
+    allow_test_rerun: bool = False,
+    test_ledger_path: Path | None = None,
 ) -> tuple[RetrievalEvalOutput, Path]:
     filtered = filter_cases_by_split(cases, split)
     selected = list(filtered[:limit]) if limit is not None else list(filtered)
     now = datetime.now(UTC)
+    guard_and_record_test_split_run(
+        split=split,
+        suite="retrieval",
+        mode=None,
+        dataset_label=dataset_label,
+        cases=cases,
+        model_name=getattr(getattr(retriever, "_embedder", None), "model_name", None),
+        extra_config={"k": k, "limit": limit},
+        allow_test_rerun=allow_test_rerun,
+        ledger_path=test_ledger_path,
+        now=now,
+    )
     per_case: list[RetrievalCaseMetrics] = []
 
     for case in selected:
@@ -160,6 +180,8 @@ def run_report_eval(
     model_name: str | None = None,
     limit: int | None = None,
     out_path: Path | None = None,
+    allow_test_rerun: bool = False,
+    test_ledger_path: Path | None = None,
 ) -> tuple[ReportEvalOutput, Path]:
     if mode == "baseline-b" and retriever is None:
         raise ValueError("baseline-b report evaluation requires a retriever")
@@ -167,6 +189,36 @@ def run_report_eval(
     filtered = filter_cases_by_split(cases, split)
     selected = list(filtered[:limit]) if limit is not None else list(filtered)
     now = datetime.now(UTC)
+    prompt_versions: dict[str, str] = {
+        "finding_match": FINDING_MATCH_PROMPT_VERSION,
+        "citation_check": CITATION_CHECK_PROMPT_VERSION,
+    }
+    if mode in ("agent", "agent+signals"):
+        prompt_versions.update(
+            {
+                "classify": CLASSIFY_PROMPT_VERSION,
+                "synthesize": SYNTHESIZE_PROMPT_VERSION,
+                "verify": VERIFY_PROMPT_VERSION,
+            }
+        )
+    guard_and_record_test_split_run(
+        split=split,
+        suite="report",
+        mode=mode,
+        dataset_label=dataset_label,
+        cases=cases,
+        model_name=model_name,
+        prompt_versions=prompt_versions,
+        extra_config={
+            "top_k": top_k,
+            "context_token_budget": context_token_budget,
+            "max_llm_requests": max_llm_requests,
+            "limit": limit,
+        },
+        allow_test_rerun=allow_test_rerun,
+        ledger_path=test_ledger_path,
+        now=now,
+    )
     per_case: list[ReportCaseMetrics] = []
     stopped_reason: str | None = None
 
@@ -352,6 +404,8 @@ def run_report_comparison(
     limit: int | None = None,
     results_dir: Path = DEFAULT_RESULTS_DIR,
     report_out: Path | None = None,
+    allow_test_rerun: bool = False,
+    test_ledger_path: Path | None = None,
 ) -> tuple[list[ReportEvalOutput], Path]:
     """Run baseline-a, baseline-b, and agent on the exact same cases and write comparison table."""
     now = datetime.now(UTC)
@@ -376,6 +430,8 @@ def run_report_comparison(
             model_name=model_name,
             limit=limit,
             out_path=results_dir / f"report_{mode_typed.replace('+', '_')}_{split}_{stamp}.json",
+            allow_test_rerun=allow_test_rerun,
+            test_ledger_path=test_ledger_path,
         )
         outputs.append(out)
 

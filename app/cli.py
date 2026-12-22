@@ -758,6 +758,7 @@ def _execute_eval(
     compare_all: bool,
     out: Path | None,
     report_out: Path | None,
+    allow_test_rerun: bool = False,
 ) -> tuple[RetrievalEvalOutput | ReportEvalOutput | list[ReportEvalOutput], Path]:
     if not dataset.is_file():
         raise FileNotFoundError(
@@ -782,6 +783,7 @@ def _execute_eval(
             k=top_k,
             limit=limit,
             out_path=out,
+            allow_test_rerun=allow_test_rerun,
         )
 
     ingestion_store = PostgresIngestionStore(settings.database_url)
@@ -807,6 +809,7 @@ def _execute_eval(
             model_name=settings.openrouter_model,
             limit=limit,
             report_out=report_out,
+            allow_test_rerun=allow_test_rerun,
         )
 
     retriever_opt: VectorRetriever | None = None
@@ -830,6 +833,7 @@ def _execute_eval(
         model_name=settings.openrouter_model,
         limit=limit,
         out_path=out,
+        allow_test_rerun=allow_test_rerun,
     )
 
 
@@ -898,6 +902,13 @@ def eval_cmd(
             help="Markdown comparison output path (defaults to evals/reports/...).",
         ),
     ] = None,
+    allow_test_rerun: Annotated[
+        bool,
+        typer.Option(
+            "--allow-test-rerun",
+            help="Allow rerunning split=test for an already-recorded prompt/config hash.",
+        ),
+    ] = False,
 ) -> None:
     """Run retrieval or report evaluation over a JSONL dataset."""
     settings = get_settings()
@@ -919,6 +930,7 @@ def eval_cmd(
             compare_all=compare_all,
             out=out,
             report_out=report_out,
+            allow_test_rerun=allow_test_rerun,
         )
     except (
         FileNotFoundError,

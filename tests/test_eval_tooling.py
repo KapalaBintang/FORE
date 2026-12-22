@@ -310,3 +310,92 @@ def test_eval_aborts_automatically_on_invalid_dataset_before_db_or_llm(
         assert "invalid-case-1" in combined
         assert "missing_split" in combined
         assert "low_coverage_verdict" in combined
+
+
+def test_test_split_guard_records_runs_and_blocks_duplicate_unless_allowed(
+    tmp_path: Path,
+) -> None:
+    import pytest
+
+    from evals.runner import run_retrieval_eval
+    from evals.schema import EvalCase
+    from evals.test_guard import TestSplitRerunError, load_test_split_runs
+
+    class _FakeRetriever:
+        def retrieve(
+            self,
+            query: str,
+            *,
+            top_k: int = 5,
+            package=None,
+            version_window=None,
+            source_types=None,
+        ):
+            return []
+
+    ledger = tmp_path / "results" / "test_split_runs.jsonl"
+    cases = [
+        EvalCase(
+            id="t-1",
+            package="httpx",
+            from_version="0.27.0",
+            to_version="0.28.0",
+            category="minor_control",
+            split="test",
+            expected_verdict="low",
+            gold_findings=[],
+        )
+    ]
+
+    # 1. First split=test run succeeds and records timestamp, commit, model, and hashes.
+    run_retrieval_eval(
+        cases,
+        _FakeRetriever(),  # type: ignore[arg-type]
+        dataset_label="inline_test.jsonl",
+        split="test",
+        out_path=tmp_path / "r1.json",
+        test_ledger_path=ledger,
+    )
+    records = load_test_split_runs(ledger)
+    assert len(records) == 1
+    assert records[0].git_commit
+    assert records[0].dataset_sha256
+    assert records[0].config_hash
+    assert records[0].run_at is not None
+
+    # 2. Second split=test run with identical prompt/config hash is REFUSED.
+    with pytest.raises(TestSplitRerunError, match="allow-test-rerun"):
+        run_retrieval_eval(
+            cases,
+            _FakeRetriever(),  # type: ignore[arg-type]
+            dataset_label="inline_test.jsonl",
+            split="test",
+            out_path=tmp_path / "r2.json",
+            test_ledger_path=ledger,
+        )
+
+    # 3. Passing allow_test_rerun=True permits the rerun and records it in the ledger.
+    run_retrieval_eval(
+        cases,
+        _FakeRetriever(),  # type: ignore[arg-type]
+        dataset_label="inline_test.jsonl",
+        split="test",
+        out_path=tmp_path / "r3.json",
+        allow_test_rerun=True,
+        test_ledger_path=ledger,
+    )
+    records_after = load_test_split_runs(ledger)
+    assert len(records_after) == 2
+    assert records_after[1].allow_test_rerun is True
+
+    # 4. Different config (e.g. k=10) gets a different config_hash and is allowed without override.
+    run_retrieval_eval(
+        cases,
+        _FakeRetriever(),  # type: ignore[arg-type]
+        dataset_label="inline_test.jsonl",
+        split="test",
+        k=10,
+        out_path=tmp_path / "r4.json",
+        test_ledger_path=ledger,
+    )
+    assert len(load_test_split_runs(ledger)) == 3
