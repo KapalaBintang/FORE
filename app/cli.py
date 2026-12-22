@@ -771,6 +771,7 @@ def _execute_eval(
             cases,
             retriever,
             dataset_label=str(dataset),
+            split=split,
             k=top_k,
             limit=limit,
             out_path=out,

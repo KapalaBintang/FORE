@@ -205,3 +205,65 @@ def test_eval_validate_checks_all_dataset_rules_and_cli(tmp_path: Path) -> None:
     assert "bad-sha-multi" in (cli_bad.stdout + cli_bad.stderr)
     assert "bad-low-cov" in (cli_bad.stdout + cli_bad.stderr)
     assert "bad-ctrl" in (cli_bad.stdout + cli_bad.stderr)
+
+
+def test_retrieval_eval_honors_split_filter(tmp_path: Path) -> None:
+    from evals.runner import run_retrieval_eval
+    from evals.schema import EvalCase, GoldFinding
+
+    class _FakeRetriever:
+        def retrieve(
+            self,
+            query: str,
+            *,
+            top_k: int = 5,
+            package=None,
+            version_window=None,
+            source_types=None,
+        ):
+            return []
+
+    cases = [
+        EvalCase(
+            id="dev-1",
+            package="httpx",
+            from_version="0.27.0",
+            to_version="0.28.0",
+            category="major",
+            split="dev",
+            expected_verdict="high",
+            gold_findings=[
+                GoldFinding(
+                    description="Break",
+                    category="api_removed",
+                    gold_source_urls=["https://github.com/encode/httpx/blob/0.28.0/CHANGELOG.md"],
+                )
+            ],
+        ),
+        EvalCase(
+            id="test-1",
+            package="httpx",
+            from_version="0.27.0",
+            to_version="0.28.0",
+            category="major",
+            split="test",
+            expected_verdict="high",
+            gold_findings=[
+                GoldFinding(
+                    description="Break 2",
+                    category="api_removed",
+                    gold_source_urls=["https://github.com/encode/httpx/blob/0.28.0/CHANGELOG.md"],
+                )
+            ],
+        ),
+    ]
+
+    dev_out, _ = run_retrieval_eval(
+        cases,
+        _FakeRetriever(),  # type: ignore[arg-type]
+        dataset_label="inline.jsonl",
+        split="dev",
+        out_path=tmp_path / "ret_dev.json",
+    )
+    assert dev_out.split == "dev"
+    assert [c.case_id for c in dev_out.cases] == ["dev-1"]

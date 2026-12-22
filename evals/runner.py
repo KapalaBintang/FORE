@@ -48,6 +48,7 @@ ReportMode = Literal["baseline-a", "baseline-b", "agent", "agent+signals"]
 class RetrievalEvalOutput(BaseModel):
     suite: Literal["retrieval"] = "retrieval"
     dataset: str
+    split: SplitFilter = "all"
     run_at: datetime
     limit: int | None = None
     summary: RetrievalSummaryMetrics
@@ -92,11 +93,13 @@ def run_retrieval_eval(
     retriever: Retriever,
     *,
     dataset_label: str,
+    split: SplitFilter = "all",
     k: int = 5,
     limit: int | None = None,
     out_path: Path | None = None,
 ) -> tuple[RetrievalEvalOutput, Path]:
-    selected = list(cases[:limit]) if limit is not None else list(cases)
+    filtered = filter_cases_by_split(cases, split)
+    selected = list(filtered[:limit]) if limit is not None else list(filtered)
     now = datetime.now(UTC)
     per_case: list[RetrievalCaseMetrics] = []
 
@@ -114,6 +117,7 @@ def run_retrieval_eval(
     summary = aggregate_retrieval_metrics(per_case, k=k)
     output = RetrievalEvalOutput(
         dataset=dataset_label,
+        split=split,
         run_at=now,
         limit=limit,
         summary=summary,
@@ -393,7 +397,7 @@ def _fmt_metric(value: float | None) -> str:
 
 def format_retrieval_table(output: RetrievalEvalOutput) -> str:
     lines = [
-        f"Retrieval eval ({output.dataset}) | k={output.summary.k}",
+        f"Retrieval eval ({output.dataset}, split={output.split}) | k={output.summary.k}",
         f"{'CASE ID':<28}  {'CATEGORY':<14}  {'HIT@K':>6}  {'MRR':>6}  {'RANK':>5}",
         "-" * 68,
     ]
