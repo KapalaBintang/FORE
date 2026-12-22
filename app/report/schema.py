@@ -11,6 +11,7 @@ Severity = Literal["low", "medium", "high"]
 Confidence = Literal["low", "medium", "high"]
 VerificationStatus = Literal["ran", "skipped"]
 GroundingStatus = Literal["grounded", "symbol_not_found"]
+SignalsStatus = Literal["ok", "unavailable", "disabled"]
 FindingCategory = Literal[
     "api_removed",
     "signature_changed",
@@ -96,6 +97,8 @@ class UpgradeReport(BaseModel):
     summary: str
     verification: VerificationStatus = "skipped"
     verification_reason: str | None = None
+    signals_status: SignalsStatus = "ok"
+    signals_unavailable_reason: str | None = None
     finding_counts: FindingSourceCounts = Field(default_factory=FindingSourceCounts)
     findings: list[Finding] = Field(default_factory=list)
     large_file_changes: list[LargeFileChange] = Field(default_factory=list)

@@ -14,11 +14,21 @@ def render_report_markdown(report: UpgradeReport) -> str:
         "",
         f"**Verdict:** `{report.verdict}` (mode: `{report.mode}`)",
         f"**Verification:** `{report.verification}`{verif_detail}",
-        "",
-        report.summary,
-        "",
-        "## Findings",
     ]
+    if report.signals_status == "unavailable":
+        sig_reason = report.signals_unavailable_reason or "error"
+        lines.append(
+            f"**Deterministic signals:** `unavailable` ({sig_reason}) — "
+            "AST public API diff and PyPI metadata checks did not run."
+        )
+    lines.extend(
+        [
+            "",
+            report.summary,
+            "",
+            "## Findings",
+        ]
+    )
 
     if not report.findings:
         lines.append("- None reported.")

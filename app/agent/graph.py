@@ -40,7 +40,7 @@ from app.agent.synthesize import build_deterministic_report, make_synthesize_nod
 from app.agent.trace import NodeStreamEvent, build_run_trace, wrap_traced_node
 from app.agent.verify import make_verify_node
 from app.llm.base import LLMClient
-from app.report.schema import VerificationStatus, compute_finding_counts
+from app.report.schema import SignalsStatus, VerificationStatus, compute_finding_counts
 from app.signals.api_diff import ground_llm_findings
 
 _SUPPORTED_FINDING_RE = re.compile(r"\bsupported\s+finding\(s\)", re.IGNORECASE)
@@ -188,6 +188,20 @@ def make_finalize_node(clock_fn: ClockFn = time.monotonic) -> NodeFn:
                     note = f"Citation verification was skipped ({verification_reason})."
                 summary = f"{summary} {note}".strip()
 
+        signals_unavailable_reason = state.get("signals_unavailable_reason")
+        if signals_unavailable_reason:
+            signals_status: SignalsStatus = "unavailable"
+            warn_line = (
+                f"WARNING: Deterministic signals were unavailable ({signals_unavailable_reason}); "
+                "AST public API diff and PyPI metadata checks did not run."
+            )
+            if "deterministic signals were unavailable" not in summary.lower():
+                summary = f"{warn_line}\n{summary}".strip()
+        elif not state.get("signals_enabled", True):
+            signals_status = "disabled"
+        else:
+            signals_status = "ok"
+
         grounded_findings = ground_llm_findings(
             report.findings,
             package=state["package"],
@@ -198,6 +212,8 @@ def make_finalize_node(clock_fn: ClockFn = time.monotonic) -> NodeFn:
                 "summary": summary,
                 "verification": verification,
                 "verification_reason": verification_reason,
+                "signals_status": signals_status,
+                "signals_unavailable_reason": signals_unavailable_reason,
                 "findings": grounded_findings,
                 "finding_counts": compute_finding_counts(grounded_findings),
                 "run_trace": trace.model_dump(mode="json"),

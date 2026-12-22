@@ -166,6 +166,7 @@ class AgentState(TypedDict, total=False):
     signals_seen: int
     signals_total: int
     signals_capped: bool
+    signals_unavailable_reason: str | None
     regressions: list[Regression]
     coverage: Coverage | None
     unclassified_notes: list[str]
@@ -222,6 +223,7 @@ def initial_agent_state(
         signals_seen=0,
         signals_total=0,
         signals_capped=False,
+        signals_unavailable_reason=None,
         regressions=[],
         coverage=None,
         unclassified_notes=[],

@@ -1380,6 +1380,13 @@ class GetUpgradeSignalsInput(BaseModel):
         default=True,
         description="Whether to run deterministic Python AST public API diff on changed .py files.",
     )
+    view: Literal["signals", "symbols"] = Field(
+        default="signals",
+        description=(
+            "Output view: 'signals' returns paginated deterministic findings; "
+            "'symbols' returns paginated public API symbol names extracted by AST."
+        ),
+    )
     repo_override: str | None = Field(
         default=None,
         description="Optional bare GitHub 'owner/repo' slug for live mode.",
@@ -1387,8 +1394,8 @@ class GetUpgradeSignalsInput(BaseModel):
     limit: int = Field(
         default=25,
         ge=1,
-        le=50,
-        description="Maximum number of deterministic signal findings to return per page.",
+        le=200,
+        description="Maximum number of deterministic signal findings or symbols per page.",
     )
     cursor: str | None = Field(
         default=None,
@@ -1414,8 +1421,10 @@ class GetUpgradeSignalsOutput(BaseModel):
     package: str
     version_window: str
     source_mode: DataSourceMode
+    view: Literal["signals", "symbols"] = "signals"
     metadata_complete: bool = True
     api_diff_complete: bool = True
+    public_symbols_count: int = Field(default=0, ge=0)
     public_symbols: list[str] = Field(default_factory=list)
     coverage_notes: list[str] = Field(default_factory=list)
     items: list[SignalEvidenceItem] = Field(default_factory=list)
@@ -1453,6 +1462,52 @@ def _make_get_upgrade_signals_spec(context: MCPServerContext) -> ToolSpec:
             include_api_diff=raw.include_api_diff,
             repo_override=raw.repo_override,
         )
+
+        cov_notes: list[str] = []
+        for note in (*signals.metadata_batch.coverage_notes, *signals.api_batch.coverage_notes):
+            if note not in cov_notes:
+                cov_notes.append(note)
+
+        if raw.view == "symbols":
+            all_syms = list(signals.api_batch.public_symbols)
+            sym_budget = max(80, context.max_response_tokens - 220)
+            window_syms = all_syms[offset : offset + raw.limit]
+            selected_syms: list[str] = []
+            used_sym_tokens = 0
+            stopped_by_tokens = False
+            for sym in window_syms:
+                sym_tokens = estimate_tokens_conservative(f'"{sym}",')
+                if selected_syms and used_sym_tokens + sym_tokens > sym_budget:
+                    stopped_by_tokens = True
+                    break
+                selected_syms.append(sym)
+                used_sym_tokens += sym_tokens
+
+            next_offset = offset + len(selected_syms)
+            has_more = next_offset < len(all_syms) or stopped_by_tokens
+            sym_next_cursor = encode_cursor(next_offset) if next_offset < len(all_syms) else None
+            out = GetUpgradeSignalsOutput(
+                package=signals.package,
+                version_window=signals.version_window,
+                source_mode=signals.source_mode_used,
+                view="symbols",
+                metadata_complete=signals.metadata_batch.complete,
+                api_diff_complete=signals.api_batch.complete,
+                public_symbols_count=len(all_syms),
+                public_symbols=selected_syms,
+                coverage_notes=[],
+                items=[],
+                total_items=len(all_syms),
+                truncated=has_more,
+                next_cursor=sym_next_cursor,
+                next_page_hint=(
+                    f"More symbols available (offset {next_offset}/{len(all_syms)})."
+                    if sym_next_cursor
+                    else None
+                ),
+            )
+            out.estimated_tokens = estimate_tokens_conservative(out.model_dump_json())
+            return out
 
         ev_by_id = {
             ev.evidence_id: ev
@@ -1493,26 +1548,31 @@ def _make_get_upgrade_signals_spec(context: MCPServerContext) -> ToolSpec:
             clipped_snippet, _ = clip_text_to_tokens(item.snippet, max(24, budget // 4))
             return item.model_copy(update={"snippet": clipped_snippet})
 
+        page_cov_notes = cov_notes if offset == 0 else []
+        cov_overhead = (
+            estimate_tokens_conservative("\n".join(page_cov_notes)) if page_cov_notes else 0
+        )
+        # Reserve space for GetUpgradeSignalsOutput envelope fields + page coverage_notes.
+        effective_budget = max(240, context.max_response_tokens - cov_overhead - 60)
+
         selected, truncated, next_cursor, next_hint, _ = pack_bounded_items(
             items,
             limit=raw.limit,
             offset=offset,
-            max_tokens=context.max_response_tokens,
+            max_tokens=effective_budget,
             clip_oversized_first=_clip_signal_item,
         )
-        cov_notes: list[str] = []
-        for note in (*signals.metadata_batch.coverage_notes, *signals.api_batch.coverage_notes):
-            if note not in cov_notes:
-                cov_notes.append(note)
 
         out = GetUpgradeSignalsOutput(
             package=signals.package,
             version_window=signals.version_window,
             source_mode=signals.source_mode_used,
+            view="signals",
             metadata_complete=signals.metadata_batch.complete,
             api_diff_complete=signals.api_batch.complete,
-            public_symbols=list(signals.api_batch.public_symbols) if offset == 0 else [],
-            coverage_notes=cov_notes,
+            public_symbols_count=len(signals.api_batch.public_symbols),
+            public_symbols=[],
+            coverage_notes=page_cov_notes,
             items=selected,
             total_items=len(items),
             truncated=truncated or signals.metadata_batch.truncated or signals.api_batch.truncated,

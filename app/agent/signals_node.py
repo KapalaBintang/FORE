@@ -44,6 +44,7 @@ def make_signals_node(
         seen_cursors: set[str] = set()
         pages_fetched = 0
         total_items: int | None = None
+        public_symbols_count = 0
         cap_hit = False
         cap_reason: str | None = None
         upstream_truncated = False
@@ -56,6 +57,8 @@ def make_signals_node(
             result, _ = await call_tool_with_retry(gateway, "get_upgrade_signals", page_args)
             if not result.ok:
                 err_code = result.error.code if result.error is not None else "unknown_error"
+                err_msg = result.error.message if result.error is not None else ""
+                reason_text = f"{err_code}: {err_msg}" if err_msg else err_code
                 if pages_fetched == 0:
                     if coverage is not None:
                         note = f"Deterministic signals unavailable ({err_code})."
@@ -68,6 +71,7 @@ def make_signals_node(
                         "signals_seen": 0,
                         "signals_total": 0,
                         "signals_capped": False,
+                        "signals_unavailable_reason": reason_text,
                     }
                     if coverage is not None:
                         update["coverage"] = coverage
@@ -80,6 +84,8 @@ def make_signals_node(
             data = result.data
             if total_items is None and data.get("total_items") is not None:
                 total_items = int(data["total_items"])
+            if data.get("public_symbols_count"):
+                public_symbols_count = max(public_symbols_count, int(data["public_symbols_count"]))
 
             for note in data.get("coverage_notes", []):
                 text = str(note).strip()
@@ -172,6 +178,37 @@ def make_signals_node(
                 cap_reason = f"max_items={max_items}"
                 break
 
+        # Paginate public API symbols separately so large symbol tables never bloat signal pages.
+        if public_symbols_count > 0:
+            sym_cursor: str | None = None
+            sym_seen_cursors: set[str] = set()
+            sym_pages = 0
+            while sym_pages < max_pages:
+                sym_args: dict[str, Any] = {
+                    **base_args,
+                    "view": "symbols",
+                    "limit": 200,
+                }
+                if sym_cursor is not None:
+                    sym_args["cursor"] = sym_cursor
+                sym_res, _ = await call_tool_with_retry(gateway, "get_upgrade_signals", sym_args)
+                if not sym_res.ok:
+                    break
+                sym_pages += 1
+                sym_data = sym_res.data
+                for sym in sym_data.get("public_symbols", []):
+                    cleaned_sym = str(sym).strip()
+                    if cleaned_sym:
+                        public_api_symbols.add(cleaned_sym)
+                next_sym_cursor = sym_data.get("next_cursor")
+                if not next_sym_cursor:
+                    break
+                next_sym_str = str(next_sym_cursor)
+                if next_sym_str in sym_seen_cursors:
+                    break
+                sym_seen_cursors.add(next_sym_str)
+                sym_cursor = next_sym_str
+
         seen_count = len(collected_findings)
         reported_total = total_items if total_items is not None else seen_count
         if seen_count < reported_total and not cap_hit:
@@ -204,6 +241,7 @@ def make_signals_node(
             "signals_seen": seen_count,
             "signals_total": reported_total,
             "signals_capped": cap_hit,
+            "signals_unavailable_reason": None,
             "steps_used": 1,
         }
         if coverage is not None:

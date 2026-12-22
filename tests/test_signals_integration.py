@@ -683,3 +683,145 @@ async def test_deterministic_symbol_grounding_marks_absent_package_symbols_witho
     assert "httpx.SSLContext" in md
     # Zero extra LLM calls for grounding (4 classify + 1 synthesize + 1 verify = 6).
     assert final["requests_used"] == 6
+
+
+@pytest.mark.asyncio
+async def test_large_public_symbols_never_breaks_signals_and_unavailable_signals_warn_prominently(
+    tmp_path: Path,
+) -> None:
+    from app.agent.gateway import ToolResult
+    from app.mcp_server.errors import MCPErrorPayload
+    from app.report.render import render_report_markdown
+
+    # 1. Synthetic package whose public_symbols alone exceed max_response_tokens (600 tokens).
+    case = make_fixture_case()
+    assert case.compare_result is not None
+    case.compare_result.files.extend(
+        [
+            ChangedFile(filename="httpx/__init__.py", status="modified"),
+            ChangedFile(filename="httpx/_big.py", status="modified"),
+        ]
+    )
+    extra_names = [f"VeryLongExportedSymbolNameNumber{i:03d}" for i in range(120)]
+    all_names = ["Client", *extra_names]
+    init_src = f"from ._big import {', '.join(all_names)}\n__all__ = {all_names!r}\n"
+    big_from = (
+        "class Client:\n    def __init__(self, *, proxies=None): ...\n\n"
+        + "\n".join(f"def {n}(): pass" for n in extra_names)
+        + "\n"
+    )
+    big_to = (
+        "class Client:\n    def __init__(self): ...\n\n"
+        + "\n".join(f"def {n}(): pass" for n in extra_names)
+        + "\n"
+    )
+
+    snap_dir = tmp_path / "snap_huge_syms"
+    export_snapshot_with_stats(
+        populate_memory_store(case),
+        "httpx",
+        "0.27.0",
+        "0.28.0",
+        snap_dir,
+        snapshot_date=date(2026, 3, 15),
+        file_contents=[
+            SnapshotFileContent(
+                path="httpx/__init__.py",
+                from_ref="0.27.0",
+                to_ref="0.28.0",
+                from_content=init_src,
+                to_content=init_src,
+                from_url="https://github.com/encode/httpx/blob/0.27.0/httpx/__init__.py",
+                to_url="https://github.com/encode/httpx/blob/0.28.0/httpx/__init__.py",
+            ),
+            SnapshotFileContent(
+                path="httpx/_big.py",
+                from_ref="0.27.0",
+                to_ref="0.28.0",
+                from_content=big_from,
+                to_content=big_to,
+                from_url="https://github.com/encode/httpx/blob/0.27.0/httpx/_big.py",
+                to_url="https://github.com/encode/httpx/blob/0.28.0/httpx/_big.py",
+            ),
+        ],
+    )
+
+    ds = EvidenceDataSource(mode="snapshot", snapshot_dir=snap_dir)
+    # Tight response cap: 120 long symbol names alone exceed 600 tokens!
+    gateway = InProcessToolGateway(MCPServerContext(data_source=ds, max_response_tokens=600))
+    llm = _SchemaAwareFakeLLM(
+        classify_responses=[GroupClassificationOutput() for _ in range(4)],
+        synthesize_responses=[
+            SynthesisDraft(
+                verdict="high",
+                summary="High risk from deterministic proxies removal.",
+                recommended_steps=["Update Client(proxies=...) calls."],
+            )
+        ],
+        verify_responses=[],
+    )
+
+    final = await run_agent_graph(
+        gateway,
+        package="httpx",
+        from_version="0.27.0",
+        to_version="0.28.0",
+        llm=llm,
+        signals_enabled=True,
+        evidence_store=EvidenceStore(),
+        budgets=AgentBudgets(max_llm_requests=8, max_replan_loops=0),
+    )
+    report = final["report"]
+    assert report is not None
+    assert final["signals_seen"] >= 2
+    assert any("`proxies`" in f.description for f in report.findings)
+    assert "httpx.Client" in final["public_api_symbols"]
+    assert len(final["public_api_symbols"]) >= 120
+
+    # 2. If signals fail/are unavailable for any reason, summary first line & verdict section warn.
+    class _FailingSignalsGateway:
+        def __init__(self, inner: InProcessToolGateway) -> None:
+            self._inner = inner
+
+        async def call(self, tool_name: str, arguments: dict[str, Any]) -> ToolResult:
+            if tool_name == "get_upgrade_signals":
+                return ToolResult(
+                    tool_name=tool_name,
+                    ok=False,
+                    error=MCPErrorPayload(
+                        code="truncated",
+                        message="Simulated signals tool failure.",
+                        retryable=False,
+                    ),
+                )
+            return await self._inner.call(tool_name, arguments)
+
+    fail_llm = _SchemaAwareFakeLLM(
+        classify_responses=[GroupClassificationOutput() for _ in range(4)],
+        synthesize_responses=[
+            SynthesisDraft(
+                verdict="low",
+                summary="No changelog issues found.",
+                recommended_steps=["Run tests."],
+            )
+        ],
+        verify_responses=[],
+    )
+    final_fail = await run_agent_graph(
+        _FailingSignalsGateway(gateway),  # type: ignore[arg-type]
+        package="httpx",
+        from_version="0.27.0",
+        to_version="0.28.0",
+        llm=fail_llm,
+        signals_enabled=True,
+        evidence_store=EvidenceStore(),
+        budgets=AgentBudgets(max_llm_requests=8, max_replan_loops=0),
+    )
+    rep_fail = final_fail["report"]
+    assert rep_fail is not None
+    assert rep_fail.signals_status == "unavailable"
+    first_line = rep_fail.summary.splitlines()[0]
+    assert "signals" in first_line.lower() and "unavailable" in first_line.lower()
+    md_fail = render_report_markdown(rep_fail)
+    verdict_block = md_fail.split("## Findings", 1)[0]
+    assert "unavailable" in verdict_block.lower() and "signals" in verdict_block.lower()
