@@ -22,6 +22,7 @@ class Settings(BaseSettings):
     llm_cache_mode: Literal["off", "readwrite", "replay"] = "readwrite"
     llm_context_token_budget: int = Field(default=6000, ge=500)
     agent_max_tokens: int = Field(default=24_000, ge=500)
+    agent_max_wall_seconds: float = Field(default=120.0, gt=0.0)
     database_url: str = "postgresql://repo_analyst:repo_analyst@localhost:5432/repo_analyst"
     chunk_size: int = Field(default=300, ge=1)
     chunk_overlap: int = Field(default=50, ge=0)

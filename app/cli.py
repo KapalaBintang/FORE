@@ -453,6 +453,7 @@ def _execute_check(
     context_budget: int,
     max_llm_requests: int,
     max_tokens: int = 24_000,
+    max_wall_seconds: float = 120.0,
     embedding_model: str,
     thread_id: str | None,
     no_checkpointer: bool,
@@ -467,6 +468,7 @@ def _execute_check(
         budgets = AgentBudgets(
             max_llm_requests=max_llm_requests,
             max_tokens=max_tokens,
+            max_wall_seconds=max_wall_seconds,
             context_token_budget=context_budget,
         )
         effective_source: DataSourceMode = "snapshot" if snapshot_path is not None else data_source
@@ -637,6 +639,16 @@ def check(
             help="Max total LLM tokens budget for agent mode (defaults to AGENT_MAX_TOKENS).",
         ),
     ] = None,
+    max_wall_seconds: Annotated[
+        float | None,
+        typer.Option(
+            "--max-wall-seconds",
+            min=1.0,
+            help=(
+                "Max wall-clock seconds budget for agent mode (defaults to AGENT_MAX_WALL_SECONDS)."
+            ),
+        ),
+    ] = None,
     embedding_model: Annotated[
         str,
         typer.Option("--embedding-model", help="Embedding model name for baseline-b retrieval."),
@@ -681,6 +693,9 @@ def check(
     settings = get_settings()
     budget = context_budget if context_budget is not None else settings.llm_context_token_budget
     token_budget = max_tokens if max_tokens is not None else settings.agent_max_tokens
+    wall_budget = (
+        max_wall_seconds if max_wall_seconds is not None else settings.agent_max_wall_seconds
+    )
 
     try:
         result = _execute_check(
@@ -696,6 +711,7 @@ def check(
             context_budget=budget,
             max_llm_requests=max_llm_requests,
             max_tokens=token_budget,
+            max_wall_seconds=wall_budget,
             embedding_model=embedding_model,
             thread_id=thread_id,
             no_checkpointer=no_checkpointer,
@@ -722,6 +738,7 @@ def check(
         typer.echo(f"Context token budget: {result.context_budget}")
         typer.echo(f"Max LLM requests budget: {result.max_llm_requests}")
         typer.echo(f"Max tokens budget: {result.max_tokens}")
+        typer.echo(f"Max wall seconds budget: {result.max_wall_seconds}")
         typer.echo(f"Planned sources: {', '.join(result.planned_sources)}")
         typer.echo(f"Estimated LLM requests: {result.estimated_total_requests}")
         typer.echo("Estimated requests by node:")
@@ -768,6 +785,7 @@ def _execute_eval(
     context_budget: int,
     max_llm_requests: int,
     max_tokens: int = 24_000,
+    max_wall_seconds: float = 120.0,
     embedding_model: str,
     snapshot_dir: Path | None,
     compare_all: bool,
@@ -821,6 +839,8 @@ def _execute_eval(
             top_k=top_k,
             context_token_budget=context_budget,
             max_llm_requests=max_llm_requests,
+            max_tokens=max_tokens,
+            max_wall_seconds=max_wall_seconds,
             model_name=settings.openrouter_model,
             limit=limit,
             report_out=report_out,
@@ -845,6 +865,8 @@ def _execute_eval(
         top_k=top_k,
         context_token_budget=context_budget,
         max_llm_requests=max_llm_requests,
+        max_tokens=max_tokens,
+        max_wall_seconds=max_wall_seconds,
         model_name=settings.openrouter_model,
         limit=limit,
         out_path=out,
@@ -888,6 +910,25 @@ def eval_cmd(
         int,
         typer.Option("--max-llm-requests", min=1, help="Max LLM requests per case in agent mode."),
     ] = 8,
+    max_tokens: Annotated[
+        int | None,
+        typer.Option(
+            "--max-tokens",
+            min=500,
+            help="Max total LLM tokens per case in agent mode (defaults to AGENT_MAX_TOKENS).",
+        ),
+    ] = None,
+    max_wall_seconds: Annotated[
+        float | None,
+        typer.Option(
+            "--max-wall-seconds",
+            min=1.0,
+            help=(
+                "Max wall-clock seconds per case in agent mode "
+                "(defaults to AGENT_MAX_WALL_SECONDS)."
+            ),
+        ),
+    ] = None,
     embedding_model: Annotated[
         str,
         typer.Option("--embedding-model", help="Embedding model name for vector retrieval."),
@@ -928,6 +969,10 @@ def eval_cmd(
     """Run retrieval or report evaluation over a JSONL dataset."""
     settings = get_settings()
     budget = context_budget if context_budget is not None else settings.llm_context_token_budget
+    token_budget = max_tokens if max_tokens is not None else settings.agent_max_tokens
+    wall_budget = (
+        max_wall_seconds if max_wall_seconds is not None else settings.agent_max_wall_seconds
+    )
 
     try:
         output, result_path = _execute_eval(
@@ -940,6 +985,8 @@ def eval_cmd(
             limit=limit,
             context_budget=budget,
             max_llm_requests=max_llm_requests,
+            max_tokens=token_budget,
+            max_wall_seconds=wall_budget,
             embedding_model=embedding_model,
             snapshot_dir=snapshot_dir,
             compare_all=compare_all,

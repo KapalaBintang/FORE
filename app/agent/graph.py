@@ -56,6 +56,7 @@ class AgentDryRunPlan(BaseModel):
     context_budget: int
     max_llm_requests: int
     max_tokens: int
+    max_wall_seconds: float = 120.0
     planned_sources: list[str] = Field(default_factory=list)
     estimated_requests_by_node: dict[str, str] = Field(default_factory=dict)
     estimated_total_requests: str
@@ -81,6 +82,7 @@ def plan_agent_dry_run(
         context_budget=resolved.context_token_budget,
         max_llm_requests=resolved.max_llm_requests,
         max_tokens=resolved.max_tokens,
+        max_wall_seconds=resolved.max_wall_seconds,
         planned_sources=["releases", "changelog", "compare", "prs", "issues"],
         estimated_requests_by_node={
             "resolve": "0",

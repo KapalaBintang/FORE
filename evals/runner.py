@@ -69,6 +69,8 @@ class ReportEvalOutput(BaseModel):
     model_name: str | None = None
     run_at: datetime
     limit: int | None = None
+    max_tokens: int = 24_000
+    max_wall_seconds: float = 120.0
     stopped_reason: str | None = None
     summary: ReportSummaryMetrics
     cases: list[ReportCaseMetrics] = Field(default_factory=list)
@@ -178,6 +180,8 @@ def run_report_eval(
     top_k: int = 12,
     context_token_budget: int = 6000,
     max_llm_requests: int = 8,
+    max_tokens: int = 24_000,
+    max_wall_seconds: float = 120.0,
     model_name: str | None = None,
     limit: int | None = None,
     out_path: Path | None = None,
@@ -215,6 +219,8 @@ def run_report_eval(
             "top_k": top_k,
             "context_token_budget": context_token_budget,
             "max_llm_requests": max_llm_requests,
+            "max_tokens": max_tokens,
+            "max_wall_seconds": max_wall_seconds,
             "limit": limit,
         },
         allow_test_rerun=allow_test_rerun,
@@ -262,6 +268,8 @@ def run_report_eval(
                 gateway = InProcessToolGateway(MCPServerContext(data_source=ds))
                 budgets = AgentBudgets(
                     max_llm_requests=max_llm_requests,
+                    max_tokens=max_tokens,
+                    max_wall_seconds=max_wall_seconds,
                     context_token_budget=context_token_budget,
                 )
                 final = run_async(
@@ -321,6 +329,8 @@ def run_report_eval(
         model_name=model_name,
         run_at=now,
         limit=limit,
+        max_tokens=max_tokens,
+        max_wall_seconds=max_wall_seconds,
         stopped_reason=stopped_reason,
         summary=summary,
         cases=per_case,
@@ -403,6 +413,8 @@ def run_report_comparison(
     top_k: int = 12,
     context_token_budget: int = 6000,
     max_llm_requests: int = 8,
+    max_tokens: int = 24_000,
+    max_wall_seconds: float = 120.0,
     model_name: str | None = None,
     limit: int | None = None,
     results_dir: Path = DEFAULT_RESULTS_DIR,
@@ -430,6 +442,8 @@ def run_report_comparison(
             top_k=top_k,
             context_token_budget=context_token_budget,
             max_llm_requests=max_llm_requests,
+            max_tokens=max_tokens,
+            max_wall_seconds=max_wall_seconds,
             model_name=model_name,
             limit=limit,
             out_path=results_dir / f"report_{mode_typed.replace('+', '_')}_{split}_{stamp}.json",

@@ -518,3 +518,122 @@ def test_check_max_tokens_env_and_cli_override(monkeypatch: pytest.MonkeyPatch) 
     )
     assert res_cli.exit_code == 0
     assert "Max tokens budget: 60000" in res_cli.stdout
+
+
+def test_check_and_eval_time_and_token_budgets_env_and_cli(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from app.config import Settings
+
+    # 1. check: default 120.0, env AGENT_MAX_WALL_SECONDS=240, CLI --max-wall-seconds 360.
+    monkeypatch.delenv("AGENT_MAX_WALL_SECONDS", raising=False)
+    monkeypatch.setattr(cli_module, "get_settings", lambda: Settings(_env_file=None))
+    res_def = runner.invoke(
+        app,
+        [
+            "check",
+            "httpx",
+            "--from",
+            "0.27.0",
+            "--to",
+            "0.28.0",
+            "--data-source",
+            "snapshot",
+            "--dry-run",
+        ],
+    )
+    assert res_def.exit_code == 0
+    assert "Max wall seconds budget: 120.0" in res_def.stdout
+
+    monkeypatch.setenv("AGENT_MAX_WALL_SECONDS", "240")
+    res_env = runner.invoke(
+        app,
+        [
+            "check",
+            "httpx",
+            "--from",
+            "0.27.0",
+            "--to",
+            "0.28.0",
+            "--data-source",
+            "snapshot",
+            "--dry-run",
+        ],
+    )
+    assert res_env.exit_code == 0
+    assert "Max wall seconds budget: 240.0" in res_env.stdout
+
+    res_cli = runner.invoke(
+        app,
+        [
+            "check",
+            "httpx",
+            "--from",
+            "0.27.0",
+            "--to",
+            "0.28.0",
+            "--data-source",
+            "snapshot",
+            "--max-wall-seconds",
+            "360",
+            "--dry-run",
+        ],
+    )
+    assert res_cli.exit_code == 0
+    assert "Max wall seconds budget: 360.0" in res_cli.stdout
+
+    # 2. eval --suite report forwards configured AGENT_MAX_TOKENS and AGENT_MAX_WALL_SECONDS
+    #    (and CLI --max-tokens / --max-wall-seconds overrides) to _execute_eval.
+    captured: dict[str, object] = {}
+
+    def fake_eval(*_args: object, **kwargs: object) -> tuple[RetrievalEvalOutput, Path]:
+        captured.update(kwargs)
+        out = RetrievalEvalOutput(
+            dataset="cases.jsonl",
+            run_at=datetime(2026, 3, 1, tzinfo=UTC),
+            summary=RetrievalSummaryMetrics(
+                k=5,
+                total_cases=0,
+                evaluated_cases=0,
+                skipped_no_gold_cases=0,
+                mean_hit_rate_at_k=0.0,
+                mean_mrr=0.0,
+            ),
+            cases=[],
+        )
+        return out, tmp_path / "out.json"
+
+    monkeypatch.setattr(cli_module, "_execute_eval", fake_eval)
+    monkeypatch.setenv("AGENT_MAX_TOKENS", "50000")
+    monkeypatch.setenv("AGENT_MAX_WALL_SECONDS", "240")
+    ds_file = tmp_path / "cases.jsonl"
+    ds_file.write_text("", encoding="utf-8")
+
+    ev_env = runner.invoke(
+        app,
+        ["eval", "--suite", "report", "--mode", "agent", "--dataset", str(ds_file)],
+    )
+    assert ev_env.exit_code == 0
+    assert captured["max_tokens"] == 50000
+    assert captured["max_wall_seconds"] == 240.0
+
+    ev_cli = runner.invoke(
+        app,
+        [
+            "eval",
+            "--suite",
+            "report",
+            "--mode",
+            "agent",
+            "--dataset",
+            str(ds_file),
+            "--max-tokens",
+            "75000",
+            "--max-wall-seconds",
+            "420",
+        ],
+    )
+    assert ev_cli.exit_code == 0
+    assert captured["max_tokens"] == 75000
+    assert captured["max_wall_seconds"] == 420.0

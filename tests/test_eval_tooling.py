@@ -951,3 +951,76 @@ def test_deterministic_symbol_recall_reported_separately_with_zero_llm_calls() -
     assert "0.500" in md
     table = format_report_table(out)
     assert "Symbol recall: 0.500" in table
+
+
+def test_report_eval_records_token_and_time_budgets_in_result_and_ledger_hash(
+    tmp_path: Path,
+) -> None:
+    from app.llm.base import LLMResponse, LLMUsage
+    from app.report.schema import LLMReportDraft
+    from evals.runner import run_report_eval
+    from evals.schema import EvalCase
+    from evals.test_guard import load_test_split_runs
+
+    class _FakeLLM:
+        def chat(self, messages, *, tools=None, response_schema=None, temperature=0.0):
+            parsed = LLMReportDraft(verdict="low", summary="Clean", findings=[])
+            return LLMResponse(
+                text=parsed.model_dump_json(),
+                model="fake:free",
+                usage=LLMUsage(prompt_tokens=5, completion_tokens=5),
+                latency=0.01,
+                parsed=parsed,
+            )
+
+    case_data = make_fixture_case()
+    ledger = tmp_path / "results" / "test_split_runs.jsonl"
+    test_cases = [
+        EvalCase(
+            id="test-ctrl-1",
+            package="httpx",
+            from_version="0.27.0",
+            to_version="0.28.0",
+            category="minor_control",
+            split="test",
+            expected_verdict="low",
+            gold_findings=[],
+        )
+    ]
+
+    out1, path1 = run_report_eval(
+        test_cases,
+        dataset_label="test.jsonl",
+        case_loader=lambda _c: case_data,
+        llm=_FakeLLM(),  # type: ignore[arg-type]
+        mode="baseline-a",
+        split="test",
+        max_tokens=60_000,
+        max_wall_seconds=300.0,
+        out_path=tmp_path / "res1.json",
+        test_ledger_path=ledger,
+    )
+    raw1 = json.loads(path1.read_text(encoding="utf-8"))
+    assert out1.max_tokens == 60_000
+    assert out1.max_wall_seconds == 300.0
+    assert raw1["max_tokens"] == 60_000
+    assert raw1["max_wall_seconds"] == 300.0
+
+    # Changing max_tokens / max_wall_seconds changes the ledger config_hash!
+    out2, path2 = run_report_eval(
+        test_cases,
+        dataset_label="test.jsonl",
+        case_loader=lambda _c: case_data,
+        llm=_FakeLLM(),  # type: ignore[arg-type]
+        mode="baseline-a",
+        split="test",
+        max_tokens=80_000,
+        max_wall_seconds=450.0,
+        out_path=tmp_path / "res2.json",
+        test_ledger_path=ledger,
+    )
+    assert out2.max_tokens == 80_000
+    assert out2.max_wall_seconds == 450.0
+    records = load_test_split_runs(ledger)
+    assert len(records) == 2
+    assert records[0].config_hash != records[1].config_hash
