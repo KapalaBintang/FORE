@@ -206,6 +206,12 @@ def test_ast_usage_detection_imports_aliases_chains_kwargs_subclass_and_no_usage
             (hit.file_path, hit.line, hit.symbol, hit.reason)
         )
 
+    sym_by_fid: dict[str, list[tuple[str, int, str, str]]] = {}
+    for hit in result.uses_affected_symbol:
+        sym_by_fid.setdefault(hit.finding_id, []).append(
+            (hit.file_path, hit.line, hit.symbol, hit.reason)
+        )
+
     # 1. Keyword argument match through local alias `ClientAlias(proxies=...)`.
     assert any(
         "proxies" in reason and sym == "httpx.Client.__init__" and line == 10
@@ -221,12 +227,15 @@ def test_ast_usage_detection_imports_aliases_chains_kwargs_subclass_and_no_usage
         "cert" in reason and sym == "httpx.get" and line == 12
         for _, line, sym, reason in by_fid["SIG-API-002"]
     )
-    # 4. Direct import & attribute chain `legacy_helper` / `hx.legacy_helper`.
-    assert "SIG-API-003" in by_fid
+    # 4. Non-argument-specific symbol hits (`legacy_helper` & `old_send`) go to symbol tier.
+    assert "SIG-API-003" in sym_by_fid
+    assert "SIG-API-003" not in by_fid
     # 5. Instance method call `c.old_send()`.
     assert any(
-        sym == "httpx.Client.old_send" and line == 11 for _, line, sym, _ in by_fid["SIG-API-004"]
+        sym == "httpx.Client.old_send" and line == 11
+        for _, line, sym, _ in sym_by_fid["SIG-API-004"]
     )
+    assert "SIG-API-004" not in by_fid
     # 6. Finding with no usage lands in no_usage_found.
     assert result.no_usage_found == ["SIG-API-005"]
 
@@ -493,7 +502,7 @@ def test_caps_skipped_dirs_non_py_symlinks_and_path_traversal_rejection(
     assert result.coverage.skipped_reasons.get("symlink", 0) == 1
     assert result.coverage.skipped_reasons.get("max_files", 0) >= 1
     # Only src/a.py was scanned; .git, .venv, node_modules, build, and symlink were ignored.
-    assert {h.file_path for h in result.affects_project} == {"src/a.py"}
+    assert {h.file_path for h in result.uses_affected_symbol} == {"src/a.py"}
 
 
 @pytest.mark.asyncio
@@ -1057,4 +1066,114 @@ def test_root_path_with_dotdot_resolves_and_enforces_boundary(
     assert res.target == "app_root"
     assert res.coverage.files_scanned == 1
     assert res.coverage.skipped_reasons.get("outside_root", 0) == 1
-    assert {h.file_path for h in res.affects_project} == {"main.py"}
+    assert {h.file_path for h in res.uses_affected_symbol} == {"main.py"}
+
+
+def test_impact_scan_tiers_kwarg_vs_symbol_only_and_deduped_imports(tmp_path: Path) -> None:
+    from app.report.schema import Coverage, UpgradeReport
+
+    proj = tmp_path / "tiered_proj"
+    proj.mkdir()
+    (proj / "kwarg_hit.py").write_text(
+        "from httpx import Client\nClient(proxies='http://p')\n",
+        encoding="utf-8",
+    )
+    (proj / "safe_timeout.py").write_text(
+        "import httpx\nhttpx.Client(timeout=5)\n",
+        encoding="utf-8",
+    )
+    (proj / "symbol_call.py").write_text(
+        "from httpx import legacy_helper\nlegacy_helper()\n",
+        encoding="utf-8",
+    )
+    (proj / "import_only.py").write_text(
+        "from httpx import legacy_helper\nfrom httpx import legacy_helper as lh\n",
+        encoding="utf-8",
+    )
+
+    findings = [
+        Finding(
+            id="F-PROXIES-DET",
+            category="signature_changed",
+            severity="high",
+            description="Removed parameter `proxies` from `httpx.Client.__init__`.",
+            affected_symbols=["httpx.Client.__init__"],
+            evidence=["https://github.com/encode/httpx/blob/0.27.0/httpx/_client.py"],
+            confidence="high",
+            deterministic=True,
+        ),
+        Finding(
+            id="F-PROXIES-LLM",
+            category="signature_changed",
+            severity="high",
+            description="The deprecated `proxies` argument was removed from httpx.Client.",
+            affected_symbols=["httpx.Client"],
+            evidence=["https://github.com/encode/httpx/blob/0.28.0/CHANGELOG.md"],
+            confidence="high",
+            deterministic=False,
+        ),
+        Finding(
+            id="F-SYM-1",
+            category="api_removed",
+            severity="high",
+            description="Removed public function `httpx.legacy_helper`.",
+            affected_symbols=["httpx.legacy_helper"],
+            evidence=["https://github.com/encode/httpx/compare/0.27.0...0.28.0"],
+            confidence="high",
+            deterministic=True,
+        ),
+        Finding(
+            id="F-SYM-2",
+            category="behavior_changed",
+            severity="medium",
+            description="Changed behavior of `httpx.legacy_helper`.",
+            affected_symbols=["httpx.legacy_helper"],
+            evidence=["https://github.com/encode/httpx/blob/0.28.0/CHANGELOG.md"],
+            confidence="medium",
+            deterministic=False,
+        ),
+    ]
+
+    result = scan_local_project(
+        proj,
+        package="httpx",
+        to_version="0.28.0",
+        findings=findings,
+    )
+
+    # 1. "Affects your project" contains ONLY keyword-argument call matches.
+    assert {h.file_path for h in result.affects_project} == {"kwarg_hit.py"}
+    assert all("proxies" in h.reason for h in result.affects_project)
+    # httpx.Client(timeout=5) MUST NOT appear under "Affects your project".
+    assert all(h.file_path != "safe_timeout.py" for h in result.affects_project)
+
+    # 2. Symbol-only hits (non-argument-specific call or import) go under uses_affected_symbol.
+    sym_files = {h.file_path for h in result.uses_affected_symbol}
+    assert "symbol_call.py" in sym_files
+    assert "import_only.py" in sym_files
+    assert "safe_timeout.py" not in sym_files
+
+    # 3. Import-only hits are listed ONCE per (file, symbol).
+    import_only_hits = [h for h in result.uses_affected_symbol if h.file_path == "import_only.py"]
+    assert len(import_only_hits) == 1
+    assert import_only_hits[0].symbol == "httpx.legacy_helper"
+
+    # Both F-SYM-1 and F-SYM-2 had usage, so neither lands in no_usage_found.
+    assert "F-SYM-1" not in result.no_usage_found
+    assert "F-SYM-2" not in result.no_usage_found
+
+    # 4. Markdown renders the new heading verbatim.
+    rep = UpgradeReport(
+        package="httpx",
+        from_version="0.27.0",
+        to_version="0.28.0",
+        mode="agent",
+        verdict="high",
+        summary="Summary",
+        findings=findings,
+        coverage=Coverage(sources_found=["compare"]),
+        impact=result,
+    )
+    md = render_report_markdown(rep)
+    assert "### Affects your project" in md
+    assert "### Uses an affected symbol (finding is not argument-specific)" in md

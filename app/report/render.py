@@ -97,9 +97,17 @@ def render_report_markdown(report: UpgradeReport) -> str:
 
         lines.extend(["", "### Affects your project"])
         if not imp.affects_project:
-            lines.append("- No static usages of affected symbols were found.")
+            lines.append("- No calls passing affected keyword arguments were found.")
         else:
             for hit in imp.affects_project:
+                lines.append(
+                    f"- `{hit.finding_id}` — `{hit.file_path}:{hit.line}` "
+                    f"(`{hit.symbol}`): {hit.reason}"
+                )
+
+        if imp.uses_affected_symbol:
+            lines.extend(["", "### Uses an affected symbol (finding is not argument-specific)"])
+            for hit in imp.uses_affected_symbol:
                 lines.append(
                     f"- `{hit.finding_id}` — `{hit.file_path}:{hit.line}` "
                     f"(`{hit.symbol}`): {hit.reason}"

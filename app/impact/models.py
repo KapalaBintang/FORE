@@ -52,6 +52,7 @@ class ImpactResult(BaseModel):
     target: str
     dependency: DependencyMatch | None = None
     affects_project: list[ImpactHit] = Field(default_factory=list)
+    uses_affected_symbol: list[ImpactHit] = Field(default_factory=list)
     check_manually: list[ImpactHit] = Field(default_factory=list)
     no_usage_found: list[str] = Field(default_factory=list)
     no_usage_incomplete_note: str | None = None

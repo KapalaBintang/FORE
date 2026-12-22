@@ -56,6 +56,14 @@ _REMOVED_PARAM_RE = re.compile(r"Removed parameter `([A-Za-z_][A-Za-z0-9_]*)`")
 _DEFAULT_PARAM_RE = re.compile(r"Default value of parameter `([A-Za-z_][A-Za-z0-9_]*)`")
 _CHANGED_PARAM_RE = re.compile(r"Parameter `([A-Za-z_][A-Za-z0-9_]*)` of")
 _NEW_REQ_PARAM_RE = re.compile(r"Added new required parameter `([A-Za-z_][A-Za-z0-9_]*)`")
+_BACKTICK_PARAM_BEFORE_RE = re.compile(
+    r"`([A-Za-z_][A-Za-z0-9_]*)`\s+(?:argument|parameter|param|kwarg|keyword\s+argument)s?\b",
+    re.IGNORECASE,
+)
+_BACKTICK_PARAM_AFTER_RE = re.compile(
+    r"\b(?:argument|parameter|param|kwarg)\s+`([A-Za-z_][A-Za-z0-9_]*)`",
+    re.IGNORECASE,
+)
 
 _REMOTE_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
 
@@ -126,6 +134,11 @@ def _extract_finding_targets(findings: "Sequence[Finding]") -> list[_FindingTarg
         elif m := _NEW_REQ_PARAM_RE.search(desc):
             param_name = m.group(1)
             param_mode = "new_required"
+        elif (m := _BACKTICK_PARAM_BEFORE_RE.search(desc)) or (
+            m := _BACKTICK_PARAM_AFTER_RE.search(desc)
+        ):
+            param_name = m.group(1)
+            param_mode = "removed" if "remov" in desc.lower() else "changed"
         elif "(*args)" in desc:
             param_mode = "vararg"
         elif "(**kwargs)" in desc:
@@ -179,21 +192,32 @@ def scan_python_source(
     *,
     rel_path: str,
     targets: Sequence[_FindingTarget],
-) -> tuple[list[ImpactHit], list[ImpactHit]]:
-    """Scan one Python module via ast; return (affects_hits, manual_check_hits)."""
+) -> tuple[list[ImpactHit], list[ImpactHit], list[ImpactHit], set[str]]:
+    """Scan one Python module via ast; return (affects, symbol_only, manual, matched_ids)."""
     tree = ast.parse(source)
     if not targets:
-        return [], []
+        return [], [], [], set()
 
     module_aliases: dict[str, str] = {}
     symbol_aliases: dict[str, str] = {}
     instance_types: dict[str, str] = {}
     affects_hits: list[ImpactHit] = []
+    symbol_hits: list[ImpactHit] = []
     manual_hits: list[ImpactHit] = []
+    matched_finding_ids: set[str] = set()
     seen_affects: set[tuple[str, str, int, str]] = set()
+    seen_symbol: set[tuple[str, str, int, str]] = set()
     seen_manual: set[tuple[str, str, int, str]] = set()
+    # Import-only candidates keyed by (rel_path, symbol): (first_finding_id, first_line).
+    import_only_candidates: dict[tuple[str, str], tuple[str, int]] = {}
+    non_import_symbols: set[str] = set()
+
+    def _is_arg_specific(target: _FindingTarget) -> bool:
+        return bool(target.param_name and target.param_mode in ("removed", "default", "changed"))
 
     def _record_affect(finding_id: str, line: int, symbol: str, reason: str) -> None:
+        matched_finding_ids.add(finding_id)
+        non_import_symbols.add(symbol)
         key = (finding_id, rel_path, line, symbol)
         if key in seen_affects:
             return
@@ -208,7 +232,25 @@ def scan_python_source(
             )
         )
 
+    def _record_symbol(finding_id: str, line: int, symbol: str, reason: str) -> None:
+        matched_finding_ids.add(finding_id)
+        non_import_symbols.add(symbol)
+        key = (finding_id, rel_path, line, symbol)
+        if key in seen_symbol:
+            return
+        seen_symbol.add(key)
+        symbol_hits.append(
+            ImpactHit(
+                finding_id=finding_id,
+                file_path=rel_path,
+                line=max(1, line),
+                symbol=symbol,
+                reason=reason,
+            )
+        )
+
     def _record_manual(finding_id: str, line: int, symbol: str, reason: str) -> None:
+        matched_finding_ids.add(finding_id)
         key = (finding_id, rel_path, line, symbol)
         if key in seen_manual:
             return
@@ -239,21 +281,16 @@ def scan_python_source(
                 bound = alias.asname or alias.name
                 full_name = f"{node.module}.{alias.name}"
                 symbol_aliases[bound] = full_name
+                lineno = max(1, getattr(node, "lineno", 1))
                 for target in targets:
                     if full_name not in target.symbols:
                         continue
-                    if target.param_name and target.param_mode in (
-                        "removed",
-                        "default",
-                        "changed",
-                    ):
+                    if _is_arg_specific(target):
                         continue
-                    _record_affect(
-                        target.finding_id,
-                        getattr(node, "lineno", 1),
-                        full_name,
-                        "imported affected symbol",
-                    )
+                    matched_finding_ids.add(target.finding_id)
+                    imp_key = (rel_path, full_name)
+                    if imp_key not in import_only_candidates:
+                        import_only_candidates[imp_key] = (target.finding_id, lineno)
 
     # Resolve simple chained local aliases (`Alias = Client`, `Alias = hx.Client`, `c = Client()`).
     for _ in range(3):
@@ -333,7 +370,7 @@ def scan_python_source(
                 matched_sym = next((s for s in target.symbols if s in candidates), None)
                 if matched_sym is None:
                     continue
-                if target.param_name and target.param_mode in ("removed", "default", "changed"):
+                if _is_arg_specific(target):
                     if target.param_name in kw_names:
                         _record_affect(
                             target.finding_id,
@@ -352,7 +389,7 @@ def scan_python_source(
                             ),
                         )
                 else:
-                    _record_affect(
+                    _record_symbol(
                         target.finding_id,
                         lineno,
                         matched_sym,
@@ -374,16 +411,30 @@ def scan_python_source(
             for target in targets:
                 if resolved not in target.symbols:
                     continue
-                if target.param_name and target.param_mode in ("removed", "default", "changed"):
+                if _is_arg_specific(target):
                     continue
-                _record_affect(
+                _record_symbol(
                     target.finding_id,
                     getattr(node, "lineno", 1),
                     resolved,
                     "references affected symbol",
                 )
 
-    return affects_hits, manual_hits
+    # Emit import-only hits at most once per (file_path, symbol) when no call/reference occurred.
+    for (_, sym), (fid, lineno) in sorted(import_only_candidates.items()):
+        if sym in non_import_symbols:
+            continue
+        symbol_hits.append(
+            ImpactHit(
+                finding_id=fid,
+                file_path=rel_path,
+                line=lineno,
+                symbol=sym,
+                reason="imported affected symbol",
+            )
+        )
+
+    return affects_hits, symbol_hits, manual_hits, matched_finding_ids
 
 
 def _bump_skip(coverage: ImpactScanCoverage, reason: str) -> None:
@@ -396,7 +447,9 @@ def _finalize_impact_result(
     target_label: str,
     dependency: DependencyMatch | None,
     hits: list[ImpactHit],
+    symbol_hits: list[ImpactHit],
     manual_hits: list[ImpactHit],
+    matched_finding_ids: set[str],
     findings: "Sequence[Finding]",
     coverage: ImpactScanCoverage,
 ) -> ImpactResult:
@@ -404,11 +457,20 @@ def _finalize_impact_result(
         hits,
         key=lambda h: (h.finding_id, h.file_path, h.line, h.symbol),
     )
+    ordered_symbol = sorted(
+        symbol_hits,
+        key=lambda h: (h.finding_id, h.file_path, h.line, h.symbol),
+    )
     ordered_manual = sorted(
         manual_hits,
         key=lambda h: (h.finding_id, h.file_path, h.line, h.symbol),
     )
-    seen_ids = {h.finding_id for h in ordered_hits} | {h.finding_id for h in ordered_manual}
+    seen_ids = (
+        {h.finding_id for h in ordered_hits}
+        | {h.finding_id for h in ordered_symbol}
+        | {h.finding_id for h in ordered_manual}
+        | set(matched_finding_ids)
+    )
     no_usage = [f.id for f in findings if f.id not in seen_ids]
 
     incomplete_reasons: list[str] = list(coverage.incomplete_reasons)
@@ -437,6 +499,7 @@ def _finalize_impact_result(
         target=target_label,
         dependency=dependency,
         affects_project=ordered_hits,
+        uses_affected_symbol=ordered_symbol,
         check_manually=ordered_manual,
         no_usage_found=no_usage,
         no_usage_incomplete_note=no_usage_incomplete_note,
@@ -491,7 +554,9 @@ def scan_local_project(
         _merge_req_file(req_file, req_file.name)
 
     hits: list[ImpactHit] = []
+    symbol_hits: list[ImpactHit] = []
     manual_hits: list[ImpactHit] = []
+    matched_finding_ids: set[str] = set()
 
     if root_path.is_file():
         if _is_requirements_filename(root_path.name):
@@ -507,7 +572,7 @@ def scan_local_project(
             else:
                 text = root_path.read_text(encoding="utf-8", errors="replace")
                 try:
-                    file_hits, file_manual = scan_python_source(
+                    file_hits, file_sym, file_manual, file_ids = scan_python_source(
                         text, rel_path=root_path.name, targets=targets
                     )
                 except SyntaxError:
@@ -517,7 +582,9 @@ def scan_local_project(
                     coverage.files_scanned = 1
                     coverage.bytes_scanned = len(text.encode("utf-8"))
                     hits.extend(file_hits)
+                    symbol_hits.extend(file_sym)
                     manual_hits.extend(file_manual)
+                    matched_finding_ids.update(file_ids)
         else:
             _bump_skip(coverage, "non_py")
 
@@ -535,7 +602,9 @@ def scan_local_project(
             target_label=root_path.name,
             dependency=dependency,
             hits=hits,
+            symbol_hits=symbol_hits,
             manual_hits=manual_hits,
+            matched_finding_ids=matched_finding_ids,
             findings=findings,
             coverage=coverage,
         )
@@ -599,7 +668,7 @@ def scan_local_project(
 
             text = fpath.read_text(encoding="utf-8", errors="replace")
             try:
-                file_hits, file_manual = scan_python_source(
+                file_hits, file_sym, file_manual, file_ids = scan_python_source(
                     text, rel_path=rel_posix, targets=targets
                 )
             except SyntaxError:
@@ -609,7 +678,9 @@ def scan_local_project(
                 coverage.files_scanned += 1
                 coverage.bytes_scanned += len(text.encode("utf-8"))
                 hits.extend(file_hits)
+                symbol_hits.extend(file_sym)
                 manual_hits.extend(file_manual)
+                matched_finding_ids.update(file_ids)
 
     dependency = (
         check_target_dependency(
@@ -625,7 +696,9 @@ def scan_local_project(
         target_label=root_path.name,
         dependency=dependency,
         hits=hits,
+        symbol_hits=symbol_hits,
         manual_hits=manual_hits,
+        matched_finding_ids=matched_finding_ids,
         findings=findings,
         coverage=coverage,
     )
@@ -661,7 +734,9 @@ async def scan_github_repo(
     reqs_merged: dict[str, Requirement] = {}
     req_source: str | None = None
     hits: list[ImpactHit] = []
+    symbol_hits: list[ImpactHit] = []
     manual_hits: list[ImpactHit] = []
+    matched_finding_ids: set[str] = set()
 
     for entry in sorted(tree_entries, key=lambda e: str(e.get("path", ""))):
         if entry.get("type") != "blob":
@@ -748,14 +823,18 @@ async def scan_github_repo(
             continue
         text, _ = fetched
         try:
-            file_hits, file_manual = scan_python_source(text, rel_path=rel_posix, targets=targets)
+            file_hits, file_sym, file_manual, file_ids = scan_python_source(
+                text, rel_path=rel_posix, targets=targets
+            )
         except SyntaxError:
             _bump_skip(coverage, "syntax_error")
         else:
             coverage.files_scanned += 1
             coverage.bytes_scanned += len(text.encode("utf-8"))
             hits.extend(file_hits)
+            symbol_hits.extend(file_sym)
             manual_hits.extend(file_manual)
+            matched_finding_ids.update(file_ids)
 
     dependency = (
         check_target_dependency(
@@ -771,7 +850,9 @@ async def scan_github_repo(
         target_label=f"github:{owner}/{repo}",
         dependency=dependency,
         hits=hits,
+        symbol_hits=symbol_hits,
         manual_hits=manual_hits,
+        matched_finding_ids=matched_finding_ids,
         findings=findings,
         coverage=coverage,
     )
