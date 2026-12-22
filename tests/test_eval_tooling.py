@@ -267,3 +267,46 @@ def test_retrieval_eval_honors_split_filter(tmp_path: Path) -> None:
     )
     assert dev_out.split == "dev"
     assert [c.case_id for c in dev_out.cases] == ["dev-1"]
+
+
+def test_eval_aborts_automatically_on_invalid_dataset_before_db_or_llm(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import app.cli as cli_mod
+    from app.config import Settings
+
+    bad_dataset = tmp_path / "invalid_eval.jsonl"
+    bad_dataset.write_text(
+        json.dumps(
+            {
+                "id": "invalid-case-1",
+                "package": "httpx",
+                "from_version": "0.27.0",
+                "to_version": "0.28.0",
+                "category": "low_coverage",
+                "expected_verdict": "high",
+                "gold_findings": [],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    def _forbid_db(_url: str):
+        raise AssertionError("eval must abort on invalid dataset before touching DB or LLM")
+
+    monkeypatch.setattr(cli_mod, "get_settings", lambda: Settings(_env_file=None))
+    monkeypatch.setattr(cli_mod, "run_migrations", _forbid_db)
+
+    runner = CliRunner()
+    for suite in ("retrieval", "report"):
+        res = runner.invoke(
+            cli_app,
+            ["eval", "--suite", suite, "--dataset", str(bad_dataset)],
+        )
+        assert res.exit_code == 1
+        combined = res.stdout + (res.stderr or "")
+        assert "invalid-case-1" in combined
+        assert "missing_split" in combined
+        assert "low_coverage_verdict" in combined

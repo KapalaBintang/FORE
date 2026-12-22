@@ -65,7 +65,11 @@ from evals.runner import (
     run_retrieval_eval,
 )
 from evals.schema import SplitFilter, load_eval_cases
-from evals.validate import format_validation_report, validate_eval_dataset
+from evals.validate import (
+    DatasetValidationError,
+    format_validation_report,
+    validate_eval_dataset,
+)
 
 app = typer.Typer(
     name="repo-analyst",
@@ -760,6 +764,9 @@ def _execute_eval(
             f"Evaluation dataset not found: {dataset}. "
             "Create your verified dataset (see evals/README.md) before running evaluation."
         )
+    validation = validate_eval_dataset(dataset)
+    if not validation.ok:
+        raise DatasetValidationError(validation)
     cases = load_eval_cases(dataset)
     run_migrations(settings.database_url)
 
@@ -976,6 +983,9 @@ def _execute_experiments(
             f"Evaluation dataset not found: {dataset}. "
             "Create your verified dataset (see evals/README.md) before running experiments."
         )
+    validation = validate_eval_dataset(dataset)
+    if not validation.ok:
+        raise DatasetValidationError(validation)
     configs = load_experiment_configs(configs_path)
     run_migrations(settings.database_url)
     ingestion_store = PostgresIngestionStore(settings.database_url)
