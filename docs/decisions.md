@@ -44,3 +44,12 @@ On the same `httpx` `0.27.0` -> `0.28.0` snapshot case, the LLM citation verifie
 
 ### 11. Live-run latency and evaluation wall-time budget
 In the live `httpx` `0.27.0` -> `0.28.0` run on `nvidia/nemotron-3-ultra-550b-a55b:free`, a single `followup` node took ~100.8 s (100,797 ms) and the full 8-request run took ~221.6 s (221,563 ms) against a 300 s `max_wall_seconds` budget. Evaluation runs must set `max_wall_seconds` (and `max_tokens`) deliberately and record both budgets in eval result files and the test-split ledger config hash.
+
+### 12. Self-hosted Langfuse behind Docker Compose `obs` profile
+Self-hosted Langfuse v3 requires PostgreSQL, ClickHouse, Redis, MinIO, web, and worker containers. To avoid adding heavy startup and disk overhead to routine database-only runs, the Langfuse services live under `profiles: ["obs"]` in `docker-compose.yml` (`docker compose --profile obs up -d`), while `db` on host port 5433 remains the default service.
+
+### 13. Single canonical generation recording alongside LangGraph `CallbackHandler`
+Langfuse tracing attaches `langfuse.langchain.CallbackHandler` (SDK v5, scoped via `trace_context`) to LangGraph execution for graph/node visibility, while `OpenRouterClient.chat()` records the canonical `generation` observation inside node-scoped `generation_scope(...)` blocks. This avoids duplicate LLM generation spans, ensures cache hits (`requests_made=0`) and structured-output repair retries (`requests_made=2`) are accurately traced, and attaches both `$0.00` actual cost (for `:free` models) and configurable `hypothetical_cost_usd` from `app/obs/pricing.py`.
+
+### 14. Groundedness metric combines citation support and symbol grounding
+In `evals/report_metrics.py`, `groundedness_rate` counts a reported finding as grounded only when its citation check is `supported=True` AND its deterministic AST symbol grounding is not `symbol_not_found` (`cannot_check` is not penalized). This distinguishes findings with real citations that still hallucinate public symbol names, while `step_groundedness_rate` tracks checkable `recommended_steps` separately.
