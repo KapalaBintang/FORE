@@ -11,6 +11,7 @@ from app.agent.prompts import SYNTHESIZE_PROMPT_VERSION, load_agent_prompt
 from app.agent.state import AgentState
 from app.llm.base import ChatMessage, LLMClient
 from app.llm.exceptions import LLMError
+from app.obs.tracing import get_current_tracer
 from app.report.schema import (
     Coverage,
     Finding,
@@ -265,12 +266,34 @@ def make_synthesize_node(
             ChatMessage(role="system", content=system_prompt),
             ChatMessage(role="user", content=user_prompt),
         ]
+        is_revision = state.get("revision_count", 0) >= 1
+        gen_name = "llm:revision" if is_revision else "llm:synthesize"
+        tracer = get_current_tracer()
         try:
-            response = llm.chat(
-                messages,
-                response_schema=SynthesisDraft,
-                temperature=temperature,
-            )
+            with tracer.generation_scope(
+                gen_name,
+                metadata={
+                    "node": "revision" if is_revision else "synthesize",
+                    "prompt_version": SYNTHESIZE_PROMPT_VERSION,
+                    "is_final_report_prompt": True,
+                },
+            ) as scope:
+                response = llm.chat(
+                    messages,
+                    response_schema=SynthesisDraft,
+                    temperature=temperature,
+                )
+                if not scope.recorded:
+                    tracer.record_generation(
+                        model=response.model,
+                        messages=[m.model_dump(exclude_none=True) for m in messages],
+                        output_text=response.text,
+                        prompt_tokens=response.usage.prompt_tokens,
+                        completion_tokens=response.usage.completion_tokens,
+                        requests_made=int(getattr(response, "requests_made", 1)),
+                        latency_s=response.latency,
+                        cache_hit=response.cache_hit,
+                    )
             parsed = (
                 response.parsed
                 if isinstance(response.parsed, SynthesisDraft)

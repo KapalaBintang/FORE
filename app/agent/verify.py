@@ -13,6 +13,7 @@ from app.agent.synthesize import derive_verdict_from_findings
 from app.llm.base import ChatMessage, LLMClient
 from app.llm.exceptions import LLMError
 from app.mcp_server.models import clip_text_to_tokens
+from app.obs.tracing import get_current_tracer
 from app.report.schema import Finding, compute_finding_counts
 
 
@@ -169,12 +170,32 @@ def make_verify_node(
                 ChatMessage(role="system", content=system_prompt),
                 ChatMessage(role="user", content=user_prompt),
             ]
+            tracer = get_current_tracer()
             try:
-                response = llm.chat(
-                    messages,
-                    response_schema=CitationVerifyBatchOutput,
-                    temperature=temperature,
-                )
+                with tracer.generation_scope(
+                    "llm:verify",
+                    metadata={
+                        "node": "verify",
+                        "prompt_version": VERIFY_PROMPT_VERSION,
+                        "findings_checked": len(candidates_for_llm),
+                    },
+                ) as scope:
+                    response = llm.chat(
+                        messages,
+                        response_schema=CitationVerifyBatchOutput,
+                        temperature=temperature,
+                    )
+                    if not scope.recorded:
+                        tracer.record_generation(
+                            model=response.model,
+                            messages=[m.model_dump(exclude_none=True) for m in messages],
+                            output_text=response.text,
+                            prompt_tokens=response.usage.prompt_tokens,
+                            completion_tokens=response.usage.completion_tokens,
+                            requests_made=int(getattr(response, "requests_made", 1)),
+                            latency_s=response.latency,
+                            cache_hit=response.cache_hit,
+                        )
                 parsed = (
                     response.parsed
                     if isinstance(response.parsed, CitationVerifyBatchOutput)

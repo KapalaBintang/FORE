@@ -18,6 +18,7 @@ from app.llm.base import ChatMessage, LLMResponse, LLMUsage, ToolCall, normalize
 from app.llm.cache import CacheMode, LLMResponseCache, build_cache_key
 from app.llm.exceptions import LLMConfigError, LLMUnavailable, StructuredOutputError
 from app.llm.quota import DailyQuotaGuard, RPMLimiter
+from app.obs.tracing import get_current_tracer
 
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 AUTO_ROUTER_MODEL_ID = "openrouter/free"
@@ -404,6 +405,21 @@ class OpenRouterClient:
                 latency=0.0,
                 cache_hit=True,
             )
+            get_current_tracer().record_generation(
+                model=cached.model,
+                messages=[m.model_dump(exclude_none=True) for m in normalized],
+                output_text=cached.text,
+                prompt_tokens=cached.usage.prompt_tokens,
+                completion_tokens=cached.usage.completion_tokens,
+                requests_made=0,
+                latency_s=0.0,
+                cache_hit=True,
+                metadata={
+                    "response_schema": response_schema.__name__ if response_schema else None,
+                    "temperature": temperature,
+                    "cached_original_requests": cached.requests_made,
+                },
+            )
             return cached
 
         lc_messages = _to_langchain_messages(normalized, response_schema)
@@ -479,6 +495,21 @@ class OpenRouterClient:
             usage=response.usage,
             latency=response.latency,
             cache_hit=False,
+        )
+        get_current_tracer().record_generation(
+            model=response.model,
+            messages=[m.model_dump(exclude_none=True) for m in normalized],
+            output_text=response.text,
+            prompt_tokens=response.usage.prompt_tokens,
+            completion_tokens=response.usage.completion_tokens,
+            requests_made=response.requests_made,
+            latency_s=response.latency,
+            cache_hit=False,
+            metadata={
+                "response_schema": response_schema.__name__ if response_schema else None,
+                "temperature": temperature,
+                "structured_output_retried": response.requests_made > 1,
+            },
         )
         self.cache.put(cache_key, response)
         return response

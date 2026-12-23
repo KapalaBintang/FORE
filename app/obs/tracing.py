@@ -10,8 +10,17 @@ from typing import Any, Literal, Protocol
 from pydantic import BaseModel, Field
 
 from app.config import Settings
+from app.obs.pricing import CostEstimate, ModelPrice, estimate_generation_cost, load_price_table
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class GenerationScope:
+    name: str
+    metadata: dict[str, Any] = field(default_factory=dict)
+    recorded: bool = False
+
 
 ObservationType = Literal["span", "agent", "tool", "retriever", "generation", "chain"]
 
@@ -359,15 +368,54 @@ class ReportTracer:
         *,
         backend: TraceBackend | None = None,
         sanitize_fn: Callable[[Any], Any] | None = None,
+        price_table: Mapping[str, ModelPrice] | None = None,
     ) -> None:
         self._backend = backend
         self._sanitize = sanitize_fn or (lambda x: x)
+        self._price_table: dict[str, ModelPrice] = (
+            dict(price_table) if price_table is not None else load_price_table()
+        )
         self.stats = RunStats()
         self._in_report_trace = False
         self._active_trace_id: str | None = None
         self._active_root_span_id: str | None = None
         self._update_root_fn: Callable[[Any, Mapping[str, Any] | None], None] | None = None
         self._langchain_callbacks: list[Any] = []
+
+    @property
+    def price_table(self) -> dict[str, ModelPrice]:
+        return dict(self._price_table)
+
+    @contextmanager
+    def generation_scope(
+        self,
+        name: str,
+        *,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> Iterator[GenerationScope]:
+        scope = GenerationScope(name=name, metadata=dict(metadata or {}))
+        token = _ACTIVE_GENERATION_SCOPE.set(scope)
+        try:
+            yield scope
+        finally:
+            _ACTIVE_GENERATION_SCOPE.reset(token)
+
+    def current_generation_scope(self) -> GenerationScope | None:
+        return _ACTIVE_GENERATION_SCOPE.get()
+
+    def estimate_cost(
+        self,
+        model: str,
+        *,
+        prompt_tokens: int,
+        completion_tokens: int,
+    ) -> CostEstimate:
+        return estimate_generation_cost(
+            model,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            price_table=self._price_table,
+        )
 
     @property
     def enabled(self) -> bool:
@@ -660,7 +708,7 @@ class ReportTracer:
     def record_generation(
         self,
         *,
-        name: str,
+        name: str | None = None,
         model: str,
         messages: Sequence[Mapping[str, Any]],
         output_text: str,
@@ -669,32 +717,58 @@ class ReportTracer:
         requests_made: int,
         latency_s: float,
         cache_hit: bool,
-        actual_cost_usd: float = 0.0,
-        hypothetical_cost_usd: float = 0.0,
+        actual_cost_usd: float | None = None,
+        hypothetical_cost_usd: float | None = None,
         metadata: Mapping[str, Any] | None = None,
-    ) -> None:
+    ) -> CostEstimate:
+        scope = _ACTIVE_GENERATION_SCOPE.get()
+        resolved_name = name or (scope.name if scope is not None else "llm_generation")
+        merged_meta: dict[str, Any] = {}
+        if scope is not None:
+            merged_meta.update(scope.metadata)
+            scope.recorded = True
+        if metadata:
+            merged_meta.update(metadata)
+
+        estimate = self.estimate_cost(
+            model,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+        )
+        eff_actual = (
+            estimate.actual_cost_usd if actual_cost_usd is None else max(0.0, actual_cost_usd)
+        )
+        eff_hypo = (
+            estimate.hypothetical_cost_usd
+            if hypothetical_cost_usd is None
+            else max(0.0, hypothetical_cost_usd)
+        )
+
         self.stats.llm_generations += 1
         self.stats.llm_requests_total += max(0, requests_made)
         if cache_hit:
             self.stats.llm_cache_hits += 1
         self.stats.prompt_tokens_total += max(0, prompt_tokens)
         self.stats.completion_tokens_total += max(0, completion_tokens)
-        self.stats.actual_cost_usd_total += max(0.0, actual_cost_usd)
-        self.stats.hypothetical_cost_usd_total += max(0.0, hypothetical_cost_usd)
+        self.stats.actual_cost_usd_total += eff_actual
+        self.stats.hypothetical_cost_usd_total += eff_hypo
 
         if self._backend is None:
-            return
+            return estimate
         total_tokens = max(0, prompt_tokens) + max(0, completion_tokens)
         gen_meta = {
             "requests_made": requests_made,
             "cache_hit": cache_hit,
             "latency_ms": round(max(0.0, latency_s) * 1000.0, 2),
-            "actual_cost_usd": round(max(0.0, actual_cost_usd), 8),
-            "hypothetical_cost_usd": round(max(0.0, hypothetical_cost_usd), 8),
-            **dict(metadata or {}),
+            "actual_cost_usd": round(eff_actual, 8),
+            "hypothetical_cost_usd": round(eff_hypo, 8),
+            "price_table_key": estimate.matched_price_key,
+            "input_per_1m_usd": estimate.input_per_1m_usd,
+            "output_per_1m_usd": estimate.output_per_1m_usd,
+            **merged_meta,
         }
         self._backend.record_observation(
-            name=name,
+            name=resolved_name,
             as_type="generation",
             model=model,
             input_data=self._clean(list(messages)),
@@ -705,21 +779,26 @@ class ReportTracer:
                 "total": total_tokens,
             },
             cost_details={
-                "total": round(max(0.0, actual_cost_usd), 8),
+                "total": round(eff_actual, 8),
             },
             metadata=self._clean(gen_meta),
         )
+        return estimate
 
 
 class NullReportTracer(ReportTracer):
     """Disabled tracer: tracks lightweight local RunStats with zero Langfuse calls or network."""
 
-    def __init__(self) -> None:
-        super().__init__(backend=None)
+    def __init__(self, *, price_table: Mapping[str, ModelPrice] | None = None) -> None:
+        super().__init__(backend=None, price_table=price_table)
 
 
 _ACTIVE_TRACER: contextvars.ContextVar[ReportTracer | None] = contextvars.ContextVar(
     "repo_analyst_active_tracer",
+    default=None,
+)
+_ACTIVE_GENERATION_SCOPE: contextvars.ContextVar[GenerationScope | None] = contextvars.ContextVar(
+    "repo_analyst_generation_scope",
     default=None,
 )
 
@@ -746,6 +825,12 @@ def create_tracer_from_settings(
     extra_secrets: Sequence[str] = (),
 ) -> ReportTracer:
     """Create a ReportTracer from Settings; returns NullReportTracer when disabled."""
+    try:
+        price_table = load_price_table(overrides_json=settings.langfuse_pricing_json)
+    except ValueError as exc:
+        logger.warning("%s; falling back to default price table.", exc)
+        price_table = load_price_table()
+
     secret_key = (
         settings.langfuse_secret_key.get_secret_value()
         if settings.langfuse_secret_key is not None
@@ -764,11 +849,11 @@ def create_tracer_from_settings(
                 "LANGFUSE_ENABLED=true but LANGFUSE_HOST, LANGFUSE_PUBLIC_KEY, or "
                 "LANGFUSE_SECRET_KEY is missing; running with tracing disabled."
             )
-        return NullReportTracer()
+        return NullReportTracer(price_table=price_table)
 
     try:
         backend = LangfuseTraceBackend(config)
     except Exception as exc:
         logger.warning("Failed to initialize Langfuse client (%s); tracing disabled.", exc)
-        return NullReportTracer()
-    return ReportTracer(backend=backend)
+        return NullReportTracer(price_table=price_table)
+    return ReportTracer(backend=backend, price_table=price_table)

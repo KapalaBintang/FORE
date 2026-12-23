@@ -15,6 +15,7 @@ from app.agent.state import AgentBudgets, AgentState, SourceGroup
 from app.llm.base import ChatMessage, LLMClient
 from app.llm.exceptions import LLMError
 from app.mcp_server.models import clip_text_to_tokens
+from app.obs.tracing import get_current_tracer
 from app.report.schema import (
     Confidence,
     Finding,
@@ -443,11 +444,32 @@ def classify_evidence_batch(
         ChatMessage(role="system", content=system_prompt),
         ChatMessage(role="user", content=user_prompt),
     ]
-    response = llm.chat(
-        messages,
-        response_schema=GroupClassificationOutput,
-        temperature=temperature,
-    )
+    tracer = get_current_tracer()
+    with tracer.generation_scope(
+        f"llm:classify:{group_label}",
+        metadata={
+            "node": "classify" if group_label != "followup" else "followup",
+            "group": group_label,
+            "prompt_version": CLASSIFY_PROMPT_VERSION,
+            "items_in_batch": len(items),
+        },
+    ) as scope:
+        response = llm.chat(
+            messages,
+            response_schema=GroupClassificationOutput,
+            temperature=temperature,
+        )
+        if not scope.recorded:
+            tracer.record_generation(
+                model=response.model,
+                messages=[m.model_dump(exclude_none=True) for m in messages],
+                output_text=response.text,
+                prompt_tokens=response.usage.prompt_tokens,
+                completion_tokens=response.usage.completion_tokens,
+                requests_made=int(getattr(response, "requests_made", 1)),
+                latency_s=response.latency,
+                cache_hit=response.cache_hit,
+            )
     parsed = (
         response.parsed
         if isinstance(response.parsed, GroupClassificationOutput)
