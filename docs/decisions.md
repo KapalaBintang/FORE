@@ -30,3 +30,17 @@ An LLM finding is merged into a deterministic parameter-removal finding only whe
 
 ### 8. Limitation: bare parameter names in recommended steps
 Bare parameter names in `recommended_steps` (for example `ssl_context`) cannot be verified fully deterministically because the same token can legitimately appear in changelog prose or stdlib usage. Mitigation is the `synthesize_v2` prompt constraint combined with manual audit of recommended steps during evaluation.
+
+### 9. Deterministic findings never merge by evidence overlap
+In a live run on `httpx` `0.27.0` -> `0.28.0`, first-pass deduplication in `classify` merged generic LLM findings for `app`, `cert`, and `proxies` into the corresponding deterministic findings and appended their shared CHANGELOG/release `evidence_ids` onto all three. Second-pass deduplication in `followup` then merged deterministic findings that shared any `evidence_id`, collapsing the `cert` and `proxies` findings into the `app` finding (leaving 11 `affected_symbols` under an `"app"` description and causing the impact scan to miss `Client(proxies=...)`).
+Rule going forward:
+- Deterministic findings carry structured `change_kind`, `parameter_name`, and `recorded_symbols` from signals and merge with each other **only** when their structured identity keys match; evidence overlap is never a merge key.
+- Citations merged from LLM findings are stored separately in capped `supporting_evidence` / `supporting_evidence_ids` (rendered as `"Also cited"`), never mutating a deterministic finding's own `evidence`, `evidence_ids`, `affected_symbols`, or `description`.
+- `deduplicate_findings` converges to a fixed point so `deduplicate_findings(deduplicate_findings(x)) == deduplicate_findings(x)`.
+- A consistency guard at report finalization validates grouped deterministic findings against their structured parameter and recorded symbols, logging an error, marking the finding, and failing the report build (`stop_reason="consistency_error"`) on mismatch.
+
+### 10. Verifier variance across live runs
+On the same `httpx` `0.27.0` -> `0.28.0` snapshot case, the LLM citation verifier flagged the claim `"verify no longer accepts string paths"` in one live run but did not flag it in a subsequent live run. Verifier output varies across runs on free models; no ad hoc rule is added for this claim. Verifier stability and false-negative rate will be measured systematically in the formal evaluation.
+
+### 11. Live-run latency and evaluation wall-time budget
+In the live `httpx` `0.27.0` -> `0.28.0` run on `nvidia/nemotron-3-ultra-550b-a55b:free`, a single `followup` node took ~100.8 s (100,797 ms) and the full 8-request run took ~221.6 s (221,563 ms) against a 300 s `max_wall_seconds` budget. Evaluation runs must set `max_wall_seconds` (and `max_tokens`) deliberately and record both budgets in eval result files and the test-split ledger config hash.
