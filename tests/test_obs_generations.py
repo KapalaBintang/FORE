@@ -38,7 +38,18 @@ def test_price_table_and_hypothetical_cost_for_free_models() -> None:
     table = load_price_table(
         overrides_json=json.dumps(
             {
-                "custom/fast-model": {"input_per_1m": 1.0, "output_per_1m": 2.0},
+                "custom/fast-model": {
+                    "input_per_1m": 1.0,
+                    "output_per_1m": 2.0,
+                    "source": "https://openrouter.ai/models/custom/fast-model",
+                    "as_of": "2026-12-23",
+                },
+                "nvidia/nemotron": {
+                    "input_per_1m": 0.60,
+                    "output_per_1m": 1.80,
+                    "source": "https://openrouter.ai/models/nvidia/nemotron",
+                    "as_of": "2026-12-23",
+                },
             }
         )
     )
@@ -55,7 +66,7 @@ def test_price_table_and_hypothetical_cost_for_free_models() -> None:
     assert free_est.hypothetical_cost_usd == pytest.approx(0.20, rel=1e-6)
     assert free_est.matched_price_key == "custom/fast-model"
 
-    # Prefix match works for nvidia/nemotron-* ':free'.
+    # Prefix match works for nvidia/nemotron-* ':free' when configured.
     nemo_est = estimate_generation_cost(
         "nvidia/nemotron-3-ultra-550b-a55b:free",
         prompt_tokens=1_000_000,
@@ -114,7 +125,14 @@ def test_openrouter_records_tokens_requests_retry_and_cache_hit_generations() ->
     )
 
     backend = InMemoryTraceBackend()
-    price_table = {"default": ModelPrice(input_per_1m=1.0, output_per_1m=2.0)}
+    price_table = {
+        "default": ModelPrice(
+            input_per_1m=1.0,
+            output_per_1m=2.0,
+            source="https://openrouter.ai/models/test",
+            as_of="2026-12-23",
+        )
+    }
     tracer = ReportTracer(backend=backend, price_table=price_table, capture_content=True)
 
     with tracer.report_trace(package="httpx", from_version="0.27.0", to_version="0.28.0"):
@@ -167,7 +185,14 @@ async def test_agent_graph_records_final_prompt_response_and_hypothetical_cost_i
     None
 ):
     backend = InMemoryTraceBackend()
-    price_table = {"default": ModelPrice(input_per_1m=1.0, output_per_1m=2.0)}
+    price_table = {
+        "default": ModelPrice(
+            input_per_1m=1.0,
+            output_per_1m=2.0,
+            source="https://openrouter.ai/models/test",
+            as_of="2026-12-23",
+        )
+    }
     tracer = ReportTracer(backend=backend, price_table=price_table, capture_content=True)
 
     final = await run_agent_graph(

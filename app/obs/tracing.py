@@ -53,7 +53,7 @@ class RunStats:
     prompt_tokens_total: int = 0
     completion_tokens_total: int = 0
     actual_cost_usd_total: float = 0.0
-    hypothetical_cost_usd_total: float = 0.0
+    hypothetical_cost_usd_total: float | None = None
     trace_id: str | None = None
 
     def reset(self) -> None:
@@ -65,7 +65,7 @@ class RunStats:
         self.prompt_tokens_total = 0
         self.completion_tokens_total = 0
         self.actual_cost_usd_total = 0.0
-        self.hypothetical_cost_usd_total = 0.0
+        self.hypothetical_cost_usd_total = None
         self.trace_id = None
 
 
@@ -545,7 +545,11 @@ class ReportTracer:
                 "tool_calls_total": self.stats.tool_calls_total,
                 "tool_errors_total": self.stats.tool_errors_total,
                 "actual_cost_usd": round(self.stats.actual_cost_usd_total, 8),
-                "hypothetical_cost_usd": round(self.stats.hypothetical_cost_usd_total, 8),
+                "hypothetical_cost_usd": (
+                    round(self.stats.hypothetical_cost_usd_total, 8)
+                    if self.stats.hypothetical_cost_usd_total is not None
+                    else None
+                ),
             }
         )
         cleaned_meta = self._clean(dict(metadata)) if metadata else None
@@ -838,8 +842,12 @@ class ReportTracer:
             self.stats.llm_cache_hits += 1
         self.stats.prompt_tokens_total += max(0, prompt_tokens)
         self.stats.completion_tokens_total += max(0, completion_tokens)
-        self.stats.actual_cost_usd_total += eff_actual
-        self.stats.hypothetical_cost_usd_total += eff_hypo
+        if eff_actual is not None:
+            self.stats.actual_cost_usd_total += eff_actual
+        if eff_hypo is not None:
+            self.stats.hypothetical_cost_usd_total = (
+                self.stats.hypothetical_cost_usd_total or 0.0
+            ) + eff_hypo
 
         if self._backend is None:
             return estimate
@@ -848,11 +856,14 @@ class ReportTracer:
             "requests_made": requests_made,
             "cache_hit": cache_hit,
             "latency_ms": round(max(0.0, latency_s) * 1000.0, 2),
-            "actual_cost_usd": round(eff_actual, 8),
-            "hypothetical_cost_usd": round(eff_hypo, 8),
+            "actual_cost_usd": round(eff_actual, 8) if eff_actual is not None else None,
+            "hypothetical_cost_usd": round(eff_hypo, 8) if eff_hypo is not None else None,
+            "hypothetical_cost_status": "computed" if eff_hypo is not None else "unknown",
             "price_table_key": estimate.matched_price_key,
             "input_per_1m_usd": estimate.input_per_1m_usd,
             "output_per_1m_usd": estimate.output_per_1m_usd,
+            "price_source": estimate.price_source,
+            "price_as_of": estimate.price_as_of,
             "content_captured": self._capture_content,
             **merged_meta,
         }
@@ -879,9 +890,7 @@ class ReportTracer:
                 "output": max(0, completion_tokens),
                 "total": total_tokens,
             },
-            cost_details={
-                "total": round(eff_actual, 8),
-            },
+            cost_details={"total": round(eff_actual, 8)} if eff_actual is not None else None,
             metadata=self._clean(gen_meta),
         )
         return estimate

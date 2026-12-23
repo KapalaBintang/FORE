@@ -48,7 +48,7 @@ class AgentRunTrace(BaseModel):
     total_elapsed_ms: float = Field(default=0.0, ge=0.0)
     tool_calls_total: int = Field(default=0, ge=0)
     tool_errors_total: int = Field(default=0, ge=0)
-    hypothetical_cost_usd: float = Field(default=0.0, ge=0.0)
+    hypothetical_cost_usd: float | None = Field(default=None, ge=0.0)
     langfuse_trace_id: str | None = None
     requests_by_node: dict[str, int] = Field(default_factory=dict)
     nodes: list[NodeTraceEntry] = Field(default_factory=list)
@@ -160,7 +160,7 @@ def build_run_trace(
     steps_used: int | None = None,
     tool_calls_total: int = 0,
     tool_errors_total: int = 0,
-    hypothetical_cost_usd: float = 0.0,
+    hypothetical_cost_usd: float | None = None,
     langfuse_trace_id: str | None = None,
 ) -> AgentRunTrace:
     """Assemble the final compact AgentRunTrace with explicit skipped optional nodes."""
@@ -221,7 +221,11 @@ def build_run_trace(
         total_elapsed_ms=round(max(0.0, total_elapsed_ms), 2),
         tool_calls_total=max(0, int(tool_calls_total)),
         tool_errors_total=max(0, int(tool_errors_total)),
-        hypothetical_cost_usd=round(max(0.0, float(hypothetical_cost_usd)), 8),
+        hypothetical_cost_usd=(
+            round(max(0.0, float(hypothetical_cost_usd)), 8)
+            if hypothetical_cost_usd is not None
+            else None
+        ),
         langfuse_trace_id=langfuse_trace_id,
         requests_by_node=requests_by_node,
         nodes=entries,

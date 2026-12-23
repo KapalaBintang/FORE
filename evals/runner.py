@@ -240,7 +240,7 @@ def run_report_eval(
             steps_used = 0
             tool_calls = 0
             tool_errors = 0
-            hypothetical_cost_usd = 0.0
+            hypothetical_cost_usd: float | None = None
             followup_skipped = False
             verify_skipped = False
             case_stop_reason: str | None = None

@@ -42,9 +42,9 @@ Content capture policy:
 
 Optional overrides:
 
-- `LANGFUSE_PRICING_JSON`: JSON map of USD per 1M input/output tokens used to compute `hypothetical_cost_usd` on `:free` models (actual cost is always `$0.00`). Example:
+- `LANGFUSE_PRICING_JSON`: optional JSON map of USD per 1M input/output tokens used to compute `hypothetical_cost_usd` on `:free` models (actual cost is always `$0.00`). No unsourced default prices ship in the repo (`DEFAULT_PRICE_TABLE` is empty), so `hypothetical_cost_usd` is `null` (`unknown`) unless you supply sourced entries with `source` and `as_of` (`YYYY-MM-DD`):
   ```env
-  LANGFUSE_PRICING_JSON={"default":{"input_per_1m":0.5,"output_per_1m":1.5},"nvidia/nemotron":{"input_per_1m":0.6,"output_per_1m":1.8}}
+  LANGFUSE_PRICING_JSON={"nvidia/nemotron":{"input_per_1m":0.6,"output_per_1m":1.8,"source":"https://openrouter.ai/models","as_of":"2026-12-23"}}
   ```
 - `LANGFUSE_SALT`, `LANGFUSE_ENCRYPTION_KEY`, `LANGFUSE_NEXTAUTH_SECRET`: optional overrides for the local Docker Compose defaults.
 

@@ -55,7 +55,7 @@ class MetricsSummary(BaseModel):
     checked_findings_total: int = 0
     groundedness_samples: int = 0
     hypothetical_cost_mean_usd: float | None = None
-    hypothetical_cost_total_usd: float = 0.0
+    hypothetical_cost_total_usd: float | None = None
 
 
 def percentile(values: Sequence[float], pct: float) -> float | None:
@@ -429,7 +429,7 @@ def compute_metrics_summary(samples: Iterable[ReportMetricSample]) -> MetricsSum
         checked_findings_total=sum(s.total_findings for s in items),
         groundedness_samples=len(grounded_rates),
         hypothetical_cost_mean_usd=_mean_or_none(hypo_costs, digits=6),
-        hypothetical_cost_total_usd=round(sum(hypo_costs), 6),
+        hypothetical_cost_total_usd=round(sum(hypo_costs), 6) if hypo_costs else None,
     )
 
 
@@ -457,7 +457,12 @@ def format_metrics_markdown(summary: MetricsSummary) -> str:
     hypo_mean_str = (
         f"${summary.hypothetical_cost_mean_usd:.6f}"
         if summary.hypothetical_cost_mean_usd is not None
-        else "n/a"
+        else "unknown"
+    )
+    hypo_total_str = (
+        f"${summary.hypothetical_cost_total_usd:.6f}"
+        if summary.hypothetical_cost_total_usd is not None
+        else "unknown"
     )
     lines = [
         "# Upgrade Risk Analyst — Operational Metrics Report",
@@ -487,10 +492,7 @@ def format_metrics_markdown(summary: MetricsSummary) -> str:
             f"| Groundedness rate | {_fmt_pct(summary.groundedness_rate_mean)} "
             f"({summary.groundedness_samples} report(s)) |"
         ),
-        (
-            f"| Hypothetical cost (mean / total, USD) | "
-            f"{hypo_mean_str} / ${summary.hypothetical_cost_total_usd:.6f} |"
-        ),
+        (f"| Hypothetical cost (mean / total, USD) | {hypo_mean_str} / {hypo_total_str} |"),
         "",
         "## Step-Count Distribution",
         "",

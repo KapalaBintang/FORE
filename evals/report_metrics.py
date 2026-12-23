@@ -79,7 +79,7 @@ class ReportCaseMetrics(BaseModel):
     steps_used: int = 0
     tool_calls: int = 0
     tool_errors: int = 0
-    hypothetical_cost_usd: float = 0.0
+    hypothetical_cost_usd: float | None = None
     latency_ms: float | None = None
     followup_skipped: bool = False
     verify_skipped: bool = False
@@ -109,7 +109,7 @@ class ReportSummaryMetrics(BaseModel):
     mean_llm_requests: float | None = None
     mean_tokens: float | None = None
     tool_error_rate: float | None = None
-    total_hypothetical_cost_usd: float = 0.0
+    total_hypothetical_cost_usd: float | None = None
     followup_skipped_count: int = 0
     verify_skipped_count: int = 0
     latency_p50_ms: float | None = None
@@ -516,7 +516,8 @@ def aggregate_report_metrics(results: Sequence[ReportCaseMetrics]) -> ReportSumm
     tool_error_rate = (
         round(total_tool_errors / total_tool_calls, 4) if total_tool_calls > 0 else None
     )
-    total_hypo_cost = round(sum(r.hypothetical_cost_usd for r in results), 8)
+    hypo_costs = [r.hypothetical_cost_usd for r in results if r.hypothetical_cost_usd is not None]
+    total_hypo_cost = round(sum(hypo_costs), 8) if hypo_costs else None
     latencies = [r.latency_ms for r in results if r.latency_ms is not None]
 
     return ReportSummaryMetrics(
