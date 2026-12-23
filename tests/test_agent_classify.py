@@ -712,3 +712,189 @@ def test_merged_llm_evidence_goes_to_capped_supporting_evidence_and_renders_also
     assert "Also cited:" in md
     assert "https://github.com/encode/httpx/pull/3300" in md
     assert "https://github.com/encode/httpx/pull/3307" not in md
+
+
+def test_deduplicate_findings_is_idempotent_across_synthetic_inputs() -> None:
+    """deduplicate_findings(deduplicate_findings(x)) == deduplicate_findings(x) for diverse x."""
+    det_app = Finding(
+        id="SIG-APP",
+        category="signature_changed",
+        severity="high",
+        confidence="high",
+        deterministic=True,
+        change_kind="param_removed",
+        parameter_name="app",
+        recorded_symbols=["httpx.AsyncClient.__init__", "httpx.Client.__init__"],
+        description=(
+            "Removed parameter `app` from 2 public symbols: "
+            "`httpx.AsyncClient.__init__`, `httpx.Client.__init__`."
+        ),
+        affected_symbols=["httpx.AsyncClient.__init__", "httpx.Client.__init__"],
+        evidence=["https://github.com/encode/httpx/blob/0.28.0/httpx/_client.py#L641"],
+        evidence_ids=["ev_sig_app"],
+    )
+    det_cert = Finding(
+        id="SIG-CERT",
+        category="signature_changed",
+        severity="high",
+        confidence="high",
+        deterministic=True,
+        change_kind="param_removed",
+        parameter_name="cert",
+        recorded_symbols=["httpx.Client.__init__", "httpx.get"],
+        description=(
+            "Removed parameter `cert` from 2 public symbols: `httpx.Client.__init__`, `httpx.get`."
+        ),
+        affected_symbols=["httpx.Client.__init__", "httpx.get"],
+        evidence=["https://github.com/encode/httpx/blob/0.28.0/httpx/_api.py#L174"],
+        evidence_ids=["ev_sig_cert"],
+    )
+    det_proxies = Finding(
+        id="SIG-PROX",
+        category="signature_changed",
+        severity="high",
+        confidence="high",
+        deterministic=True,
+        change_kind="param_removed",
+        parameter_name="proxies",
+        recorded_symbols=["httpx.Client.__init__", "httpx.get"],
+        description=(
+            "Removed parameter `proxies` from 2 public symbols: "
+            "`httpx.Client.__init__`, `httpx.get`."
+        ),
+        affected_symbols=["httpx.Client.__init__", "httpx.get"],
+        evidence=["https://github.com/encode/httpx/blob/0.28.0/httpx/_client.py#L641"],
+        evidence_ids=["ev_sig_proxies"],
+    )
+    llm_app = Finding(
+        id="NOT-APP",
+        category="api_removed",
+        severity="high",
+        confidence="high",
+        deterministic=False,
+        description="Removed deprecated `app` shortcut.",
+        affected_symbols=["app"],
+        evidence=["https://github.com/encode/httpx/blob/0.28.0/CHANGELOG.md"],
+        evidence_ids=["ev_cl_shared"],
+    )
+    llm_cert = Finding(
+        id="NOT-CERT",
+        category="api_removed",
+        severity="high",
+        confidence="high",
+        deterministic=False,
+        description="Removed `cert` argument from convenience functions.",
+        affected_symbols=["cert"],
+        evidence=["https://github.com/encode/httpx/blob/0.28.0/CHANGELOG.md"],
+        evidence_ids=["ev_cl_shared"],
+    )
+    llm_proxies = Finding(
+        id="NOT-PROX",
+        category="api_removed",
+        severity="high",
+        confidence="high",
+        deterministic=False,
+        description="Removed `proxies` kwarg.",
+        affected_symbols=["proxies"],
+        evidence=["https://github.com/encode/httpx/blob/0.28.0/CHANGELOG.md"],
+        evidence_ids=["ev_cl_shared"],
+    )
+    llm_cert_dep = Finding(
+        id="NOT-DEP",
+        category="deprecation",
+        severity="medium",
+        confidence="high",
+        deterministic=False,
+        description="The `cert` argument is deprecated and raises warnings.",
+        affected_symbols=["cert"],
+        evidence=["https://github.com/encode/httpx/blob/0.28.0/CHANGELOG.md"],
+        evidence_ids=["ev_cl_shared"],
+    )
+    llm_proxy_env = Finding(
+        id="ISS-ENV",
+        category="behavior_changed",
+        severity="medium",
+        confidence="high",
+        deterministic=False,
+        description="AsyncClient does not read proxy environment variables.",
+        affected_symbols=["httpx.AsyncClient", "httpx.Client"],
+        evidence=["https://github.com/encode/httpx/issues/3477"],
+        evidence_ids=["ev_iss_3477"],
+    )
+    # Transitive symbol overlap chain: A({s1}), C({s2}), B({s1, s2}).
+    llm_chain_a = Finding(
+        id="LLM-A",
+        category="behavior_changed",
+        severity="medium",
+        confidence="medium",
+        deterministic=False,
+        description="Client redirect handling changed.",
+        affected_symbols=["httpx.Client"],
+        evidence=["https://github.com/encode/httpx/pull/1"],
+        evidence_ids=["ev_1"],
+    )
+    llm_chain_c = Finding(
+        id="LLM-C",
+        category="behavior_changed",
+        severity="medium",
+        confidence="medium",
+        deterministic=False,
+        description="AsyncClient redirect handling changed.",
+        affected_symbols=["httpx.AsyncClient"],
+        evidence=["https://github.com/encode/httpx/pull/3"],
+        evidence_ids=["ev_3"],
+    )
+    llm_chain_b = Finding(
+        id="LLM-B",
+        category="behavior_changed",
+        severity="high",
+        confidence="high",
+        deterministic=False,
+        description="Client and AsyncClient redirect handling changed.",
+        affected_symbols=["httpx.Client", "httpx.AsyncClient"],
+        evidence=["https://github.com/encode/httpx/pull/2"],
+        evidence_ids=["ev_2"],
+    )
+
+    synthetic_cases = [
+        [],
+        [det_app, det_cert, det_proxies],
+        [
+            det_app,
+            det_cert,
+            det_proxies,
+            llm_app,
+            llm_cert,
+            llm_proxies,
+            llm_cert_dep,
+            llm_proxy_env,
+        ],
+        [
+            llm_proxies,
+            llm_cert_dep,
+            llm_app,
+            det_proxies,
+            llm_proxy_env,
+            det_app,
+            llm_cert,
+            det_cert,
+        ],
+        [det_app, det_app.model_copy(update={"id": "SIG-APP-2"}), llm_app],
+        [llm_chain_a, llm_chain_c, llm_chain_b],
+        [llm_chain_a, det_app, llm_chain_c, llm_app, llm_chain_b, llm_cert_dep],
+    ]
+
+    for idx, case_findings in enumerate(synthetic_cases):
+        once = deduplicate_findings(case_findings)
+        twice = deduplicate_findings(once)
+        assert twice == once, f"Case {idx} not idempotent:\nonce={once}\ntwice={twice}"
+
+    # Verify the full mixed case keeps all 3 deterministic params + 2 non-removal LLM findings.
+    mixed_once = deduplicate_findings(synthetic_cases[2])
+    assert len(mixed_once) == 5
+    det_params = {f.parameter_name for f in mixed_once if f.deterministic}
+    assert det_params == {"app", "cert", "proxies"}
+    assert any(f.category == "deprecation" and "`cert`" in f.description for f in mixed_once)
+    assert any(
+        f.category == "behavior_changed" and "environment" in f.description for f in mixed_once
+    )

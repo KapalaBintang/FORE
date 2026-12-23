@@ -145,8 +145,8 @@ def _union_symbols(left: Sequence[str], right: Sequence[str]) -> list[str]:
     return out
 
 
-def deduplicate_findings(findings: Sequence[Finding]) -> list[Finding]:
-    """Deterministically merge duplicate findings, including conservative LLM->det param merges."""
+def _deduplicate_pass(findings: Sequence[Finding]) -> list[Finding]:
+    """Run one pass of deterministic deduplication without renumbering IDs."""
     # Process deterministic findings first so LLM findings always see all deterministic targets.
     ordered_input = [f for f in findings if f.deterministic] + [
         f for f in findings if not f.deterministic
@@ -313,14 +313,30 @@ def deduplicate_findings(findings: Sequence[Finding]) -> list[Finding]:
         )
         merged_sym_sets[match_idx] = merged_sym_sets[match_idx] | sym_set
 
-    merged.sort(
+    return merged
+
+
+def deduplicate_findings(findings: Sequence[Finding]) -> list[Finding]:
+    """Deterministically merge duplicate findings to a fixed point (strictly idempotent)."""
+    current = [f.model_copy(deep=True) for f in findings]
+    while True:
+        next_merged = _deduplicate_pass(current)
+        if len(next_merged) >= len(current):
+            current = next_merged
+            break
+        current = next_merged
+
+    current.sort(
         key=lambda f: (
             -_SEVERITY_RANK[f.severity],
             f.category,
             _normalize_desc(f.description),
+            f.change_kind or "",
+            f.parameter_name or "",
+            tuple(sorted(normalize_symbol(s) for s in f.affected_symbols)),
         )
     )
     return [
         finding.model_copy(update={"id": f"F-{idx:03d}"})
-        for idx, finding in enumerate(merged, start=1)
+        for idx, finding in enumerate(current, start=1)
     ]
