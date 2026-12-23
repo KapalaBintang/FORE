@@ -29,4 +29,5 @@ docs/*
 !docs/agent-graph.md
 !docs/memory.md
 !docs/decisions.md
+!docs/observability.md
 /prompts/

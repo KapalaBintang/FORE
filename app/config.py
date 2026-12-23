@@ -53,9 +53,14 @@ class Settings(BaseSettings):
             "3.15",
         ]
     )
+    langfuse_enabled: bool = False
     langfuse_host: str | None = None
     langfuse_public_key: str | None = None
     langfuse_secret_key: SecretStr | None = None
+    langfuse_pricing_json: str | None = None
+    langfuse_salt: SecretStr | None = None
+    langfuse_encryption_key: SecretStr | None = None
+    langfuse_nextauth_secret: SecretStr | None = None
 
     @field_validator(
         "github_token",
@@ -65,6 +70,10 @@ class Settings(BaseSettings):
         "langfuse_host",
         "langfuse_public_key",
         "langfuse_secret_key",
+        "langfuse_pricing_json",
+        "langfuse_salt",
+        "langfuse_encryption_key",
+        "langfuse_nextauth_secret",
         mode="before",
     )
     @classmethod

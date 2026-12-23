@@ -54,9 +54,14 @@ def test_defaults_without_env_file(monkeypatch: pytest.MonkeyPatch) -> None:
     assert settings.snapshot_max_total_bytes == 512_000
     assert "3.14" in settings.python_versions
     assert "3.15" in settings.python_versions
+    assert settings.langfuse_enabled is False
     assert settings.langfuse_host is None
     assert settings.langfuse_public_key is None
     assert settings.langfuse_secret_key is None
+    assert settings.langfuse_pricing_json is None
+    assert settings.langfuse_salt is None
+    assert settings.langfuse_encryption_key is None
+    assert settings.langfuse_nextauth_secret is None
 
 
 def test_env_example_keys_all_mapped(monkeypatch: pytest.MonkeyPatch) -> None:
