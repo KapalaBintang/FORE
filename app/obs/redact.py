@@ -1,0 +1,186 @@
+from __future__ import annotations
+
+import contextvars
+import re
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from typing import Any
+from urllib.parse import urlsplit
+
+from app.config import Settings
+
+REDACTED = "[REDACTED]"
+
+_TOKEN_COUNT_KEYS: frozenset[str] = frozenset(
+    {
+        "tokens",
+        "total_tokens",
+        "prompt_tokens",
+        "completion_tokens",
+        "input_tokens",
+        "output_tokens",
+        "max_tokens",
+        "tokens_used",
+        "token_count",
+        "estimated_tokens",
+        "context_token_budget",
+        "max_response_tokens",
+        "llm_context_token_budget",
+        "agent_max_tokens",
+    }
+)
+
+_SENSITIVE_KEY_MARKERS: tuple[str, ...] = (
+    "api_key",
+    "apikey",
+    "secret",
+    "password",
+    "passwd",
+    "authorization",
+    "cookie",
+    "credential",
+    "private_key",
+    "database_url",
+    "dsn",
+    "byok",
+    "x-api-key",
+    "x-github-token",
+)
+
+_SECRET_TEXT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bsk-or-v1-[A-Za-z0-9_-]{8,}\b"), REDACTED),
+    (re.compile(r"\bsk-or-[A-Za-z0-9_-]{8,}\b"), REDACTED),
+    (re.compile(r"\bsk-lf-[A-Za-z0-9_-]{6,}\b"), REDACTED),
+    (re.compile(r"\bpk-lf-[A-Za-z0-9_-]{6,}\b"), REDACTED),
+    (re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"), REDACTED),
+    (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}\b"), REDACTED),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{16,}\b"), REDACTED),
+    (re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}"), rf"\1 {REDACTED}"),
+    (
+        re.compile(r"(?i)\b(postgres(?:ql)?|redis|rediss|https?)://([^:\s/@]+):([^@\s/]+)@"),
+        rf"\1://{REDACTED}:{REDACTED}@",
+    ),
+    (
+        re.compile(r"(?i)([?&](?:api_key|apikey|token|access_token|secret|key)=)[^&\s]+"),
+        rf"\1{REDACTED}",
+    ),
+)
+
+_EPHEMERAL_SECRETS: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar(
+    "repo_analyst_ephemeral_secrets",
+    default=(),
+)
+
+
+@contextmanager
+def ephemeral_secrets(secrets: Sequence[str]) -> Iterator[None]:
+    """Scope request-only secrets (e.g. BYOK keys) in memory for redaction only."""
+    cleaned = tuple(s for s in secrets if isinstance(s, str) and len(s.strip()) >= 4)
+    if not cleaned:
+        yield
+        return
+    prev = _EPHEMERAL_SECRETS.get()
+    token = _EPHEMERAL_SECRETS.set(prev + cleaned)
+    try:
+        yield
+    finally:
+        _EPHEMERAL_SECRETS.reset(token)
+
+
+def _is_sensitive_key(key: str) -> bool:
+    lowered = key.strip().lower()
+    if lowered in _TOKEN_COUNT_KEYS:
+        return False
+    if lowered == "token" or lowered.endswith("_token") or lowered.endswith("-token"):
+        return True
+    return any(marker in lowered for marker in _SENSITIVE_KEY_MARKERS)
+
+
+def collect_settings_secrets(settings: Settings) -> list[str]:
+    """Collect configured secret values for trace redaction without logging them."""
+    found: list[str] = []
+
+    def _add(raw: str | None) -> None:
+        if raw and len(raw.strip()) >= 4 and raw not in found:
+            found.append(raw)
+
+    for attr in (
+        "github_token",
+        "openrouter_api_key",
+        "langfuse_secret_key",
+        "langfuse_salt",
+        "langfuse_encryption_key",
+        "langfuse_nextauth_secret",
+    ):
+        val = getattr(settings, attr, None)
+        if val is not None and hasattr(val, "get_secret_value"):
+            _add(val.get_secret_value())
+
+    _add(settings.langfuse_public_key)
+
+    if settings.database_url:
+        try:
+            parsed = urlsplit(settings.database_url)
+            if parsed.password:
+                _add(parsed.password)
+                _add(settings.database_url)
+        except Exception:
+            pass
+
+    return found
+
+
+def redact_text(text: str, *, secrets: Sequence[str] = ()) -> str:
+    """Redact known secret literals and common token/credential patterns from text."""
+    result = text
+    all_literals = [*secrets, *_EPHEMERAL_SECRETS.get()]
+    # Replace longest literals first so substrings never leave fragments behind.
+    for literal in sorted({s for s in all_literals if s and len(s) >= 4}, key=len, reverse=True):
+        if literal in result:
+            result = result.replace(literal, REDACTED)
+
+    for pattern, repl in _SECRET_TEXT_PATTERNS:
+        result = pattern.sub(repl, result)
+
+    return result
+
+
+def redact_payload(value: Any, *, secrets: Sequence[str] = (), _depth: int = 0) -> Any:
+    """Recursively redact secrets, raw tokens, and sensitive keys from trace payloads."""
+    if _depth > 20:
+        return REDACTED
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        return redact_text(value, secrets=secrets)
+    if isinstance(value, bytes):
+        return REDACTED
+    if isinstance(value, Mapping):
+        cleaned: dict[str, Any] = {}
+        for k, v in value.items():
+            key_str = str(k)
+            if _is_sensitive_key(key_str):
+                cleaned[key_str] = REDACTED
+            else:
+                cleaned[key_str] = redact_payload(v, secrets=secrets, _depth=_depth + 1)
+        return cleaned
+    if isinstance(value, list):
+        return [redact_payload(item, secrets=secrets, _depth=_depth + 1) for item in value]
+    if isinstance(value, tuple):
+        return [redact_payload(item, secrets=secrets, _depth=_depth + 1) for item in value]
+    if isinstance(value, set):
+        return [
+            redact_payload(item, secrets=secrets, _depth=_depth + 1)
+            for item in sorted(value, key=str)
+        ]
+    return redact_text(str(value), secrets=secrets)
+
+
+def make_langfuse_mask_fn(secrets: Sequence[str] = ()) -> Callable[..., Any]:
+    """Build a Langfuse SDK v5 MaskFunction that redacts every span/generation field."""
+    frozen_secrets = tuple(s for s in secrets if s and len(s) >= 4)
+
+    def _mask(*, data: Any, **kwargs: Any) -> Any:
+        return redact_payload(data, secrets=frozen_secrets)
+
+    return _mask

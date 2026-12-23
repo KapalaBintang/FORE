@@ -18,6 +18,7 @@ from app.llm.base import ChatMessage, LLMResponse, LLMUsage, ToolCall, normalize
 from app.llm.cache import CacheMode, LLMResponseCache, build_cache_key
 from app.llm.exceptions import LLMConfigError, LLMUnavailable, StructuredOutputError
 from app.llm.quota import DailyQuotaGuard, RPMLimiter
+from app.obs.redact import ephemeral_secrets, redact_text
 from app.obs.tracing import get_current_tracer
 
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
@@ -265,10 +266,8 @@ class OpenRouterClient:
         return min(base + jitter, self._max_backoff)
 
     def _sanitize_error_text(self, text: str) -> str:
-        if self._api_key is None:
-            return text
-        secret = self._api_key.get_secret_value()
-        return text.replace(secret, "[REDACTED]") if secret else text
+        literals = [self._api_key.get_secret_value()] if self._api_key is not None else []
+        return redact_text(text, secrets=literals)
 
     def _invoke_with_resilience(
         self,
@@ -389,6 +388,23 @@ class OpenRouterClient:
         temperature: float = 0.0,
     ) -> LLMResponse:
         normalized = normalize_messages(messages)
+        key_secrets = [self._api_key.get_secret_value()] if self._api_key is not None else []
+        with ephemeral_secrets(key_secrets):
+            return self._chat_traced(
+                normalized,
+                tools=tools,
+                response_schema=response_schema,
+                temperature=temperature,
+            )
+
+    def _chat_traced(
+        self,
+        normalized: list[ChatMessage],
+        *,
+        tools: Sequence[dict[str, Any]] | None = None,
+        response_schema: type[BaseModel] | None = None,
+        temperature: float = 0.0,
+    ) -> LLMResponse:
         cache_key = build_cache_key(
             model=self.model,
             messages=normalized,

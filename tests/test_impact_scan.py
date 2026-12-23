@@ -40,6 +40,7 @@ from app.ingestion.snapshot import export_snapshot_with_stats
 from app.llm.base import ChatMessage, LLMResponse, LLMUsage, normalize_messages
 from app.mcp_server.data_source import EvidenceDataSource
 from app.mcp_server.server import MCPServerContext
+from app.obs.tracing import InMemoryTraceBackend, ReportTracer
 from app.report.render import render_report_markdown
 from app.report.schema import Finding
 
@@ -771,10 +772,12 @@ async def test_privacy_sentinel_never_leaks_to_llm_cache_checkpoint_trace_logs_d
         encoding="utf-8",
     )
 
-    # 3. Run the agent graph + impact scan with all fake/in-memory stores & MemorySaver.
+    # 3. Run the agent graph + impact scan with all fake/in-memory stores, MemorySaver & tracer.
     cache_store = InMemoryLLMStore()
     fake_llm = _RecordingFakeLLM(cache_store)
     saver = MemorySaver()
+    trace_backend = InMemoryTraceBackend()
+    tracer = ReportTracer(backend=trace_backend)
     ds = EvidenceDataSource(mode="snapshot", snapshot_dir=snap_dir)
     gateway = InProcessToolGateway(MCPServerContext(data_source=ds))
 
@@ -790,6 +793,7 @@ async def test_privacy_sentinel_never_leaks_to_llm_cache_checkpoint_trace_logs_d
             budgets=AgentBudgets(max_llm_requests=8, max_replan_loops=0),
             checkpointer=saver,
             thread_id="privacy-thread-1",
+            tracer=tracer,
         )
         report = final["report"]
         assert report is not None
@@ -810,7 +814,23 @@ async def test_privacy_sentinel_never_leaks_to_llm_cache_checkpoint_trace_logs_d
     assert hit.symbol == "httpx.Client.__init__"
     assert "proxies" in hit.reason
 
-    # Verify the sentinel NEVER appears in ANY output or store actually used by this run.
+    # Verify the sentinel NEVER appears in ANY output, trace payload, or store used by this run.
+    assert len(trace_backend.records) > 0
+    trace_dump = json.dumps(
+        [
+            {
+                "name": r.name,
+                "input": r.input,
+                "output": r.output,
+                "metadata": r.metadata,
+                "status_message": r.status_message,
+            }
+            for r in trace_backend.records
+        ]
+    )
+    assert sentinel not in trace_dump
+    assert "internal-proxy" not in trace_dump
+    assert "call_internal" not in trace_dump
     assert sentinel not in json.dumps(fake_llm.received_messages)
     assert sentinel not in repr(cache_store.cache)
     checkpoint_tuple = saver.get_tuple({"configurable": {"thread_id": "privacy-thread-1"}})

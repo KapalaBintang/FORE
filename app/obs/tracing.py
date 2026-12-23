@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 
 from app.config import Settings
 from app.obs.pricing import CostEstimate, ModelPrice, estimate_generation_cost, load_price_table
+from app.obs.redact import collect_settings_secrets, make_langfuse_mask_fn, redact_payload
 
 logger = logging.getLogger(__name__)
 
@@ -369,9 +370,11 @@ class ReportTracer:
         backend: TraceBackend | None = None,
         sanitize_fn: Callable[[Any], Any] | None = None,
         price_table: Mapping[str, ModelPrice] | None = None,
+        secrets: Sequence[str] = (),
     ) -> None:
         self._backend = backend
-        self._sanitize = sanitize_fn or (lambda x: x)
+        self._secrets: tuple[str, ...] = tuple(s for s in secrets if s and len(s) >= 4)
+        self._sanitize = sanitize_fn or (lambda value: redact_payload(value, secrets=self._secrets))
         self._price_table: dict[str, ModelPrice] = (
             dict(price_table) if price_table is not None else load_price_table()
         )
@@ -836,12 +839,13 @@ def create_tracer_from_settings(
         if settings.langfuse_secret_key is not None
         else None
     )
+    all_secrets = [*collect_settings_secrets(settings), *extra_secrets]
     config = TracingConfig(
         enabled=settings.langfuse_enabled,
         host=settings.langfuse_host,
         public_key=settings.langfuse_public_key,
         secret_key=secret_key,
-        extra_secrets=list(extra_secrets),
+        extra_secrets=all_secrets,
     )
     if not config.is_active:
         if config.enabled:
@@ -852,8 +856,8 @@ def create_tracer_from_settings(
         return NullReportTracer(price_table=price_table)
 
     try:
-        backend = LangfuseTraceBackend(config)
+        backend = LangfuseTraceBackend(config, mask_fn=make_langfuse_mask_fn(all_secrets))
     except Exception as exc:
         logger.warning("Failed to initialize Langfuse client (%s); tracing disabled.", exc)
         return NullReportTracer(price_table=price_table)
-    return ReportTracer(backend=backend, price_table=price_table)
+    return ReportTracer(backend=backend, price_table=price_table, secrets=all_secrets)

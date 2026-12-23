@@ -5,6 +5,14 @@ from app.obs.pricing import (
     estimate_generation_cost,
     load_price_table,
 )
+from app.obs.redact import (
+    REDACTED,
+    collect_settings_secrets,
+    ephemeral_secrets,
+    make_langfuse_mask_fn,
+    redact_payload,
+    redact_text,
+)
 from app.obs.tracing import (
     GenerationScope,
     InMemorySpanRecord,
@@ -20,6 +28,7 @@ from app.obs.tracing import (
 
 __all__ = [
     "DEFAULT_PRICE_TABLE",
+    "REDACTED",
     "CostEstimate",
     "GenerationScope",
     "InMemorySpanRecord",
@@ -29,9 +38,14 @@ __all__ = [
     "ReportTracer",
     "RunStats",
     "TracingConfig",
+    "collect_settings_secrets",
     "create_tracer_from_settings",
+    "ephemeral_secrets",
     "estimate_generation_cost",
     "get_current_tracer",
     "load_price_table",
+    "make_langfuse_mask_fn",
+    "redact_payload",
+    "redact_text",
     "use_tracer",
 ]
