@@ -244,6 +244,8 @@ repo-analyst/
 Every push runs the suite. The build **fails** if a gated metric (recall first) drops below its threshold (`evals/thresholds.yaml`).
 
 > **Agent budgets:** Both `repo-analyst check` and `repo-analyst eval --suite report` read `AGENT_MAX_TOKENS` (default `24000`) and `AGENT_MAX_WALL_SECONDS` (default `120.0`), with CLI overrides `--max-tokens` and `--max-wall-seconds`. Report evals record both budgets in result JSON files and in the test-split ledger config hash.
+>
+> **Grounding, deduplication, and prompt versioning:** Non-deterministic LLM findings and `recommended_steps` are checked deterministically against the snapshot's AST public API (including inherited class methods and parameter lists) with three states: `grounded`, `cannot_check` (private `_` segments, class attributes/module constants, or uncaptured defining modules), and `symbol_not_found` (absent public-looking names; flagged, never dropped). Generic `api_removed`/`signature_changed` LLM findings naming a single removed parameter are conservatively merged into the matching deterministic finding (preserving evidence URLs and recording `merged_from`, never merging across `deprecation`/`behavior_changed` or different parameters). Agent prompt versions (currently `synthesize_v2`) are recorded in `run_trace`, eval result JSONs, and the test-split ledger config hash; see `docs/decisions.md`.
 
 ---
 

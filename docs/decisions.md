@@ -13,3 +13,20 @@ The impact scan runs deterministically after the LangGraph agent finishes produc
 
 ### 4. Remote repo scan not used for unauthenticated demos
 Remote repository scanning makes one GitHub REST API request per `.py` file, and the unauthenticated GitHub API rate limit is 60 requests per hour. Therefore, remote repo scanning is not used for demos without `GITHUB_TOKEN`; revisit this in stage 10.
+
+## 2026-12-23
+
+### 5. Three-state deterministic symbol grounding (`grounded`, `symbol_not_found`, `cannot_check`)
+Non-deterministic LLM findings (their `affected_symbols` and dotted `<package>.<X>` names in `description`) and `recommended_steps` are checked deterministically against the AST public API index extracted from the `from`/`to` snapshots (including inherited public methods of exported classes and parameter lists of functions and `__init__`):
+- `grounded`: symbol (or `<owner>.<param>` where `<param>` is a parameter of `<owner>` at either version) is present in the captured AST public API.
+- `cannot_check`: symbol has a private segment (e.g., `httpx._urlparse` — `"private module, outside the public API diff"`), is a class attribute or module constant (`<pkg>.Class.ATTRIBUTE` / `ALL_CAPS`, which the AST diff does not track), or its defining module is absent from the snapshot.
+- `symbol_not_found`: reserved for public-looking, checkable names absent from both versions (e.g., `httpx.SSLContext`). Findings and steps are flagged, never dropped.
+
+### 6. Conservative LLM-to-deterministic deduplication for removed parameters
+An LLM finding is merged into a deterministic parameter-removal finding only when all of the following hold: (a) the LLM finding's category is `api_removed` or `signature_changed`, (b) it names exactly one bare parameter in backticks (or its sole `affected_symbols` entry is that bare parameter), (c) the deterministic finding removes that exact same parameter, and (d) the LLM finding's `affected_symbols` are empty, that bare parameter, or overlap the deterministic symbol list after mapping `Class` to `Class.__init__`. On merge, the deterministic finding is kept, missing LLM evidence URLs are appended, and `merged_from` records the merged IDs. Findings are never merged across other categories (e.g., `deprecation` or `behavior_changed`), across different parameters, or between two LLM findings via this rule.
+
+### 7. Synthesize prompt bumped from `synthesize_v1` to `synthesize_v2` before first eval
+`app/agent/prompts/synthesize_v2.txt` was added (preserving `synthesize_v1.txt`) before the first formal evaluation run to prevent two observed failure modes: (1) hallucinating non-existent replacement symbols/parameters in `recommended_steps` (now constrained to symbols/parameters in findings, cited evidence, or provided public symbols/parameters, otherwise writing `"see the cited source"`), and (2) claiming that post-release regressions `"confirm"` breaking changes (now restricted to describing regressions by their recorded status). Prompt versions are recorded in `run_trace`, eval result JSON files, and the test-split ledger `config_hash`. Because the system prompt text changed, cached LLM responses for `synthesize_v1` are invalidated and `synthesize_v2` will trigger fresh synthesis calls.
+
+### 8. Limitation: bare parameter names in recommended steps
+Bare parameter names in `recommended_steps` (for example `ssl_context`) cannot be verified fully deterministically because the same token can legitimately appear in changelog prose or stdlib usage. Mitigation is the `synthesize_v2` prompt constraint combined with manual audit of recommended steps during evaluation.
