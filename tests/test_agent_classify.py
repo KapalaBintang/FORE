@@ -566,12 +566,19 @@ def test_conservative_dedup_merges_generic_llm_param_findings_and_blocks_negativ
 
     merged_proxies = next(f for f in deduped if f.deterministic and "`proxies`" in f.description)
     assert set(merged_proxies.merged_from) == {"NOT-001", "PRS-002"}
-    assert "https://github.com/encode/httpx/blob/0.28.0/CHANGELOG.md" in merged_proxies.evidence
-    assert "https://github.com/encode/httpx/pull/3301" in merged_proxies.evidence
+    assert merged_proxies.evidence == det_proxies.evidence
+    assert merged_proxies.evidence_ids == det_proxies.evidence_ids
+    assert (
+        "https://github.com/encode/httpx/blob/0.28.0/CHANGELOG.md"
+        in merged_proxies.supporting_evidence
+    )
+    assert "https://github.com/encode/httpx/pull/3301" in merged_proxies.supporting_evidence
 
     merged_app = next(f for f in deduped if f.deterministic and "`app`" in f.description)
     assert merged_app.merged_from == ["NOT-003"]
-    assert "https://github.com/encode/httpx/releases/tag/0.28.0" in merged_app.evidence
+    assert merged_app.evidence == det_app.evidence
+    assert merged_app.evidence_ids == det_app.evidence_ids
+    assert "https://github.com/encode/httpx/releases/tag/0.28.0" in merged_app.supporting_evidence
 
     # Negatives all survived untouched.
     assert any(f.category == "deprecation" and "`cert`" in f.description for f in deduped)
@@ -634,3 +641,74 @@ def test_deterministic_findings_never_merge_on_shared_evidence_only_on_structure
     assert params == {"app", "proxies", None}
     kinds = {f.change_kind for f in deduped}
     assert kinds == {"param_removed", "param_reordered"}
+
+
+def test_merged_llm_evidence_goes_to_capped_supporting_evidence_and_renders_also_cited() -> None:
+    """Merged LLM evidence stays out of deterministic evidence and renders capped as Also cited."""
+    from app.report.render import render_report_markdown
+    from app.report.schema import Coverage, UpgradeReport
+
+    det_proxies = Finding(
+        id="SIG-PROX",
+        category="signature_changed",
+        severity="high",
+        confidence="high",
+        deterministic=True,
+        change_kind="param_removed",
+        parameter_name="proxies",
+        recorded_symbols=["httpx.Client.__init__", "httpx.get"],
+        description=(
+            "Removed parameter `proxies` from 2 public symbols: "
+            "`httpx.Client.__init__`, `httpx.get`."
+        ),
+        affected_symbols=["httpx.Client.__init__", "httpx.get"],
+        evidence=[
+            "https://github.com/encode/httpx/blob/0.28.0/httpx/_client.py#L641",
+            "https://github.com/encode/httpx/blob/0.28.0/httpx/_api.py#L174",
+        ],
+        evidence_ids=["ev_sig_proxies"],
+    )
+    llm_extras = [
+        Finding(
+            id=f"LLM-{i}",
+            category="api_removed",
+            severity="high",
+            confidence="high",
+            deterministic=False,
+            description=f"Removed `proxies` argument (source {i}).",
+            affected_symbols=["proxies"],
+            evidence=[f"https://github.com/encode/httpx/pull/{3300 + i}"],
+            evidence_ids=[f"ev_pr_{3300 + i}"],
+        )
+        for i in range(8)
+    ]
+
+    deduped = deduplicate_findings([det_proxies, *llm_extras])
+    assert len(deduped) == 1
+    merged = deduped[0]
+
+    # Deterministic finding's own evidence and symbols must remain unchanged.
+    assert merged.evidence == det_proxies.evidence
+    assert merged.evidence_ids == det_proxies.evidence_ids
+    assert merged.affected_symbols == det_proxies.affected_symbols
+
+    # Merged LLM citations live in supporting_evidence / supporting_evidence_ids and are capped.
+    assert len(merged.supporting_evidence) == 5
+    assert len(merged.supporting_evidence_ids) == 5
+    assert merged.supporting_evidence[0] == "https://github.com/encode/httpx/pull/3300"
+    assert merged.supporting_evidence_ids[0] == "ev_pr_3300"
+
+    report = UpgradeReport(
+        package="httpx",
+        from_version="0.27.0",
+        to_version="0.28.0",
+        mode="agent",
+        verdict="high",
+        summary="Breaking changes.",
+        findings=deduped,
+        coverage=Coverage(sources_found=["changelog", "compare", "releases", "mapped_tags"]),
+    )
+    md = render_report_markdown(report)
+    assert "Also cited:" in md
+    assert "https://github.com/encode/httpx/pull/3300" in md
+    assert "https://github.com/encode/httpx/pull/3307" not in md

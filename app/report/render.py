@@ -1,6 +1,7 @@
 from app.report.schema import UpgradeReport
 
 _SEVERITY_RANK = {"high": 0, "medium": 1, "low": 2}
+_MAX_RENDERED_SUPPORTING_EVIDENCE = 5
 
 
 def render_report_markdown(report: UpgradeReport) -> str:
@@ -59,6 +60,11 @@ def render_report_markdown(report: UpgradeReport) -> str:
             if finding.evidence:
                 links = ", ".join(finding.evidence)
                 lines.append(f"  - Evidence: {links}")
+            if finding.supporting_evidence:
+                shown = finding.supporting_evidence[:_MAX_RENDERED_SUPPORTING_EVIDENCE]
+                extra = len(finding.supporting_evidence) - len(shown)
+                suffix = f" (+{extra} more)" if extra > 0 else ""
+                lines.append(f"  - Also cited: {', '.join(shown)}{suffix}")
             if finding.grounding == "symbol_not_found":
                 note = (
                     finding.grounding_note

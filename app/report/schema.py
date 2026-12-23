@@ -35,6 +35,8 @@ class Finding(BaseModel):
     affected_symbols: list[str] = Field(default_factory=list)
     evidence: list[str] = Field(default_factory=list)
     evidence_ids: list[str] = Field(default_factory=list)
+    supporting_evidence: list[str] = Field(default_factory=list)
+    supporting_evidence_ids: list[str] = Field(default_factory=list)
     confidence: Confidence = "medium"
     deterministic: bool = False
     change_kind: str | None = None

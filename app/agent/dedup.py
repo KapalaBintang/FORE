@@ -10,6 +10,7 @@ _BACKTICK_TOKEN_RE = re.compile(r"`([^`]+)`")
 _DET_REMOVED_PARAM_RE = re.compile(r"Removed parameter `([A-Za-z_][A-Za-z0-9_]*)`")
 _BARE_PARAM_RE = re.compile(r"^[a-z_][a-z0-9_]*$")
 _REMOVAL_MERGE_CATEGORIES: frozenset[str] = frozenset({"api_removed", "signature_changed"})
+MAX_SUPPORTING_EVIDENCE = 5
 
 
 def _extract_backtick_tokens(description: str) -> set[str]:
@@ -112,6 +113,27 @@ def _union_preserve(left: Sequence[str], right: Sequence[str]) -> list[str]:
     return out
 
 
+def _append_supporting(
+    existing: Sequence[str],
+    incoming: Sequence[str],
+    *,
+    exclude: Sequence[str] = (),
+    cap: int = MAX_SUPPORTING_EVIDENCE,
+) -> list[str]:
+    """Append supporting citations/IDs without mutating primary evidence, capped at cap."""
+    excluded = set(exclude)
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in (*existing, *incoming):
+        if not item or item in excluded or item in seen:
+            continue
+        seen.add(item)
+        out.append(item)
+        if len(out) >= cap:
+            break
+    return out
+
+
 def _union_symbols(left: Sequence[str], right: Sequence[str]) -> list[str]:
     out = list(left)
     seen = {normalize_symbol(s) for s in out if normalize_symbol(s)}
@@ -158,9 +180,15 @@ def deduplicate_findings(findings: Sequence[Finding]) -> list[Finding]:
                     incoming_ids = [finding.id, *finding.merged_from]
                     merged[det_match_idx] = existing.model_copy(
                         update={
-                            "evidence": _union_preserve(existing.evidence, finding.evidence),
-                            "evidence_ids": _union_preserve(
-                                existing.evidence_ids, finding.evidence_ids
+                            "supporting_evidence": _append_supporting(
+                                existing.supporting_evidence,
+                                (*finding.evidence, *finding.supporting_evidence),
+                                exclude=existing.evidence,
+                            ),
+                            "supporting_evidence_ids": _append_supporting(
+                                existing.supporting_evidence_ids,
+                                (*finding.evidence_ids, *finding.supporting_evidence_ids),
+                                exclude=existing.evidence_ids,
                             ),
                             "merged_from": _union_preserve(existing.merged_from, incoming_ids),
                         }
@@ -228,6 +256,36 @@ def deduplicate_findings(findings: Sequence[Finding]) -> list[Finding]:
             best_description = finding.description if incoming_higher else existing.description
 
         merged_ids = _union_preserve(existing.merged_from, [finding.id, *finding.merged_from])
+        if existing.deterministic:
+            # Never mutate a deterministic finding's own evidence, symbols, or description
+            # when merging an LLM finding or an identical deterministic duplicate.
+            incoming_sup_ev = (
+                (*finding.evidence, *finding.supporting_evidence)
+                if not finding.deterministic
+                else finding.supporting_evidence
+            )
+            incoming_sup_ids = (
+                (*finding.evidence_ids, *finding.supporting_evidence_ids)
+                if not finding.deterministic
+                else finding.supporting_evidence_ids
+            )
+            merged[match_idx] = existing.model_copy(
+                update={
+                    "supporting_evidence": _append_supporting(
+                        existing.supporting_evidence,
+                        incoming_sup_ev,
+                        exclude=existing.evidence,
+                    ),
+                    "supporting_evidence_ids": _append_supporting(
+                        existing.supporting_evidence_ids,
+                        incoming_sup_ids,
+                        exclude=existing.evidence_ids,
+                    ),
+                    "merged_from": merged_ids,
+                }
+            )
+            continue
+
         merged[match_idx] = existing.model_copy(
             update={
                 "severity": best_severity,
@@ -238,6 +296,16 @@ def deduplicate_findings(findings: Sequence[Finding]) -> list[Finding]:
                 ),
                 "evidence_ids": _union_preserve(existing.evidence_ids, finding.evidence_ids),
                 "evidence": _union_preserve(existing.evidence, finding.evidence),
+                "supporting_evidence": _append_supporting(
+                    existing.supporting_evidence,
+                    finding.supporting_evidence,
+                    exclude=(*existing.evidence, *finding.evidence),
+                ),
+                "supporting_evidence_ids": _append_supporting(
+                    existing.supporting_evidence_ids,
+                    finding.supporting_evidence_ids,
+                    exclude=(*existing.evidence_ids, *finding.evidence_ids),
+                ),
                 "deterministic": existing.deterministic or finding.deterministic,
                 "unsupported": existing.unsupported and finding.unsupported,
                 "merged_from": merged_ids,
