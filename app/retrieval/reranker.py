@@ -6,6 +6,7 @@ from typing import Any, Protocol
 
 from pydantic import BaseModel, Field
 
+from app.obs.tracing import get_current_tracer
 from app.retrieval.models import RetrievedChunk
 from app.retrieval.vector import Retriever
 
@@ -310,6 +311,32 @@ class RerankingRetriever:
             truncated_pairs=rerank_result.truncated_pairs,
         )
         self.last_timings = timings
+        get_current_tracer().record_reranking(
+            query=cleaned,
+            model_name=self._reranker.model_name,
+            before=[
+                {
+                    "rank": idx + 1,
+                    "chunk_id": item.chunk.chunk_id,
+                    "source_type": item.chunk.source_type,
+                    "url": item.chunk.url,
+                    "score": round(float(item.score), 6),
+                }
+                for idx, item in enumerate(capped_candidates)
+            ],
+            after=[
+                {
+                    "rank": idx + 1,
+                    "chunk_id": item.chunk.chunk_id,
+                    "source_type": item.chunk.source_type,
+                    "url": item.chunk.url,
+                    "score": round(float(item.score), 6),
+                }
+                for idx, item in enumerate(rerank_result.chunks)
+            ],
+            elapsed_ms=rerank_result.latency_ms,
+            truncated_pairs=rerank_result.truncated_pairs,
+        )
         return rerank_result.chunks, timings
 
     def retrieve(

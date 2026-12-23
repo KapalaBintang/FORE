@@ -1,3 +1,4 @@
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,6 +24,7 @@ from app.mcp_server.security import (
     validate_version,
 )
 from app.memory.store import MemoryStore, PostgresMemoryStore
+from app.obs.tracing import get_current_tracer
 from app.retrieval.embedder import Embedder, SentenceTransformerEmbedder
 from app.retrieval.hybrid import HybridRetriever
 from app.retrieval.indexer import load_case_from_snapshot
@@ -577,13 +579,34 @@ class EvidenceDataSource:
         window = f"{v_from}..{v_to}"
 
         retriever = self._get_retriever()
-        return retriever.retrieve(
+        t0 = time.perf_counter()
+        hits = retriever.retrieve(
             cleaned_query,
             top_k=top_k,
             package=pkg,
             version_window=window,
             source_types=source_types,
         )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        get_current_tracer().record_retrieval(
+            query=cleaned_query,
+            mode=self.retrieval_mode,
+            index_name=self.index_name,
+            package=pkg,
+            version_window=window,
+            chunks=[
+                {
+                    "rank": idx + 1,
+                    "chunk_id": hit.chunk.chunk_id,
+                    "source_type": hit.chunk.source_type,
+                    "url": hit.chunk.url,
+                    "score": round(float(hit.score), 6),
+                }
+                for idx, hit in enumerate(hits)
+            ],
+            elapsed_ms=elapsed_ms,
+        )
+        return hits
 
     async def get_upgrade_signals(
         self,

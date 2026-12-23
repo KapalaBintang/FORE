@@ -1,3 +1,4 @@
+import time
 from collections.abc import Awaitable, Callable
 from typing import Any, Literal
 
@@ -16,6 +17,7 @@ from app.agent.state import (
     ResolvedMeta,
     SourceOutcome,
 )
+from app.obs.tracing import get_current_tracer
 from app.report.schema import (
     Coverage,
     UpgradeReport,
@@ -26,16 +28,51 @@ NodeFn = Callable[[AgentState], Awaitable[dict[str, Any]]]
 CollectNodeFn = Callable[[CollectTaskInput], Awaitable[dict[str, Any]]]
 
 
+def _tool_result_item_count(data: dict[str, Any]) -> int | None:
+    for key in ("items", "files", "commits", "diff_chunks", "symbol_entries", "evidence"):
+        val = data.get(key)
+        if isinstance(val, list):
+            return len(val)
+    return None
+
+
 async def call_tool_with_retry(
     gateway: ToolGateway,
     tool_name: str,
     arguments: dict[str, Any],
 ) -> tuple[ToolResult, bool]:
-    """Call a tool via ToolGateway, retrying once on failure."""
+    """Call a tool via ToolGateway, retrying once on failure and recording tool spans."""
+    tracer = get_current_tracer()
+
+    t0 = time.perf_counter()
     first = await gateway.call(tool_name, arguments)
+    elapsed1_ms = (time.perf_counter() - t0) * 1000.0
+    tracer.record_tool_call(
+        tool_name=tool_name,
+        arguments=arguments,
+        ok=first.ok,
+        elapsed_ms=elapsed1_ms,
+        attempt=1,
+        item_count=_tool_result_item_count(first.data) if first.ok else None,
+        error_code=first.error.code if first.error else None,
+        error_message=first.error.message if first.error else None,
+    )
     if first.ok:
         return first, False
+
+    t1 = time.perf_counter()
     second = await gateway.call(tool_name, arguments)
+    elapsed2_ms = (time.perf_counter() - t1) * 1000.0
+    tracer.record_tool_call(
+        tool_name=tool_name,
+        arguments=arguments,
+        ok=second.ok,
+        elapsed_ms=elapsed2_ms,
+        attempt=2,
+        item_count=_tool_result_item_count(second.data) if second.ok else None,
+        error_code=second.error.code if second.error else None,
+        error_message=second.error.message if second.error else None,
+    )
     return second, True
 
 
@@ -203,6 +240,21 @@ def make_plan_node() -> NodeFn:
                 rationale="Inspect post-release issues for regressions.",
             ),
         ]
+        budgets = state.get("budgets")
+        get_current_tracer().record_planning(
+            package=state["package"],
+            from_version=state["from_version"],
+            to_version=state["to_version"],
+            tasks=[
+                {
+                    "source": t.source,
+                    "tool_name": t.tool_name,
+                    "rationale": t.rationale,
+                }
+                for t in tasks
+            ],
+            budgets=budgets.model_dump(mode="json") if budgets is not None else None,
+        )
         return {"plan": tasks, "steps_used": 1}
 
     return plan_node

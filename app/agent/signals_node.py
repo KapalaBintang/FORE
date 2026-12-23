@@ -4,6 +4,7 @@ from app.agent.evidence_store import EvidenceStore, StoredEvidence
 from app.agent.gateway import ToolGateway
 from app.agent.nodes import NodeFn, call_tool_with_retry
 from app.agent.state import AgentState, EvidenceRecord
+from app.obs.tracing import get_current_tracer
 from app.report.schema import Finding
 
 DEFAULT_SIGNALS_MAX_PAGES = 20
@@ -79,6 +80,15 @@ def make_signals_node(
                     }
                     if coverage is not None:
                         update["coverage"] = coverage
+                    get_current_tracer().record_signals(
+                        package=state["package"],
+                        version_window=f"{state['from_version']}..{state['to_version']}",
+                        findings=[],
+                        signals_seen=0,
+                        signals_total=0,
+                        capped=False,
+                        unavailable_reason=reason_text,
+                    )
                     return update
                 cap_hit = True
                 cap_reason = f"page {pages_fetched + 1} failed ({err_code})"
@@ -281,6 +291,25 @@ def make_signals_node(
         }
         if coverage is not None:
             out["coverage"] = coverage
+        get_current_tracer().record_signals(
+            package=state["package"],
+            version_window=f"{state['from_version']}..{state['to_version']}",
+            findings=[
+                {
+                    "id": f.id,
+                    "category": f.category,
+                    "severity": f.severity,
+                    "affected_symbols": list(f.affected_symbols),
+                    "change_kind": f.change_kind,
+                    "parameter_name": f.parameter_name,
+                }
+                for f in collected_findings
+            ],
+            signals_seen=seen_count,
+            signals_total=reported_total,
+            capped=cap_hit,
+            unavailable_reason=None,
+        )
         return out
 
     return signals_node

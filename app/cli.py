@@ -36,6 +36,7 @@ from app.llm.exceptions import LLMError
 from app.llm.openrouter import OpenRouterClient
 from app.mcp_server.data_source import DataSourceMode, EvidenceDataSource, RetrievalMode
 from app.mcp_server.server import MCPServerContext, create_mcp_server, run_stdio_server
+from app.obs.tracing import create_tracer_from_settings
 from app.report.render import render_report_markdown
 from app.report.schema import UpgradeReport
 from app.retrieval.chunker import FixedSizeChunker
@@ -506,6 +507,7 @@ def _execute_check(
             typer.echo(format_stream_line(event), err=True)
 
         async def _run_graph() -> UpgradeReport:
+            tracer = create_tracer_from_settings(settings)
             async with open_checkpointer(
                 mode=cp_mode,
                 database_url=settings.database_url if cp_mode == "postgres" else None,
@@ -521,6 +523,7 @@ def _execute_check(
                     checkpointer=saver,
                     thread_id=thread_id,
                     on_node_event=_on_event,
+                    tracer=tracer,
                 )
             report = final.get("report")
             if report is None:

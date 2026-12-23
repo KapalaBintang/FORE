@@ -41,6 +41,7 @@ from app.agent.synthesize import build_deterministic_report, make_synthesize_nod
 from app.agent.trace import NodeStreamEvent, build_run_trace, wrap_traced_node
 from app.agent.verify import make_verify_node
 from app.llm.base import LLMClient
+from app.obs.tracing import ReportTracer, get_current_tracer
 from app.report.schema import SignalsStatus, VerificationStatus, compute_finding_counts
 from app.signals.api_diff import ground_llm_findings, ground_recommended_steps
 
@@ -159,12 +160,18 @@ def make_finalize_node(clock_fn: ClockFn = time.monotonic) -> NodeFn:
 
         started_at = state.get("started_at", 0.0)
         total_elapsed_ms = max(0.0, (clock_fn() - started_at) * 1000.0) if started_at > 0.0 else 0.0
+        active_tracer = get_current_tracer()
         trace = build_run_trace(
             dict(state),
             stop_reason=stop_reason,
             total_elapsed_ms=total_elapsed_ms,
             thread_id=state.get("thread_id"),
             include_optional_llm_nodes=True,
+            steps_used=int(state.get("steps_used", 0) or 0) + 1,
+            tool_calls_total=active_tracer.stats.tool_calls_total,
+            tool_errors_total=active_tracer.stats.tool_errors_total,
+            hypothetical_cost_usd=active_tracer.stats.hypothetical_cost_usd_total,
+            langfuse_trace_id=active_tracer.trace_id,
         )
 
         verify_entry = next((e for e in trace.nodes if e.node == "verify"), None)
@@ -276,6 +283,22 @@ def make_finalize_node(clock_fn: ClockFn = time.monotonic) -> NodeFn:
                 "not_found": not_found,
                 "run_trace": trace.model_dump(mode="json"),
             }
+        )
+        active_tracer.finish_report(
+            verdict=report.verdict,
+            stop_reason=stop_reason,
+            findings_count=report.finding_counts.total,
+            deterministic_findings=report.finding_counts.deterministic,
+            llm_findings=report.finding_counts.llm,
+            total_requests=trace.total_requests,
+            total_tokens=trace.total_tokens,
+            total_elapsed_ms=trace.total_elapsed_ms,
+            metadata={
+                "verification": report.verification,
+                "signals_status": report.signals_status,
+                "skipped_optional_nodes": trace.skipped_optional_nodes,
+                "prompt_versions": trace.prompt_versions,
+            },
         )
 
         return {
@@ -424,10 +447,16 @@ def build_run_config(
     recursion_limit: int,
     checkpointer: BaseCheckpointSaver[Any] | None = None,
     thread_id: str | None = None,
+    callbacks: list[Any] | None = None,
+    metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     config: dict[str, Any] = {"recursion_limit": recursion_limit}
     if checkpointer is not None:
         config["configurable"] = {"thread_id": thread_id or make_thread_id("run", "0", "0")}
+    if callbacks:
+        config["callbacks"] = list(callbacks)
+    if metadata:
+        config["metadata"] = dict(metadata)
     return config
 
 
@@ -448,6 +477,7 @@ async def run_agent_graph(
     clock_fn: ClockFn = time.monotonic,
     temperature: float = 0.0,
     on_node_event: Callable[[NodeStreamEvent], None] | None = None,
+    tracer: ReportTracer | None = None,
 ) -> AgentState:
     resolved_budgets = budgets or AgentBudgets()
     limit = (
@@ -473,46 +503,64 @@ async def run_agent_graph(
         started_at=started_at,
         thread_id=resolved_tid,
     )
-    config = build_run_config(
-        recursion_limit=limit,
-        checkpointer=checkpointer,
+    active_tracer = tracer if tracer is not None else get_current_tracer()
+    mode_label = "agent+signals" if signals_enabled else "agent"
+
+    with active_tracer.report_trace(
+        package=package,
+        from_version=from_version,
+        to_version=to_version,
+        mode=mode_label,
         thread_id=resolved_tid,
-    )
-
-    if on_node_event is None:
-        result = await compiled.ainvoke(init, config=config)
-        return result  # type: ignore[return-value]
-
-    cumulative_reqs = 0
-    final_state: AgentState = init
-    async for mode, chunk in compiled.astream(
-        init,
-        config=config,
-        stream_mode=["updates", "values"],
+        metadata={
+            "max_llm_requests": resolved_budgets.max_llm_requests,
+            "max_tokens": resolved_budgets.max_tokens,
+            "max_wall_seconds": resolved_budgets.max_wall_seconds,
+            "signals_enabled": signals_enabled,
+        },
     ):
-        if mode == "values" and isinstance(chunk, dict):
-            final_state = chunk  # type: ignore[assignment]
-            cumulative_reqs = int(chunk.get("requests_used", cumulative_reqs) or 0)
-        elif mode == "updates" and isinstance(chunk, dict):
-            for node_name, delta in chunk.items():
-                if not isinstance(delta, dict):
-                    continue
-                delta_reqs = int(delta.get("requests_used", 0) or 0)
-                cumulative_reqs += delta_reqs
-                traces = delta.get("node_traces") or []
-                if traces:
-                    entry = traces[-1]
-                    label = entry.node
-                    status = entry.status
-                else:
-                    label = node_name
-                    status = "failed" if delta.get("failure_reason") else "ran"
-                event = NodeStreamEvent(
-                    node=label,
-                    status=status,
-                    requests_used=cumulative_reqs,
-                    elapsed_s=round(max(0.0, clock_fn() - started_at), 2),
-                )
-                on_node_event(event)
+        callbacks = active_tracer.get_langchain_callbacks()
+        config = build_run_config(
+            recursion_limit=limit,
+            checkpointer=checkpointer,
+            thread_id=resolved_tid,
+            callbacks=callbacks or None,
+        )
 
-    return final_state
+        if on_node_event is None:
+            result = await compiled.ainvoke(init, config=config)
+            return result  # type: ignore[return-value]
+
+        cumulative_reqs = 0
+        final_state: AgentState = init
+        async for mode, chunk in compiled.astream(
+            init,
+            config=config,
+            stream_mode=["updates", "values"],
+        ):
+            if mode == "values" and isinstance(chunk, dict):
+                final_state = chunk  # type: ignore[assignment]
+                cumulative_reqs = int(chunk.get("requests_used", cumulative_reqs) or 0)
+            elif mode == "updates" and isinstance(chunk, dict):
+                for node_name, delta in chunk.items():
+                    if not isinstance(delta, dict):
+                        continue
+                    delta_reqs = int(delta.get("requests_used", 0) or 0)
+                    cumulative_reqs += delta_reqs
+                    traces = delta.get("node_traces") or []
+                    if traces:
+                        entry = traces[-1]
+                        label = entry.node
+                        status = entry.status
+                    else:
+                        label = node_name
+                        status = "failed" if delta.get("failure_reason") else "ran"
+                    event = NodeStreamEvent(
+                        node=label,
+                        status=status,
+                        requests_used=cumulative_reqs,
+                        elapsed_s=round(max(0.0, clock_fn() - started_at), 2),
+                    )
+                    on_node_event(event)
+
+        return final_state

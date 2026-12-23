@@ -42,9 +42,14 @@ def format_stream_line(event: NodeStreamEvent) -> str:
 class AgentRunTrace(BaseModel):
     thread_id: str | None = None
     stop_reason: str
+    steps_used: int = Field(default=0, ge=0)
     total_requests: int = Field(default=0, ge=0)
     total_tokens: int = Field(default=0, ge=0)
     total_elapsed_ms: float = Field(default=0.0, ge=0.0)
+    tool_calls_total: int = Field(default=0, ge=0)
+    tool_errors_total: int = Field(default=0, ge=0)
+    hypothetical_cost_usd: float = Field(default=0.0, ge=0.0)
+    langfuse_trace_id: str | None = None
     requests_by_node: dict[str, int] = Field(default_factory=dict)
     nodes: list[NodeTraceEntry] = Field(default_factory=list)
     skipped_optional_nodes: list[str] = Field(default_factory=list)
@@ -152,6 +157,11 @@ def build_run_trace(
     total_elapsed_ms: float,
     thread_id: str | None = None,
     include_optional_llm_nodes: bool = True,
+    steps_used: int | None = None,
+    tool_calls_total: int = 0,
+    tool_errors_total: int = 0,
+    hypothetical_cost_usd: float = 0.0,
+    langfuse_trace_id: str | None = None,
 ) -> AgentRunTrace:
     """Assemble the final compact AgentRunTrace with explicit skipped optional nodes."""
     entries: list[NodeTraceEntry] = list(state.get("node_traces", []))
@@ -196,12 +206,23 @@ def build_run_trace(
         else {}
     )
 
+    resolved_steps = (
+        max(0, int(steps_used)) if steps_used is not None else int(state.get("steps_used", 0) or 0)
+    )
+    if resolved_steps == 0 and entries:
+        resolved_steps = sum(1 for e in entries if e.status != "skipped")
+
     return AgentRunTrace(
         thread_id=thread_id,
         stop_reason=stop_reason,
+        steps_used=resolved_steps,
         total_requests=int(state.get("requests_used", 0) or 0),
         total_tokens=int(state.get("tokens_used", 0) or 0),
         total_elapsed_ms=round(max(0.0, total_elapsed_ms), 2),
+        tool_calls_total=max(0, int(tool_calls_total)),
+        tool_errors_total=max(0, int(tool_errors_total)),
+        hypothetical_cost_usd=round(max(0.0, float(hypothetical_cost_usd)), 8),
+        langfuse_trace_id=langfuse_trace_id,
         requests_by_node=requests_by_node,
         nodes=entries,
         skipped_optional_nodes=skipped_optional,
