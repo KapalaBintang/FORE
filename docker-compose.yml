@@ -1,21 +1,29 @@
+# LOCAL DEVELOPMENT ONLY: internal container credentials below (Postgres, ClickHouse,
+# Redis, MinIO) are for local single-machine development only and are never exposed on
+# external network interfaces. All published host ports bind strictly to 127.0.0.1.
+# Langfuse application secrets MUST be supplied via .env (no hardcoded defaults).
 x-langfuse-env: &langfuse-env
+  # LOCAL DEVELOPMENT ONLY internal container database URL (langfuse-db is not published).
   DATABASE_URL: postgresql://langfuse:langfuse@langfuse-db:5432/langfuse
   NEXTAUTH_URL: http://localhost:3000
-  NEXTAUTH_SECRET: ${LANGFUSE_NEXTAUTH_SECRET:-local-dev-nextauth-secret-change-me}
-  SALT: ${LANGFUSE_SALT:-local-dev-salt-change-me}
-  ENCRYPTION_KEY: ${LANGFUSE_ENCRYPTION_KEY:-0000000000000000000000000000000000000000000000000000000000000000}
+  NEXTAUTH_SECRET: ${LANGFUSE_NEXTAUTH_SECRET}
+  SALT: ${LANGFUSE_SALT}
+  ENCRYPTION_KEY: ${LANGFUSE_ENCRYPTION_KEY}
   TELEMETRY_ENABLED: "false"
   LANGFUSE_ENABLE_EXPERIMENTAL_FEATURES: "false"
   CLICKHOUSE_MIGRATION_URL: clickhouse://langfuse-clickhouse:9000
   CLICKHOUSE_URL: http://langfuse-clickhouse:8123
+  # LOCAL DEVELOPMENT ONLY internal ClickHouse credentials (no host port published).
   CLICKHOUSE_USER: clickhouse
   CLICKHOUSE_PASSWORD: clickhouse
   CLICKHOUSE_CLUSTER_ENABLED: "false"
   REDIS_HOST: langfuse-redis
   REDIS_PORT: "6379"
+  # LOCAL DEVELOPMENT ONLY internal Redis password (no host port published).
   REDIS_AUTH: langfuseredis
   LANGFUSE_S3_EVENT_UPLOAD_BUCKET: langfuse
   LANGFUSE_S3_EVENT_UPLOAD_REGION: auto
+  # LOCAL DEVELOPMENT ONLY internal MinIO credentials (no host port published).
   LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID: minio
   LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY: miniosecret
   LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT: http://langfuse-minio:9000
@@ -23,6 +31,7 @@ x-langfuse-env: &langfuse-env
   LANGFUSE_S3_EVENT_UPLOAD_PREFIX: events/
   LANGFUSE_S3_MEDIA_UPLOAD_BUCKET: langfuse
   LANGFUSE_S3_MEDIA_UPLOAD_REGION: auto
+  # LOCAL DEVELOPMENT ONLY internal MinIO credentials (no host port published).
   LANGFUSE_S3_MEDIA_UPLOAD_ACCESS_KEY_ID: minio
   LANGFUSE_S3_MEDIA_UPLOAD_SECRET_ACCESS_KEY: miniosecret
   LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT: http://langfuse-minio:9000
@@ -33,11 +42,12 @@ services:
   db:
     image: pgvector/pgvector:pg16
     environment:
+      # LOCAL DEVELOPMENT ONLY database credentials (bound to 127.0.0.1 only).
       POSTGRES_USER: repo_analyst
       POSTGRES_PASSWORD: repo_analyst
       POSTGRES_DB: repo_analyst
     ports:
-      - "5433:5432"
+      - "127.0.0.1:5433:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -50,6 +60,7 @@ services:
     image: postgres:16-alpine
     profiles: ["obs"]
     environment:
+      # LOCAL DEVELOPMENT ONLY internal Langfuse Postgres credentials.
       POSTGRES_USER: langfuse
       POSTGRES_PASSWORD: langfuse
       POSTGRES_DB: langfuse
@@ -65,6 +76,7 @@ services:
     image: clickhouse/clickhouse-server:24.8-alpine
     profiles: ["obs"]
     environment:
+      # LOCAL DEVELOPMENT ONLY internal ClickHouse credentials.
       CLICKHOUSE_DB: default
       CLICKHOUSE_USER: clickhouse
       CLICKHOUSE_PASSWORD: clickhouse
@@ -80,6 +92,7 @@ services:
   langfuse-redis:
     image: redis:7-alpine
     profiles: ["obs"]
+    # LOCAL DEVELOPMENT ONLY internal Redis password.
     command: --requirepass langfuseredis
     volumes:
       - langfuse_redis_data:/data
@@ -95,6 +108,7 @@ services:
     entrypoint: sh
     command: -c "mkdir -p /data/langfuse && minio server --address ':9000' --console-address ':9001' /data"
     environment:
+      # LOCAL DEVELOPMENT ONLY internal MinIO credentials.
       MINIO_ROOT_USER: minio
       MINIO_ROOT_PASSWORD: miniosecret
     volumes:
@@ -133,7 +147,7 @@ services:
       langfuse-minio:
         condition: service_healthy
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     environment:
       <<: *langfuse-env
 

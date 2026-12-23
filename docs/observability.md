@@ -4,7 +4,14 @@ Upgrade Risk Analyst uses optional [Langfuse](https://langfuse.com/) tracing (`l
 
 ## 1. Starting Self-Hosted Langfuse
 
-Langfuse v3 and its dependencies (`langfuse-db`, `langfuse-clickhouse`, `langfuse-redis`, `langfuse-minio`, `langfuse-worker`, `langfuse-web`) are configured in `docker-compose.yml` under the `obs` profile so regular database-only workflows (`docker compose up -d db`) stay lightweight.
+Langfuse v3 and its dependencies (`langfuse-db`, `langfuse-clickhouse`, `langfuse-redis`, `langfuse-minio`, `langfuse-worker`, `langfuse-web`) are configured in `docker-compose.yml` under the `obs` profile so regular database-only workflows (`docker compose up -d db`) stay lightweight. All published host ports bind strictly to `127.0.0.1` (`127.0.0.1:3000:3000` for Langfuse UI, `127.0.0.1:5433:5432` for Postgres).
+
+Before starting `--profile obs`, set the required Langfuse container secrets in `.env` (never commit `.env`):
+
+```powershell
+# Generate 3 random hex secrets (LANGFUSE_ENCRYPTION_KEY must be 64 hex chars / 32 bytes)
+uv run python -c "import secrets; print('LANGFUSE_SALT=' + secrets.token_hex(32)); print('LANGFUSE_ENCRYPTION_KEY=' + secrets.token_hex(32)); print('LANGFUSE_NEXTAUTH_SECRET=' + secrets.token_hex(32))"
+```
 
 Start the app Postgres database and Langfuse together:
 
