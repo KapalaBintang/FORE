@@ -898,3 +898,103 @@ def test_deduplicate_findings_is_idempotent_across_synthetic_inputs() -> None:
     assert any(
         f.category == "behavior_changed" and "environment" in f.description for f in mixed_once
     )
+
+
+@pytest.mark.asyncio
+async def test_grouped_deterministic_consistency_guard_logs_marks_and_fails_report(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Consistency guard catches parameter or symbol mismatch on grouped deterministic findings."""
+    import logging
+
+    from app.agent.dedup import validate_grouped_deterministic_findings
+    from app.agent.graph import make_finalize_node
+    from app.agent.state import initial_agent_state
+    from app.report.render import render_report_markdown
+    from app.report.schema import Coverage, UpgradeReport
+
+    valid = Finding(
+        id="F-001",
+        category="signature_changed",
+        severity="high",
+        confidence="high",
+        deterministic=True,
+        change_kind="param_removed",
+        parameter_name="app",
+        recorded_symbols=["httpx.AsyncClient.__init__", "httpx.Client.__init__"],
+        description=(
+            "Removed parameter `app` from 2 public symbols: "
+            "`httpx.AsyncClient.__init__`, `httpx.Client.__init__`."
+        ),
+        affected_symbols=["httpx.AsyncClient.__init__", "httpx.Client.__init__"],
+        evidence=["https://github.com/encode/httpx/blob/0.28.0/httpx/_client.py#L641"],
+        evidence_ids=["ev_sig_app"],
+    )
+    checked_ok, violations_ok = validate_grouped_deterministic_findings([valid])
+    assert violations_ok == []
+    assert checked_ok[0].consistency_error is None
+
+    # Violation A: affected_symbols bloated beyond recorded_symbols (shape of the dedup bug).
+    corrupted_symbols = valid.model_copy(
+        update={
+            "id": "F-004",
+            "affected_symbols": [
+                "httpx.AsyncClient.__init__",
+                "httpx.Client.__init__",
+                "httpx.get",
+                "httpx.post",
+            ],
+        }
+    )
+    # Violation B: description names `proxies` while structured parameter_name says `app`.
+    corrupted_param = valid.model_copy(
+        update={
+            "id": "F-005",
+            "description": (
+                "Removed parameter `proxies` from 2 public symbols: "
+                "`httpx.AsyncClient.__init__`, `httpx.Client.__init__`."
+            ),
+        }
+    )
+
+    with caplog.at_level(logging.ERROR):
+        checked_bad, violations_bad = validate_grouped_deterministic_findings(
+            [corrupted_symbols, corrupted_param]
+        )
+
+    assert len(violations_bad) == 2
+    assert checked_bad[0].consistency_error is not None
+    assert "affected_symbols" in checked_bad[0].consistency_error
+    assert checked_bad[1].consistency_error is not None
+    assert "proxies" in checked_bad[1].consistency_error
+    assert any(rec.levelno >= logging.ERROR and "F-004" in rec.message for rec in caplog.records)
+    assert any(rec.levelno >= logging.ERROR and "F-005" in rec.message for rec in caplog.records)
+
+    # Finalize fails the report build (stop_reason='consistency_error', marks finding, logs error).
+    state = initial_agent_state("httpx", "0.27.0", "0.28.0")
+    cov = Coverage(sources_found=["mapped_tags", "releases", "changelog", "compare"])
+    state["coverage"] = cov
+    state["findings"] = [corrupted_symbols]
+    state["report"] = UpgradeReport(
+        package="httpx",
+        from_version="0.27.0",
+        to_version="0.28.0",
+        mode="agent",
+        verdict="high",
+        summary="Breaking changes.",
+        findings=[corrupted_symbols],
+        coverage=cov,
+    )
+    caplog.clear()
+    with caplog.at_level(logging.ERROR):
+        out = await make_finalize_node()(state)
+
+    assert out["stop_reason"] == "consistency_error"
+    final_report = out["report"]
+    assert final_report.run_trace["stop_reason"] == "consistency_error"
+    assert "consistency" in final_report.summary.lower()
+    assert final_report.findings[0].consistency_error is not None
+    assert any(item.startswith("consistency_error:") for item in final_report.not_found)
+    assert any(rec.levelno >= logging.ERROR for rec in caplog.records)
+    md = render_report_markdown(final_report)
+    assert "Consistency error:" in md

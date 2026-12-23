@@ -57,6 +57,8 @@ def render_report_markdown(report: UpgradeReport) -> str:
             if is_unsupported:
                 reason = finding.verification_note or "citation check failed"
                 lines.append(f'  - Verification (`verification="unsupported"`): {reason}')
+            if finding.consistency_error:
+                lines.append(f"  - Consistency error: {finding.consistency_error}")
             if finding.evidence:
                 links = ", ".join(finding.evidence)
                 lines.append(f"  - Evidence: {links}")

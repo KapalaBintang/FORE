@@ -1,13 +1,19 @@
+import logging
 import re
 from collections.abc import Sequence
 
 from app.report.schema import Confidence, Finding, Severity
+
+logger = logging.getLogger(__name__)
 
 _SEVERITY_RANK: dict[Severity, int] = {"high": 3, "medium": 2, "low": 1}
 _CONFIDENCE_RANK: dict[Confidence, int] = {"high": 3, "medium": 2, "low": 1}
 _WHITESPACE_RE = re.compile(r"\s+")
 _BACKTICK_TOKEN_RE = re.compile(r"`([^`]+)`")
 _DET_REMOVED_PARAM_RE = re.compile(r"Removed parameter `([A-Za-z_][A-Za-z0-9_]*)`")
+_GROUPED_REMOVED_DESC_RE = re.compile(
+    r"Removed parameter `([A-Za-z_][A-Za-z0-9_]*)` from (\d+) public symbols:\s*(.+?)\.$"
+)
 _BARE_PARAM_RE = re.compile(r"^[a-z_][a-z0-9_]*$")
 _REMOVAL_MERGE_CATEGORIES: frozenset[str] = frozenset({"api_removed", "signature_changed"})
 MAX_SUPPORTING_EVIDENCE = 5
@@ -340,3 +346,68 @@ def deduplicate_findings(findings: Sequence[Finding]) -> list[Finding]:
         finding.model_copy(update={"id": f"F-{idx:03d}"})
         for idx, finding in enumerate(current, start=1)
     ]
+
+
+def validate_grouped_deterministic_findings(
+    findings: Sequence[Finding],
+) -> tuple[list[Finding], list[str]]:
+    """Check grouped deterministic findings match their parameter and recorded symbols."""
+    checked: list[Finding] = []
+    violations: list[str] = []
+
+    for finding in findings:
+        desc_match = _GROUPED_REMOVED_DESC_RE.search(finding.description)
+        is_grouped = finding.deterministic and (
+            len(finding.recorded_symbols) > 1 or desc_match is not None
+        )
+        if not is_grouped:
+            checked.append(finding)
+            continue
+
+        reasons: list[str] = []
+        struct_param = (finding.parameter_name or "").strip().lower()
+        param_match = _DET_REMOVED_PARAM_RE.search(finding.description)
+        desc_param = param_match.group(1).strip().lower() if param_match is not None else None
+
+        if not struct_param:
+            reasons.append("missing structured parameter_name on grouped deterministic finding")
+        elif desc_param is None:
+            reasons.append(f"description does not name parameter {struct_param!r}")
+        elif desc_param != struct_param:
+            reasons.append(
+                f"description names parameter {desc_param!r} "
+                f"but structured parameter_name is {struct_param!r}"
+            )
+
+        actual_syms = [s.strip() for s in finding.affected_symbols if s.strip()]
+        if finding.recorded_symbols:
+            expected_syms = [s.strip() for s in finding.recorded_symbols if s.strip()]
+            if set(actual_syms) != set(expected_syms) or len(actual_syms) != len(expected_syms):
+                reasons.append(
+                    f"affected_symbols ({len(actual_syms)}) does not match "
+                    f"recorded_symbols ({len(expected_syms)}) for parameter "
+                    f"{struct_param or desc_param!r}"
+                )
+
+        if desc_match is not None:
+            desc_count = int(desc_match.group(2))
+            desc_syms = [t.strip() for t in _BACKTICK_TOKEN_RE.findall(desc_match.group(3)) if t]
+            if len(actual_syms) != desc_count or (desc_syms and set(actual_syms) != set(desc_syms)):
+                reasons.append(
+                    f"affected_symbols ({len(actual_syms)}) does not match "
+                    f"description symbol list ({desc_count} symbol(s))"
+                )
+
+        if reasons:
+            reason_text = "; ".join(reasons)
+            logger.error(
+                "Deterministic finding consistency violation on %s: %s",
+                finding.id,
+                reason_text,
+            )
+            violations.append(f"{finding.id}: {reason_text}")
+            checked.append(finding.model_copy(update={"consistency_error": reason_text}))
+        else:
+            checked.append(finding)
+
+    return checked, violations

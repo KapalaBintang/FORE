@@ -20,6 +20,7 @@ from app.agent.budgets import (
 )
 from app.agent.checkpointer import make_thread_id
 from app.agent.classify import make_assess_regressions_node, make_classify_node
+from app.agent.dedup import validate_grouped_deterministic_findings
 from app.agent.evidence_store import EvidenceStore
 from app.agent.followup import make_assess_node, make_followup_node
 from app.agent.gateway import ToolGateway
@@ -150,6 +151,12 @@ def make_finalize_node(clock_fn: ClockFn = time.monotonic) -> NodeFn:
             if state.get("failure_reason") and report.verdict == "low":
                 report = report.model_copy(update={"verdict": "unknown"})
 
+        checked_findings, consistency_violations = validate_grouped_deterministic_findings(
+            report.findings
+        )
+        if consistency_violations:
+            stop_reason = "consistency_error"
+
         started_at = state.get("started_at", 0.0)
         total_elapsed_ms = max(0.0, (clock_fn() - started_at) * 1000.0) if started_at > 0.0 else 0.0
         trace = build_run_trace(
@@ -162,6 +169,13 @@ def make_finalize_node(clock_fn: ClockFn = time.monotonic) -> NodeFn:
 
         verify_entry = next((e for e in trace.nodes if e.node == "verify"), None)
         summary = report.summary
+        if consistency_violations:
+            err_banner = (
+                "ERROR: Report build failed deterministic finding consistency check "
+                f"({len(consistency_violations)} violation(s))."
+            )
+            if "consistency check" not in summary.lower():
+                summary = f"{err_banner}\n{summary}".strip()
         if budget_reason is not None:
             if budget_reason not in summary:
                 summary = f"{summary} Stop reason: {budget_reason}.".strip()
@@ -213,7 +227,7 @@ def make_finalize_node(clock_fn: ClockFn = time.monotonic) -> NodeFn:
         uncaptured_syms = state.get("uncaptured_api_symbols", [])
 
         grounded_findings = ground_llm_findings(
-            report.findings,
+            checked_findings,
             package=state["package"],
             public_symbols=public_syms,
             symbol_params=public_params,
@@ -243,6 +257,11 @@ def make_finalize_node(clock_fn: ClockFn = time.monotonic) -> NodeFn:
             tagged_findings,
             key=lambda f: 1 if f.unsupported else 0,
         )
+        not_found = list(report.not_found)
+        for violation in consistency_violations:
+            entry = f"consistency_error:{violation}"
+            if entry not in not_found:
+                not_found.append(entry)
         report = report.model_copy(
             update={
                 "summary": summary,
@@ -254,6 +273,7 @@ def make_finalize_node(clock_fn: ClockFn = time.monotonic) -> NodeFn:
                 "finding_counts": compute_finding_counts(ordered_findings),
                 "recommended_steps": grounded_steps,
                 "step_grounding": step_grounding,
+                "not_found": not_found,
                 "run_trace": trace.model_dump(mode="json"),
             }
         )
