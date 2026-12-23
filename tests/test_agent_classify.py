@@ -410,3 +410,171 @@ def test_source_blob_only_llm_findings_move_to_large_file_changes() -> None:
     assert [f.id for f in kept] == ["SIG-API-001", "F-CL", "F-PR"]
     assert len(large_changes) == 1
     assert large_changes[0].file_path == "httpx/_client.py"
+
+
+def test_conservative_dedup_merges_generic_llm_param_findings_and_blocks_negatives() -> None:
+    det_proxies = Finding(
+        id="SIG-API-001",
+        category="signature_changed",
+        severity="high",
+        confidence="high",
+        deterministic=True,
+        description=(
+            "Removed parameter `proxies` from 2 public symbols: "
+            "`httpx.AsyncClient.__init__`, `httpx.Client.__init__`."
+        ),
+        affected_symbols=["httpx.AsyncClient.__init__", "httpx.Client.__init__"],
+        evidence=[
+            "https://github.com/encode/httpx/blob/0.28.0/httpx/_client.py#L10",
+            "https://github.com/encode/httpx/blob/0.28.0/httpx/_client.py#L20",
+        ],
+        evidence_ids=["ev_sig_proxies"],
+    )
+    det_app = Finding(
+        id="SIG-API-002",
+        category="signature_changed",
+        severity="high",
+        confidence="high",
+        deterministic=True,
+        description="Removed parameter `app` from `httpx.Client.__init__`.",
+        affected_symbols=["httpx.Client.__init__"],
+        evidence=["https://github.com/encode/httpx/blob/0.28.0/httpx/_client.py"],
+        evidence_ids=["ev_sig_app"],
+    )
+    det_cert = Finding(
+        id="SIG-API-003",
+        category="signature_changed",
+        severity="high",
+        confidence="high",
+        deterministic=True,
+        description="Removed parameter `cert` from `httpx.get`.",
+        affected_symbols=["httpx.get"],
+        evidence=["https://github.com/encode/httpx/blob/0.28.0/httpx/_api.py"],
+        evidence_ids=["ev_sig_cert"],
+    )
+
+    # Positive merges:
+    llm_proxies_bare = Finding(
+        id="NOT-001",
+        category="api_removed",
+        severity="high",
+        confidence="high",
+        deterministic=False,
+        description="The deprecated `proxies` argument was removed.",
+        affected_symbols=["proxies"],
+        evidence=["https://github.com/encode/httpx/blob/0.28.0/CHANGELOG.md"],
+        evidence_ids=["ev_cl"],
+    )
+    llm_proxies_class = Finding(
+        id="PRS-002",
+        category="signature_changed",
+        severity="high",
+        confidence="high",
+        deterministic=False,
+        description="Removed `proxies` kwarg from Client.",
+        affected_symbols=["httpx.Client"],
+        evidence=["https://github.com/encode/httpx/pull/3301"],
+        evidence_ids=["ev_pr_3301"],
+    )
+    llm_app_empty = Finding(
+        id="NOT-003",
+        category="signature_changed",
+        severity="high",
+        confidence="high",
+        deterministic=False,
+        description="Removed deprecated `app` shortcut argument.",
+        affected_symbols=[],
+        evidence=["https://github.com/encode/httpx/releases/tag/0.28.0"],
+        evidence_ids=["ev_rel"],
+    )
+
+    # Negative cases (must NOT merge):
+    llm_cert_deprecation = Finding(
+        id="NOT-DEP",
+        category="deprecation",
+        severity="medium",
+        confidence="high",
+        deterministic=False,
+        description="The `cert` argument is deprecated on Client.",
+        affected_symbols=["httpx.Client"],
+        evidence=["https://github.com/encode/httpx/blob/0.28.0/CHANGELOG.md"],
+        evidence_ids=["ev_cl"],
+    )
+    llm_proxy_env_behavior = Finding(
+        id="PRS-ENV",
+        category="behavior_changed",
+        severity="medium",
+        confidence="medium",
+        deterministic=False,
+        description="Proxy environment variables behavior changed for `proxies`.",
+        affected_symbols=[],
+        evidence=["https://github.com/encode/httpx/pull/3350"],
+        evidence_ids=["ev_pr_3350"],
+    )
+    llm_different_param = Finding(
+        id="NOT-DIFF",
+        category="signature_changed",
+        severity="medium",
+        confidence="medium",
+        deterministic=False,
+        description="Removed `mounts` parameter from Client.",
+        affected_symbols=["httpx.Client"],
+        evidence=["https://github.com/encode/httpx/pull/3399"],
+        evidence_ids=["ev_pr_3399"],
+    )
+    llm_pair_1 = Finding(
+        id="LLM-A",
+        category="signature_changed",
+        severity="medium",
+        confidence="medium",
+        deterministic=False,
+        description="Changed `timeout` handling in one place.",
+        affected_symbols=[],
+        evidence=["https://github.com/encode/httpx/pull/1001"],
+        evidence_ids=["ev_1001"],
+    )
+    llm_pair_2 = Finding(
+        id="LLM-B",
+        category="signature_changed",
+        severity="medium",
+        confidence="medium",
+        deterministic=False,
+        description="Changed `timeout` handling elsewhere.",
+        affected_symbols=[],
+        evidence=["https://github.com/encode/httpx/pull/1002"],
+        evidence_ids=["ev_1002"],
+    )
+
+    deduped = deduplicate_findings(
+        [
+            det_proxies,
+            det_app,
+            det_cert,
+            llm_proxies_bare,
+            llm_proxies_class,
+            llm_app_empty,
+            llm_cert_deprecation,
+            llm_proxy_env_behavior,
+            llm_different_param,
+            llm_pair_1,
+            llm_pair_2,
+        ]
+    )
+
+    # 3 deterministic (with 3 LLM merged in) + 5 unmerged negatives = 8 findings total.
+    assert len(deduped) == 8
+
+    merged_proxies = next(f for f in deduped if f.deterministic and "`proxies`" in f.description)
+    assert set(merged_proxies.merged_from) == {"NOT-001", "PRS-002"}
+    assert "https://github.com/encode/httpx/blob/0.28.0/CHANGELOG.md" in merged_proxies.evidence
+    assert "https://github.com/encode/httpx/pull/3301" in merged_proxies.evidence
+
+    merged_app = next(f for f in deduped if f.deterministic and "`app`" in f.description)
+    assert merged_app.merged_from == ["NOT-003"]
+    assert "https://github.com/encode/httpx/releases/tag/0.28.0" in merged_app.evidence
+
+    # Negatives all survived untouched.
+    assert any(f.category == "deprecation" and "`cert`" in f.description for f in deduped)
+    assert any(f.category == "behavior_changed" and "environment" in f.description for f in deduped)
+    assert any("`mounts`" in f.description for f in deduped)
+    assert sum("`timeout`" in f.description for f in deduped) == 2

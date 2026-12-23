@@ -42,6 +42,7 @@ class Finding(BaseModel):
     verification_note: str | None = None
     grounding: GroundingStatus | None = None
     grounding_note: str | None = None
+    merged_from: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _sync_verification_flag(self) -> "Finding":

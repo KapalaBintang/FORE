@@ -7,6 +7,9 @@ _SEVERITY_RANK: dict[Severity, int] = {"high": 3, "medium": 2, "low": 1}
 _CONFIDENCE_RANK: dict[Confidence, int] = {"high": 3, "medium": 2, "low": 1}
 _WHITESPACE_RE = re.compile(r"\s+")
 _BACKTICK_TOKEN_RE = re.compile(r"`([^`]+)`")
+_DET_REMOVED_PARAM_RE = re.compile(r"Removed parameter `([A-Za-z_][A-Za-z0-9_]*)`")
+_BARE_PARAM_RE = re.compile(r"^[a-z_][a-z0-9_]*$")
+_REMOVAL_MERGE_CATEGORIES: frozenset[str] = frozenset({"api_removed", "signature_changed"})
 
 
 def _extract_backtick_tokens(description: str) -> set[str]:
@@ -15,6 +18,55 @@ def _extract_backtick_tokens(description: str) -> set[str]:
         for m in _BACKTICK_TOKEN_RE.finditer(description)
         if m.group(1).strip()
     }
+
+
+def _extract_det_removed_param(finding: Finding) -> str | None:
+    if not finding.deterministic:
+        return None
+    match = _DET_REMOVED_PARAM_RE.search(finding.description)
+    return match.group(1).lower() if match is not None else None
+
+
+def _extract_single_param(finding: Finding) -> str | None:
+    """Return the single bare parameter name referenced in backticks or as sole bare symbol."""
+    raw_tokens = [
+        m.group(1).strip()
+        for m in _BACKTICK_TOKEN_RE.finditer(finding.description)
+        if m.group(1).strip()
+    ]
+    param_tokens = list(dict.fromkeys(t.lower() for t in raw_tokens if _BARE_PARAM_RE.match(t)))
+    if len(param_tokens) == 1:
+        return param_tokens[0]
+    if len(finding.affected_symbols) == 1:
+        only_sym = normalize_symbol(finding.affected_symbols[0])
+        if _BARE_PARAM_RE.match(only_sym):
+            return only_sym
+    return None
+
+
+def _llm_symbols_match_det_param_finding(
+    llm_symbols: Sequence[str],
+    det_symbols: Sequence[str],
+    param_name: str,
+) -> bool:
+    llm_norms = [norm for s in llm_symbols if (norm := normalize_symbol(s))]
+    if not llm_norms:
+        return True
+    if llm_norms == [param_name]:
+        return True
+
+    det_norms = {norm for s in det_symbols if (norm := normalize_symbol(s))}
+    if not det_norms:
+        return False
+
+    for sym in llm_norms:
+        if sym in det_norms or f"{sym}.__init__" in det_norms:
+            return True
+        if "." not in sym and any(
+            d.endswith(f".{sym}") or d.endswith(f".{sym}.__init__") for d in det_norms
+        ):
+            return True
+    return False
 
 
 def normalize_symbol(symbol: str) -> str:
@@ -48,16 +100,52 @@ def _union_symbols(left: Sequence[str], right: Sequence[str]) -> list[str]:
 
 
 def deduplicate_findings(findings: Sequence[Finding]) -> list[Finding]:
-    """Deterministically merge findings sharing category and overlapping affected_symbols."""
+    """Deterministically merge duplicate findings, including conservative LLM->det param merges."""
+    # Process deterministic findings first so LLM findings always see all deterministic targets.
+    ordered_input = [f for f in findings if f.deterministic] + [
+        f for f in findings if not f.deterministic
+    ]
+
     merged: list[Finding] = []
     merged_sym_sets: list[set[str]] = []
 
-    for finding in findings:
+    for finding in ordered_input:
         sym_set = {norm for sym in finding.affected_symbols if (norm := normalize_symbol(sym))}
         desc_key = _normalize_desc(finding.description)
 
+        # Conservative rule: merge generic LLM api_removed/signature_changed param findings into
+        # a matching deterministic param-removal finding (never across other categories or LLM-LLM).
+        if not finding.deterministic and finding.category in _REMOVAL_MERGE_CATEGORIES:
+            llm_param = _extract_single_param(finding)
+            if llm_param is not None:
+                det_match_idx: int | None = None
+                for idx, existing in enumerate(merged):
+                    if not existing.deterministic:
+                        continue
+                    if _extract_det_removed_param(existing) != llm_param:
+                        continue
+                    if _llm_symbols_match_det_param_finding(
+                        finding.affected_symbols, existing.affected_symbols, llm_param
+                    ):
+                        det_match_idx = idx
+                        break
+                if det_match_idx is not None:
+                    existing = merged[det_match_idx]
+                    incoming_ids = [finding.id, *finding.merged_from]
+                    merged[det_match_idx] = existing.model_copy(
+                        update={
+                            "evidence": _union_preserve(existing.evidence, finding.evidence),
+                            "evidence_ids": _union_preserve(
+                                existing.evidence_ids, finding.evidence_ids
+                            ),
+                            "merged_from": _union_preserve(existing.merged_from, incoming_ids),
+                        }
+                    )
+                    continue
+
         match_idx: int | None = None
         incoming_tokens = _extract_backtick_tokens(finding.description)
+        incoming_param = _extract_single_param(finding)
         best_token_overlap = -1
         for idx, existing in enumerate(merged):
             if existing.category != finding.category:
@@ -71,6 +159,11 @@ def deduplicate_findings(findings: Sequence[Finding]) -> list[Finding]:
                 if shared_ev or same_desc:
                     match_idx = idx
                     break
+                continue
+
+            # Never merge two findings that explicitly name different single parameters.
+            existing_param = _extract_det_removed_param(existing) or _extract_single_param(existing)
+            if incoming_param and existing_param and incoming_param != existing_param:
                 continue
 
             if sym_set and existing_syms and (sym_set & existing_syms):
@@ -112,6 +205,7 @@ def deduplicate_findings(findings: Sequence[Finding]) -> list[Finding]:
         else:
             best_description = finding.description if incoming_higher else existing.description
 
+        merged_ids = _union_preserve(existing.merged_from, [finding.id, *finding.merged_from])
         merged[match_idx] = existing.model_copy(
             update={
                 "severity": best_severity,
@@ -124,6 +218,7 @@ def deduplicate_findings(findings: Sequence[Finding]) -> list[Finding]:
                 "evidence": _union_preserve(existing.evidence, finding.evidence),
                 "deterministic": existing.deterministic or finding.deterministic,
                 "unsupported": existing.unsupported and finding.unsupported,
+                "merged_from": merged_ids,
             }
         )
         merged_sym_sets[match_idx] = merged_sym_sets[match_idx] | sym_set
