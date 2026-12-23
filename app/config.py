@@ -54,6 +54,7 @@ class Settings(BaseSettings):
         ]
     )
     langfuse_enabled: bool = False
+    langfuse_capture_content: bool = False
     langfuse_host: str | None = None
     langfuse_public_key: str | None = None
     langfuse_secret_key: SecretStr | None = None

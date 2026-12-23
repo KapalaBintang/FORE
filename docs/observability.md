@@ -28,10 +28,17 @@ Once `langfuse-web` is ready:
 
 ```env
 LANGFUSE_ENABLED=true
+LANGFUSE_CAPTURE_CONTENT=false
 LANGFUSE_HOST=http://localhost:3000
 LANGFUSE_PUBLIC_KEY=pk-lf-...
 LANGFUSE_SECRET_KEY=sk-lf-...
 ```
+
+Content capture policy:
+
+- `LANGFUSE_CAPTURE_CONTENT` defaults to `false`. When `false`, spans and generations record only counts, token numbers, model, `cache_hit`, status, timings, and `prompt_version` — never prompt text, response text, queries, or evidence snippets.
+- Set `LANGFUSE_CAPTURE_CONTENT=true` only for local self-hosted debugging when you want to inspect prompts and outputs (all text still passes through secret redaction).
+- **Hosted public service requirement:** a hosted public service **must** keep `LANGFUSE_CAPTURE_CONTENT=false` so user-submitted request content or third-party text is never stored in telemetry.
 
 Optional overrides:
 

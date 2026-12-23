@@ -302,10 +302,10 @@ async def test_agent_graph_emits_one_trace_and_step_spans_plus_callbacks() -> No
     assert pr_spans[0].output["ok"] is False
     assert pr_spans[1].output["ok"] is True
 
-    # Signals span carries deterministic finding details.
+    # Signals span carries deterministic finding counts (and details when capture_content=True).
     sig_span = next(r for r in backend.records if r.name == "signals")
     assert sig_span.output["signals_seen"] == 1
-    assert sig_span.output["findings"][0]["id"] == "SIG-API-001"
+    assert sig_span.output["finding_count"] == 1
 
     # LangChain/LangGraph CallbackHandler received graph execution events.
     assert len(callback.chain_starts) > 0

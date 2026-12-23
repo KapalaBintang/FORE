@@ -140,7 +140,7 @@ def test_byok_sentinel_never_appears_in_trace_spans_or_generations() -> None:
     )
 
     backend = InMemoryTraceBackend()
-    tracer = ReportTracer(backend=backend)
+    tracer = ReportTracer(backend=backend, capture_content=True)
     with tracer.report_trace(
         package="httpx",
         from_version="0.27.0",

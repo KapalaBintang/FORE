@@ -10,6 +10,34 @@ from urllib.parse import urlsplit
 from app.config import Settings
 
 REDACTED = "[REDACTED]"
+CONTENT_OMITTED = "[CONTENT_OMITTED]"
+
+_CONTENT_KEYS: frozenset[str] = frozenset(
+    {
+        "messages",
+        "content",
+        "text",
+        "output_text",
+        "prompt",
+        "body",
+        "snippet",
+        "excerpt",
+        "full_text",
+        "description",
+        "summary",
+        "recommended_steps",
+        "evidence",
+        "findings",
+        "report",
+        "rationale",
+        "query",
+        "error_message",
+        "unavailable_reason",
+        "diff_chunk",
+        "patch",
+        "file_contents",
+    }
+)
 
 _TOKEN_COUNT_KEYS: frozenset[str] = frozenset(
     {
@@ -176,11 +204,42 @@ def redact_payload(value: Any, *, secrets: Sequence[str] = (), _depth: int = 0) 
     return redact_text(str(value), secrets=secrets)
 
 
-def make_langfuse_mask_fn(secrets: Sequence[str] = ()) -> Callable[..., Any]:
-    """Build a Langfuse SDK v5 MaskFunction that redacts every span/generation field."""
+def _strip_content_fields(value: Any, *, _depth: int = 0) -> Any:
+    if _depth > 20:
+        return CONTENT_OMITTED
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        return value
+    if isinstance(value, Mapping):
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            key_str = str(k)
+            if key_str.strip().lower() in _CONTENT_KEYS:
+                if isinstance(v, (list, tuple, set)):
+                    out[key_str] = {"omitted": True, "count": len(v)}
+                else:
+                    out[key_str] = CONTENT_OMITTED
+            else:
+                out[key_str] = _strip_content_fields(v, _depth=_depth + 1)
+        return out
+    if isinstance(value, list):
+        return [_strip_content_fields(item, _depth=_depth + 1) for item in value]
+    if isinstance(value, tuple):
+        return [_strip_content_fields(item, _depth=_depth + 1) for item in value]
+    return CONTENT_OMITTED
+
+
+def make_langfuse_mask_fn(
+    secrets: Sequence[str] = (),
+    *,
+    capture_content: bool = False,
+) -> Callable[..., Any]:
+    """Build a Langfuse SDK v5 MaskFunction that redacts secrets and omits content by default."""
     frozen_secrets = tuple(s for s in secrets if s and len(s) >= 4)
 
     def _mask(*, data: Any, **kwargs: Any) -> Any:
-        return redact_payload(data, secrets=frozen_secrets)
+        prepared = data if capture_content else _strip_content_fields(data)
+        return redact_payload(prepared, secrets=frozen_secrets)
 
     return _mask

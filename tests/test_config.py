@@ -55,6 +55,7 @@ def test_defaults_without_env_file(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "3.14" in settings.python_versions
     assert "3.15" in settings.python_versions
     assert settings.langfuse_enabled is False
+    assert settings.langfuse_capture_content is False
     assert settings.langfuse_host is None
     assert settings.langfuse_public_key is None
     assert settings.langfuse_secret_key is None

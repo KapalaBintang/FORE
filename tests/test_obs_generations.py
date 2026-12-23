@@ -115,7 +115,7 @@ def test_openrouter_records_tokens_requests_retry_and_cache_hit_generations() ->
 
     backend = InMemoryTraceBackend()
     price_table = {"default": ModelPrice(input_per_1m=1.0, output_per_1m=2.0)}
-    tracer = ReportTracer(backend=backend, price_table=price_table)
+    tracer = ReportTracer(backend=backend, price_table=price_table, capture_content=True)
 
     with tracer.report_trace(package="httpx", from_version="0.27.0", to_version="0.28.0"):
         with tracer.generation_scope(
@@ -168,7 +168,7 @@ async def test_agent_graph_records_final_prompt_response_and_hypothetical_cost_i
 ):
     backend = InMemoryTraceBackend()
     price_table = {"default": ModelPrice(input_per_1m=1.0, output_per_1m=2.0)}
-    tracer = ReportTracer(backend=backend, price_table=price_table)
+    tracer = ReportTracer(backend=backend, price_table=price_table, capture_content=True)
 
     final = await run_agent_graph(
         _FakeGateway(),

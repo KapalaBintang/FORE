@@ -28,6 +28,7 @@ ObservationType = Literal["span", "agent", "tool", "retriever", "generation", "c
 
 class TracingConfig(BaseModel):
     enabled: bool = False
+    capture_content: bool = False
     host: str | None = None
     public_key: str | None = None
     secret_key: str | None = None
@@ -371,8 +372,10 @@ class ReportTracer:
         sanitize_fn: Callable[[Any], Any] | None = None,
         price_table: Mapping[str, ModelPrice] | None = None,
         secrets: Sequence[str] = (),
+        capture_content: bool = False,
     ) -> None:
         self._backend = backend
+        self._capture_content = bool(capture_content)
         self._secrets: tuple[str, ...] = tuple(s for s in secrets if s and len(s) >= 4)
         self._sanitize = sanitize_fn or (lambda value: redact_payload(value, secrets=self._secrets))
         self._price_table: dict[str, ModelPrice] = (
@@ -384,6 +387,10 @@ class ReportTracer:
         self._active_root_span_id: str | None = None
         self._update_root_fn: Callable[[Any, Mapping[str, Any] | None], None] | None = None
         self._langchain_callbacks: list[Any] = []
+
+    @property
+    def capture_content(self) -> bool:
+        return self._capture_content
 
     @property
     def price_table(self) -> dict[str, ModelPrice]:
@@ -555,6 +562,17 @@ class ReportTracer:
     ) -> None:
         if self._backend is None:
             return
+        if self._capture_content:
+            output_payload: dict[str, Any] = {
+                "planned_tasks": list(tasks),
+                "task_count": len(tasks),
+            }
+        else:
+            output_payload = {
+                "task_count": len(tasks),
+                "sources": [t.get("source") for t in tasks],
+                "tools": [t.get("tool_name") for t in tasks],
+            }
         self._backend.record_observation(
             name="planning",
             as_type="span",
@@ -566,7 +584,7 @@ class ReportTracer:
                     "budgets": dict(budgets or {}),
                 }
             ),
-            output_data=self._clean({"planned_tasks": list(tasks), "task_count": len(tasks)}),
+            output_data=self._clean(output_payload),
         )
 
     def record_tool_call(
@@ -595,15 +613,27 @@ class ReportTracer:
             output["item_count"] = item_count
         if error_code is not None:
             output["error_code"] = error_code
-        if error_message is not None:
-            output["error_message"] = error_message
+
+        if self._capture_content:
+            input_payload: dict[str, Any] = dict(arguments)
+            if error_message is not None:
+                output["error_message"] = error_message
+            status_msg = self._clean(error_message) if error_message else None
+        else:
+            safe_keys = ("package", "from_version", "to_version", "view", "limit")
+            input_payload = {k: arguments[k] for k in safe_keys if k in arguments}
+            input_payload["arg_count"] = len(arguments)
+            input_payload["has_query"] = bool(arguments.get("query"))
+            input_payload["has_cursor"] = bool(arguments.get("cursor"))
+            status_msg = error_code if not ok else None
+
         self._backend.record_observation(
             name=f"tool:{tool_name}",
             as_type="tool",
-            input_data=self._clean(dict(arguments)),
+            input_data=self._clean(input_payload),
             output_data=self._clean(output),
             level="ERROR" if not ok else "DEFAULT",
-            status_message=self._clean(error_message) if error_message else None,
+            status_message=status_msg,
         )
 
     def record_retrieval(
@@ -619,22 +649,40 @@ class ReportTracer:
     ) -> None:
         if self._backend is None:
             return
+        if self._capture_content:
+            in_payload: dict[str, Any] = {
+                "query": query,
+                "mode": mode,
+                "index_name": index_name,
+                "package": package,
+                "version_window": version_window,
+            }
+            chunk_rows = list(chunks)
+        else:
+            in_payload = {
+                "query_chars": len(query),
+                "mode": mode,
+                "index_name": index_name,
+                "package": package,
+                "version_window": version_window,
+            }
+            chunk_rows = [
+                {
+                    "rank": c.get("rank"),
+                    "chunk_id": c.get("chunk_id"),
+                    "source_type": c.get("source_type"),
+                    "score": c.get("score"),
+                }
+                for c in chunks
+            ]
         self._backend.record_observation(
             name="retrieval",
             as_type="retriever",
-            input_data=self._clean(
-                {
-                    "query": query,
-                    "mode": mode,
-                    "index_name": index_name,
-                    "package": package,
-                    "version_window": version_window,
-                }
-            ),
+            input_data=self._clean(in_payload),
             output_data=self._clean(
                 {
                     "chunk_count": len(chunks),
-                    "chunks": list(chunks),
+                    "chunks": chunk_rows,
                     "elapsed_ms": round(max(0.0, elapsed_ms), 2),
                 }
             ),
@@ -652,21 +700,48 @@ class ReportTracer:
     ) -> None:
         if self._backend is None:
             return
+        if self._capture_content:
+            before_rows = list(before)
+            after_rows = list(after)
+            in_payload: dict[str, Any] = {
+                "query": query,
+                "model_name": model_name,
+                "candidate_count": len(before),
+                "before_order": before_rows,
+            }
+        else:
+            before_rows = [
+                {
+                    "rank": c.get("rank"),
+                    "chunk_id": c.get("chunk_id"),
+                    "source_type": c.get("source_type"),
+                    "score": c.get("score"),
+                }
+                for c in before
+            ]
+            after_rows = [
+                {
+                    "rank": c.get("rank"),
+                    "chunk_id": c.get("chunk_id"),
+                    "source_type": c.get("source_type"),
+                    "score": c.get("score"),
+                }
+                for c in after
+            ]
+            in_payload = {
+                "query_chars": len(query),
+                "model_name": model_name,
+                "candidate_count": len(before),
+                "before_order": before_rows,
+            }
         self._backend.record_observation(
             name="reranking",
             as_type="retriever",
-            input_data=self._clean(
-                {
-                    "query": query,
-                    "model_name": model_name,
-                    "candidate_count": len(before),
-                    "before_order": list(before),
-                }
-            ),
+            input_data=self._clean(in_payload),
             output_data=self._clean(
                 {
                     "returned_count": len(after),
-                    "after_order": list(after),
+                    "after_order": after_rows,
                     "elapsed_ms": round(max(0.0, elapsed_ms), 2),
                     "truncated_pairs": truncated_pairs,
                 }
@@ -686,6 +761,24 @@ class ReportTracer:
     ) -> None:
         if self._backend is None:
             return
+        if self._capture_content:
+            out_payload: dict[str, Any] = {
+                "signals_seen": signals_seen,
+                "signals_total": signals_total,
+                "capped": capped,
+                "unavailable_reason": unavailable_reason,
+                "findings": list(findings),
+            }
+            status_msg = self._clean(unavailable_reason) if unavailable_reason else None
+        else:
+            out_payload = {
+                "signals_seen": signals_seen,
+                "signals_total": signals_total,
+                "capped": capped,
+                "finding_count": len(findings),
+                "status": "unavailable" if unavailable_reason else "ok",
+            }
+            status_msg = "signals_unavailable" if unavailable_reason else None
         self._backend.record_observation(
             name="signals",
             as_type="span",
@@ -695,17 +788,9 @@ class ReportTracer:
                     "version_window": version_window,
                 }
             ),
-            output_data=self._clean(
-                {
-                    "signals_seen": signals_seen,
-                    "signals_total": signals_total,
-                    "capped": capped,
-                    "unavailable_reason": unavailable_reason,
-                    "findings": list(findings),
-                }
-            ),
+            output_data=self._clean(out_payload),
             level="WARNING" if unavailable_reason else "DEFAULT",
-            status_message=self._clean(unavailable_reason) if unavailable_reason else None,
+            status_message=status_msg,
         )
 
     def record_generation(
@@ -768,14 +853,27 @@ class ReportTracer:
             "price_table_key": estimate.matched_price_key,
             "input_per_1m_usd": estimate.input_per_1m_usd,
             "output_per_1m_usd": estimate.output_per_1m_usd,
+            "content_captured": self._capture_content,
             **merged_meta,
         }
+        if self._capture_content:
+            gen_input: Any = self._clean(list(messages))
+            gen_output: Any = self._clean(output_text)
+        else:
+            gen_input = {
+                "message_count": len(messages),
+                "content_captured": False,
+            }
+            gen_output = {
+                "output_chars": len(output_text),
+                "content_captured": False,
+            }
         self._backend.record_observation(
             name=resolved_name,
             as_type="generation",
             model=model,
-            input_data=self._clean(list(messages)),
-            output_data=self._clean(output_text),
+            input_data=gen_input,
+            output_data=gen_output,
             usage_details={
                 "input": max(0, prompt_tokens),
                 "output": max(0, completion_tokens),
@@ -792,8 +890,17 @@ class ReportTracer:
 class NullReportTracer(ReportTracer):
     """Disabled tracer: tracks lightweight local RunStats with zero Langfuse calls or network."""
 
-    def __init__(self, *, price_table: Mapping[str, ModelPrice] | None = None) -> None:
-        super().__init__(backend=None, price_table=price_table)
+    def __init__(
+        self,
+        *,
+        price_table: Mapping[str, ModelPrice] | None = None,
+        capture_content: bool = False,
+    ) -> None:
+        super().__init__(
+            backend=None,
+            price_table=price_table,
+            capture_content=capture_content,
+        )
 
 
 _ACTIVE_TRACER: contextvars.ContextVar[ReportTracer | None] = contextvars.ContextVar(
@@ -842,6 +949,7 @@ def create_tracer_from_settings(
     all_secrets = [*collect_settings_secrets(settings), *extra_secrets]
     config = TracingConfig(
         enabled=settings.langfuse_enabled,
+        capture_content=settings.langfuse_capture_content,
         host=settings.langfuse_host,
         public_key=settings.langfuse_public_key,
         secret_key=secret_key,
@@ -853,11 +961,28 @@ def create_tracer_from_settings(
                 "LANGFUSE_ENABLED=true but LANGFUSE_HOST, LANGFUSE_PUBLIC_KEY, or "
                 "LANGFUSE_SECRET_KEY is missing; running with tracing disabled."
             )
-        return NullReportTracer(price_table=price_table)
+        return NullReportTracer(
+            price_table=price_table,
+            capture_content=config.capture_content,
+        )
 
     try:
-        backend = LangfuseTraceBackend(config, mask_fn=make_langfuse_mask_fn(all_secrets))
+        backend = LangfuseTraceBackend(
+            config,
+            mask_fn=make_langfuse_mask_fn(
+                all_secrets,
+                capture_content=config.capture_content,
+            ),
+        )
     except Exception as exc:
         logger.warning("Failed to initialize Langfuse client (%s); tracing disabled.", exc)
-        return NullReportTracer(price_table=price_table)
-    return ReportTracer(backend=backend, price_table=price_table, secrets=all_secrets)
+        return NullReportTracer(
+            price_table=price_table,
+            capture_content=config.capture_content,
+        )
+    return ReportTracer(
+        backend=backend,
+        price_table=price_table,
+        secrets=all_secrets,
+        capture_content=config.capture_content,
+    )
