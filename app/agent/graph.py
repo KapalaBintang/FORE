@@ -149,11 +149,6 @@ def make_finalize_node(clock_fn: ClockFn = time.monotonic) -> NodeFn:
             # Incomplete classification must never claim verdict='low'.
             if state.get("failure_reason") and report.verdict == "low":
                 report = report.model_copy(update={"verdict": "unknown"})
-        elif budget_reason is not None and budget_reason not in report.summary:
-            caveat = (
-                f"Note: run reached budget limit ({budget_reason}); optional steps were skipped."
-            )
-            report = report.model_copy(update={"summary": f"{report.summary} {caveat}".strip()})
 
         started_at = state.get("started_at", 0.0)
         total_elapsed_ms = max(0.0, (clock_fn() - started_at) * 1000.0) if started_at > 0.0 else 0.0
@@ -167,6 +162,15 @@ def make_finalize_node(clock_fn: ClockFn = time.monotonic) -> NodeFn:
 
         verify_entry = next((e for e in trace.nodes if e.node == "verify"), None)
         summary = report.summary
+        if budget_reason is not None:
+            if budget_reason not in summary:
+                summary = f"{summary} Stop reason: {budget_reason}.".strip()
+            if (
+                trace.skipped_optional_nodes
+                and "optional steps were skipped" not in summary.lower()
+            ):
+                skipped_names = ", ".join(trace.skipped_optional_nodes)
+                summary = f"{summary} Optional steps were skipped: {skipped_names}.".strip()
         if verify_entry is not None and verify_entry.status == "ran":
             verification: VerificationStatus = "ran"
             verification_reason: str | None = None

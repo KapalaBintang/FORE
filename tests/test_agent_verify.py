@@ -404,3 +404,95 @@ async def test_unsupported_findings_marked_inline_with_reason_and_ordered_after_
     assert findings_block.index("F-002") < findings_block.index("F-001")
     assert 'verification="unsupported"' in findings_block
     assert "Changelog says string paths are deprecated, not removed." in findings_block
+
+
+@pytest.mark.asyncio
+async def test_summary_states_stop_reason_and_names_skipped_steps_only_when_skipped() -> None:
+    from app.agent.graph import make_finalize_node
+    from app.agent.trace import NodeTraceEntry
+
+    coverage = Coverage(
+        sources_found=["mapped_tags", "releases", "changelog", "compare"],
+        sources_missing=[],
+        is_low_coverage=False,
+    )
+    finding = Finding(
+        id="F-001",
+        category="signature_changed",
+        severity="high",
+        description="Removed parameter `proxies` from `httpx.Client.__init__`.",
+        affected_symbols=["httpx.Client.__init__"],
+        evidence=["https://github.com/encode/httpx/blob/0.27.0/httpx/_client.py"],
+        evidence_ids=["ev_1"],
+        deterministic=True,
+    )
+
+    # Case A: budget_requests_exhausted (8/8) AFTER all optional nodes ran -> NO skipped steps!
+    state_all_ran = initial_agent_state(
+        "httpx",
+        "0.27.0",
+        "0.28.0",
+        budgets=AgentBudgets(max_llm_requests=8),
+    )
+    state_all_ran["findings"] = [finding]
+    state_all_ran["coverage"] = coverage
+    state_all_ran["requests_used"] = 8
+    state_all_ran["node_traces"] = [
+        NodeTraceEntry(node="classify", status="ran", llm_requests=4, tokens=4000),
+        NodeTraceEntry(node="followup", status="ran", llm_requests=1, tokens=1000),
+        NodeTraceEntry(node="synthesize", status="ran", llm_requests=1, tokens=500),
+        NodeTraceEntry(node="verify", status="ran", llm_requests=1, tokens=500),
+        NodeTraceEntry(node="revision", status="ran", llm_requests=1, tokens=500),
+    ]
+    state_all_ran["report"] = UpgradeReport(
+        package="httpx",
+        from_version="0.27.0",
+        to_version="0.28.0",
+        mode="agent",
+        verdict="high",
+        summary="High risk upgrade.",
+        findings=[finding],
+        coverage=coverage,
+    )
+
+    out_all = await make_finalize_node()(state_all_ran)
+    rep_all = out_all["report"]
+    assert rep_all is not None
+    assert out_all["stop_reason"] == "budget_requests_exhausted"
+    assert out_all["trace"].skipped_optional_nodes == []
+    assert "budget_requests_exhausted" in rep_all.summary
+    assert "optional steps were skipped" not in rep_all.summary.lower()
+
+    # Case B: budget_requests_exhausted with verify & revision skipped -> names skipped nodes!
+    state_skipped = initial_agent_state(
+        "httpx",
+        "0.27.0",
+        "0.28.0",
+        budgets=AgentBudgets(max_llm_requests=6),
+    )
+    state_skipped["findings"] = [finding]
+    state_skipped["coverage"] = coverage
+    state_skipped["requests_used"] = 6
+    state_skipped["node_traces"] = [
+        NodeTraceEntry(node="classify", status="ran", llm_requests=4, tokens=4000),
+        NodeTraceEntry(node="followup", status="ran", llm_requests=1, tokens=1000),
+        NodeTraceEntry(node="synthesize", status="ran", llm_requests=1, tokens=500),
+    ]
+    state_skipped["report"] = UpgradeReport(
+        package="httpx",
+        from_version="0.27.0",
+        to_version="0.28.0",
+        mode="agent",
+        verdict="high",
+        summary="High risk upgrade.",
+        findings=[finding],
+        coverage=coverage,
+    )
+
+    out_skip = await make_finalize_node()(state_skipped)
+    rep_skip = out_skip["report"]
+    assert rep_skip is not None
+    assert out_skip["trace"].skipped_optional_nodes == ["verify", "revision"]
+    assert "budget_requests_exhausted" in rep_skip.summary
+    assert "optional steps were skipped" in rep_skip.summary.lower()
+    assert "verify" in rep_skip.summary and "revision" in rep_skip.summary
