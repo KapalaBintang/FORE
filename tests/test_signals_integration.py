@@ -1130,3 +1130,275 @@ def test_grounding_marks_class_attribute_or_constant_as_cannot_check_not_missing
     assert grounded[0].grounding == "cannot_check"
     assert grounded[1].grounding == "cannot_check"
     assert grounded[2].grounding == "symbol_not_found"
+
+
+@pytest.mark.asyncio
+async def test_graph_classify_then_followup_preserves_app_cert_proxies_and_impact_hits(
+    tmp_path: Path,
+) -> None:
+    """Real graph through classify then followup must keep app/cert/proxies distinct."""
+    import re
+
+    from app.agent.gateway import ToolResult
+    from app.impact.scan import scan_local_project
+    from app.llm.base import LLMResponse, LLMUsage
+
+    case = make_fixture_case()
+    assert case.compare_result is not None
+    case.compare_result.files.extend(
+        [
+            ChangedFile(filename="httpx/__init__.py", status="modified"),
+            ChangedFile(filename="httpx/_client.py", status="modified"),
+            ChangedFile(filename="httpx/_api.py", status="modified"),
+        ]
+    )
+    snap_dir = tmp_path / "snap_followup_dedup"
+    export_snapshot_with_stats(
+        populate_memory_store(case),
+        "httpx",
+        "0.27.0",
+        "0.28.0",
+        snap_dir,
+        snapshot_date=date(2026, 3, 15),
+        file_contents=[
+            SnapshotFileContent(
+                path="httpx/__init__.py",
+                from_ref="0.27.0",
+                to_ref="0.28.0",
+                from_content=(
+                    "from ._client import AsyncClient, Client\n"
+                    "from ._api import get, post\n"
+                    '__all__ = ["AsyncClient", "Client", "get", "post"]\n'
+                ),
+                to_content=(
+                    "from ._client import AsyncClient, Client\n"
+                    "from ._api import get, post\n"
+                    '__all__ = ["AsyncClient", "Client", "get", "post"]\n'
+                ),
+                from_url="https://github.com/encode/httpx/blob/0.27.0/httpx/__init__.py",
+                to_url="https://github.com/encode/httpx/blob/0.28.0/httpx/__init__.py",
+            ),
+            SnapshotFileContent(
+                path="httpx/_client.py",
+                from_ref="0.27.0",
+                to_ref="0.28.0",
+                from_content=(
+                    "class Client:\n"
+                    "    def __init__(self, *, app=None, cert=None, proxies=None, timeout=5):\n"
+                    "        pass\n"
+                    "class AsyncClient:\n"
+                    "    def __init__(self, *, app=None, cert=None, proxies=None, timeout=5):\n"
+                    "        pass\n"
+                ),
+                to_content=(
+                    "class Client:\n"
+                    "    def __init__(self, *, timeout=5):\n"
+                    "        pass\n"
+                    "class AsyncClient:\n"
+                    "    def __init__(self, *, timeout=5):\n"
+                    "        pass\n"
+                ),
+                from_url="https://github.com/encode/httpx/blob/0.27.0/httpx/_client.py",
+                to_url="https://github.com/encode/httpx/blob/0.28.0/httpx/_client.py",
+            ),
+            SnapshotFileContent(
+                path="httpx/_api.py",
+                from_ref="0.27.0",
+                to_ref="0.28.0",
+                from_content=(
+                    "def get(url, *, cert=None, proxies=None): ...\n"
+                    "def post(url, *, cert=None, proxies=None): ...\n"
+                ),
+                to_content="def get(url): ...\ndef post(url): ...\n",
+                from_url="https://github.com/encode/httpx/blob/0.27.0/httpx/_api.py",
+                to_url="https://github.com/encode/httpx/blob/0.28.0/httpx/_api.py",
+            ),
+        ],
+    )
+
+    base_gw = InProcessToolGateway(
+        MCPServerContext(data_source=EvidenceDataSource(mode="snapshot", snapshot_dir=snap_dir))
+    )
+
+    class _FollowupAugmentingGateway:
+        def __init__(self) -> None:
+            self._issue_calls = 0
+
+        async def call(self, name: str, arguments: dict[str, Any]) -> ToolResult:
+            if name == "search_issues":
+                self._issue_calls += 1
+                if self._issue_calls > 1 and arguments.get("query"):
+                    return ToolResult(
+                        tool_name=name,
+                        ok=True,
+                        data={
+                            "items": [
+                                {
+                                    "evidence_id": "ev_followup_issue_3424",
+                                    "source_type": "issue",
+                                    "url": "https://github.com/encode/httpx/issues/3424",
+                                    "snippet": "proxies kwarg removed in 0.28.0",
+                                    "number": 3424,
+                                    "title": "proxies argument removed in 0.28.0",
+                                    "body": "Client(proxies=...) fails in 0.28.0.",
+                                    "state": "open",
+                                    "comments": 3,
+                                    "untrusted": True,
+                                }
+                            ],
+                            "total_items": 1,
+                            "truncated": False,
+                            "next_cursor": None,
+                        },
+                    )
+            return await base_gw.call(name, arguments)
+
+    class _SharedChangelogFakeLLM:
+        def chat(
+            self,
+            messages: Any,
+            *,
+            tools: Any = None,
+            response_schema: Any = None,
+            temperature: float = 0.0,
+        ) -> LLMResponse:
+            del tools, temperature
+            user_text = "\n".join(
+                m.content if hasattr(m, "content") else str(m.get("content", "")) for m in messages
+            )
+            ev_ids = re.findall(r"\[evidence_id=(ev_[A-Za-z0-9_]+)\]", user_text)
+            if response_schema is GroupClassificationOutput:
+                if "Evidence group: notes" in user_text and ev_ids:
+                    shared_ev = ev_ids[0]
+                    parsed: Any = GroupClassificationOutput(
+                        findings=[
+                            ClassifiedFinding(
+                                category="api_removed",
+                                severity="high",
+                                confidence="high",
+                                description="Removed deprecated `app` parameter.",
+                                affected_symbols=["app"],
+                                evidence_ids=[shared_ev],
+                            ),
+                            ClassifiedFinding(
+                                category="api_removed",
+                                severity="high",
+                                confidence="high",
+                                description="Removed deprecated `cert` parameter.",
+                                affected_symbols=["cert"],
+                                evidence_ids=[shared_ev],
+                            ),
+                            ClassifiedFinding(
+                                category="api_removed",
+                                severity="high",
+                                confidence="high",
+                                description="Removed deprecated `proxies` parameter.",
+                                affected_symbols=["proxies"],
+                                evidence_ids=[shared_ev],
+                            ),
+                        ]
+                    )
+                elif "Evidence group: followup" in user_text and ev_ids:
+                    parsed = GroupClassificationOutput(
+                        findings=[
+                            ClassifiedFinding(
+                                category="signature_changed",
+                                severity="high",
+                                confidence="high",
+                                description="The `proxies` argument was removed in 0.28.0.",
+                                affected_symbols=["httpx.Client"],
+                                evidence_ids=[ev_ids[0]],
+                            )
+                        ]
+                    )
+                else:
+                    parsed = GroupClassificationOutput()
+            elif response_schema is SynthesisDraft:
+                parsed = SynthesisDraft(
+                    verdict="high",
+                    summary="Breaking parameter removals in httpx 0.28.0.",
+                    recommended_steps=["Remove `proxies` and `app` arguments from Client calls."],
+                )
+            elif response_schema is CitationVerifyBatchOutput:
+                f_ids = re.findall(r"^- (F-\d+)\b", user_text, flags=re.MULTILINE)
+                parsed = CitationVerifyBatchOutput(
+                    results=[
+                        CitationCheckDecision(finding_id=fid, supported=True, reason="ok")
+                        for fid in f_ids
+                    ]
+                )
+            else:
+                raise AssertionError(f"Unexpected schema: {response_schema}")
+
+            return LLMResponse(
+                text=parsed.model_dump_json(),
+                parsed=parsed,
+                usage=LLMUsage(prompt_tokens=100, completion_tokens=40),
+                model="fake/model:free",
+                latency=0.01,
+                requests_made=1,
+            )
+
+    final = await run_agent_graph(
+        _FollowupAugmentingGateway(),
+        package="httpx",
+        from_version="0.27.0",
+        to_version="0.28.0",
+        llm=_SharedChangelogFakeLLM(),
+        signals_enabled=True,
+        evidence_store=EvidenceStore(),
+        budgets=AgentBudgets(max_llm_requests=8, max_replan_loops=1),
+    )
+    report = final["report"]
+    assert report is not None
+
+    # Confirm followup actually ran (so deduplicate_findings executed twice in the graph).
+    assert report.run_trace is not None
+    ran_nodes = {n["node"] for n in report.run_trace["nodes"] if n["status"] == "ran"}
+    assert "classify" in ran_nodes
+    assert "followup" in ran_nodes
+
+    det_findings = [
+        f for f in report.findings if f.deterministic and f.category == "signature_changed"
+    ]
+    app_f = [f for f in det_findings if "Removed parameter `app`" in f.description]
+    cert_f = [f for f in det_findings if "Removed parameter `cert`" in f.description]
+    proxies_f = [f for f in det_findings if "Removed parameter `proxies`" in f.description]
+
+    assert len(app_f) == 1
+    assert len(cert_f) == 1
+    assert len(proxies_f) == 1
+    assert set(app_f[0].affected_symbols) == {"httpx.AsyncClient.__init__", "httpx.Client.__init__"}
+    assert set(cert_f[0].affected_symbols) == {
+        "httpx.AsyncClient.__init__",
+        "httpx.Client.__init__",
+        "httpx.get",
+        "httpx.post",
+    }
+    assert set(proxies_f[0].affected_symbols) == {
+        "httpx.AsyncClient.__init__",
+        "httpx.Client.__init__",
+        "httpx.get",
+        "httpx.post",
+    }
+
+    # Impact scan on a fixture project must report both `proxies` and `app` keyword hits.
+    proj = tmp_path / "user_proj"
+    proj.mkdir()
+    (proj / "requirements.txt").write_text("httpx==0.27.0\n", encoding="utf-8")
+    (proj / "main.py").write_text(
+        "import httpx as h\n"
+        "from httpx import AsyncClient as AC\n\n"
+        "h.Client(proxies='http://proxy')\n"
+        "AC(app=object())\n",
+        encoding="utf-8",
+    )
+    impact = scan_local_project(
+        proj,
+        package="httpx",
+        to_version="0.28.0",
+        findings=report.findings,
+    )
+    hit_reasons = [hit.reason for hit in impact.affects_project]
+    assert any("'proxies'" in r for r in hit_reasons), f"Missing proxies hit: {hit_reasons}"
+    assert any("'app'" in r for r in hit_reasons), f"Missing app hit: {hit_reasons}"
