@@ -23,8 +23,32 @@ def _extract_backtick_tokens(description: str) -> set[str]:
 def _extract_det_removed_param(finding: Finding) -> str | None:
     if not finding.deterministic:
         return None
+    if finding.parameter_name is not None:
+        if finding.change_kind is None or finding.change_kind == "param_removed":
+            cleaned = finding.parameter_name.strip().lower()
+            return cleaned or None
+        return None
+    if finding.change_kind is not None:
+        return None
     match = _DET_REMOVED_PARAM_RE.search(finding.description)
     return match.group(1).lower() if match is not None else None
+
+
+def _det_structured_key(
+    finding: Finding,
+) -> tuple[str, str | None, str | None, frozenset[str], str | None]:
+    """Structured identity key for deterministic findings (never uses evidence_ids)."""
+    sym_set = frozenset(norm for s in finding.affected_symbols if (norm := normalize_symbol(s)))
+    kind = finding.change_kind.strip().lower() if finding.change_kind else None
+    param = finding.parameter_name.strip().lower() if finding.parameter_name else None
+    if kind is None and param is None:
+        inferred_param = _extract_det_removed_param(finding)
+        if inferred_param is not None:
+            kind = "param_removed"
+            param = inferred_param
+    if kind is not None or param is not None:
+        return (finding.category, kind, param, sym_set, None)
+    return (finding.category, None, None, sym_set, _normalize_desc(finding.description))
 
 
 def _extract_single_param(finding: Finding) -> str | None:
@@ -151,12 +175,10 @@ def deduplicate_findings(findings: Sequence[Finding]) -> list[Finding]:
             if existing.category != finding.category:
                 continue
             existing_syms = merged_sym_sets[idx]
-            # Never collapse two distinct deterministic AST/metadata findings that target
-            # different parameters/changes on the same symbol unless they share evidence_id or desc.
+            # Deterministic findings only merge when their structured identity keys match;
+            # evidence overlap must never collapse two distinct deterministic findings.
             if existing.deterministic and finding.deterministic:
-                shared_ev = bool(set(existing.evidence_ids) & set(finding.evidence_ids))
-                same_desc = _normalize_desc(existing.description) == desc_key
-                if shared_ev or same_desc:
+                if _det_structured_key(existing) == _det_structured_key(finding):
                     match_idx = idx
                     break
                 continue

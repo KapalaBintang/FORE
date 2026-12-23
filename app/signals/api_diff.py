@@ -608,6 +608,9 @@ def diff_public_api(
         evidence_urls: Sequence[str | None],
         affected_symbols: Sequence[str] | None = None,
         exact_evidence_urls: Sequence[str] | None = None,
+        change_kind: str | None = None,
+        parameter_name: str | None = None,
+        recorded_symbols: Sequence[str] | None = None,
     ) -> None:
         nonlocal finding_idx
         if exact_evidence_urls is not None:
@@ -628,22 +631,36 @@ def diff_public_api(
             metadata={"signal_key": key},
         )
         evidence.append(ev)
+        resolved_change_kind = change_kind or (key.split(":", 1)[0] if ":" in key else None)
+        resolved_affected = list(affected_symbols) if affected_symbols is not None else [symbol]
         findings.append(
             Finding(
                 id=f"SIG-API-{finding_idx:03d}",
                 category=category,
                 severity=severity,
                 description=description,
-                affected_symbols=list(affected_symbols)
-                if affected_symbols is not None
-                else [symbol],
+                affected_symbols=resolved_affected,
                 evidence=urls or [primary_url],
                 evidence_ids=[ev.evidence_id],
                 confidence=confidence,
                 deterministic=True,
+                change_kind=resolved_change_kind,
+                parameter_name=parameter_name,
+                recorded_symbols=list(recorded_symbols) if recorded_symbols is not None else [],
             )
         )
         finding_idx += 1
+
+    def _extract_param_from_signal_key(key: str) -> str | None:
+        parts = key.split(":")
+        kind = parts[0] if parts else ""
+        if kind in {"param_removed", "param_new_required", "param_made_required", "param_default"}:
+            return parts[-1] if len(parts) >= 3 else None
+        if kind == "param_renamed" and len(parts) >= 3:
+            return parts[2].split("->", 1)[0] or None
+        if kind == "param_kind" and len(parts) >= 3:
+            return parts[2] or None
+        return None
 
     def _record_signature_changes(
         *,
@@ -671,6 +688,8 @@ def diff_public_api(
                 symbol=qual_symbol,
                 description=desc,
                 evidence_urls=ev_urls,
+                change_kind=key.split(":", 1)[0],
+                parameter_name=_extract_param_from_signal_key(key),
             )
 
     for pub_name in sorted(from_map.symbols):
@@ -830,6 +849,8 @@ def diff_public_api(
                 symbol=sym,
                 description=f"Removed parameter `{param_name}` from `{sym}`.",
                 evidence_urls=ev_urls,
+                change_kind="param_removed",
+                parameter_name=param_name,
             )
             continue
 
@@ -862,6 +883,9 @@ def diff_public_api(
             evidence_urls=(),
             affected_symbols=symbols,
             exact_evidence_urls=per_symbol_urls,
+            change_kind="param_removed",
+            parameter_name=param_name,
+            recorded_symbols=symbols,
         )
 
     # Collect all public API names, parameter lists, and uncaptured exports for grounding.

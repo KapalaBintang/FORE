@@ -122,7 +122,22 @@ def _extract_finding_targets(findings: "Sequence[Finding]") -> list[_FindingTarg
         desc = finding.description
         param_name: str | None = None
         param_mode: str | None = None
-        if m := _REMOVED_PARAM_RE.search(desc):
+        if finding.parameter_name:
+            param_name = finding.parameter_name.strip()
+            kind = (finding.change_kind or "").strip().lower()
+            if kind == "param_removed":
+                param_mode = "removed"
+            elif kind == "param_default":
+                param_mode = "default"
+            elif kind == "param_new_required":
+                param_mode = "new_required"
+            else:
+                param_mode = "changed"
+        elif (finding.change_kind or "").strip().lower() == "vararg_removed":
+            param_mode = "vararg"
+        elif (finding.change_kind or "").strip().lower() == "varkw_removed":
+            param_mode = "varkw"
+        elif m := _REMOVED_PARAM_RE.search(desc):
             param_name = m.group(1)
             param_mode = "removed"
         elif m := _DEFAULT_PARAM_RE.search(desc):

@@ -1412,6 +1412,8 @@ class SignalEvidenceItem(EvidenceItem):
     confidence: Confidence
     affected_symbols: list[str] = Field(default_factory=list)
     evidence_urls: list[str] = Field(default_factory=list)
+    change_kind: str | None = None
+    parameter_name: str | None = None
     title: str | None = None
     description: str
 
@@ -1560,6 +1562,8 @@ def _make_get_upgrade_signals_spec(context: MCPServerContext) -> ToolSpec:
                     evidence_urls=list(finding.evidence)
                     if finding.evidence
                     else ([url] if url else []),
+                    change_kind=finding.change_kind,
+                    parameter_name=finding.parameter_name,
                     title=stored.title if stored is not None else None,
                     description=finding.description,
                 )

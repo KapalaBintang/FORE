@@ -188,6 +188,7 @@ def diff_package_metadata(
                         evidence_ids=[ev.evidence_id],
                         confidence="high",
                         deterministic=True,
+                        change_kind="python_dropped",
                     )
                 )
             elif added:
@@ -253,6 +254,7 @@ def diff_package_metadata(
                 evidence_ids=[ev.evidence_id],
                 confidence="high",
                 deterministic=True,
+                change_kind=key.split(":", 1)[0],
             )
         )
         dep_idx += 1

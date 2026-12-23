@@ -578,3 +578,59 @@ def test_conservative_dedup_merges_generic_llm_param_findings_and_blocks_negativ
     assert any(f.category == "behavior_changed" and "environment" in f.description for f in deduped)
     assert any("`mounts`" in f.description for f in deduped)
     assert sum("`timeout`" in f.description for f in deduped) == 2
+
+
+def test_deterministic_findings_never_merge_on_shared_evidence_only_on_structured_key() -> None:
+    """Deterministic findings merge only on identical structured keys, never on evidence overlap."""
+    from app.ingestion.models import SnapshotFileContent
+    from app.signals.api_diff import diff_public_api
+
+    # 1. Signals must populate structured change_kind and parameter_name on deterministic findings.
+    batch = diff_public_api(
+        [
+            SnapshotFileContent(
+                path="pkg/__init__.py",
+                from_ref="1.0",
+                to_ref="2.0",
+                from_content=(
+                    "def fn_a(x, *, app=None, proxies=None): ...\n"
+                    "def fn_b(x, *, app=None, proxies=None): ...\n"
+                ),
+                to_content="def fn_a(x): ...\ndef fn_b(x): ...\n",
+                from_url="https://github.com/org/pkg/blob/1.0/pkg/__init__.py",
+                to_url="https://github.com/org/pkg/blob/2.0/pkg/__init__.py",
+            )
+        ],
+        version_window="1.0..2.0",
+    )
+    by_param = {f.parameter_name: f for f in batch.findings}
+    assert set(by_param) == {"app", "proxies"}
+    assert by_param["app"].change_kind == "param_removed"
+    assert by_param["proxies"].change_kind == "param_removed"
+
+    # 2. Even if two distinct deterministic findings share an evidence_id, they MUST NOT merge.
+    det_app = by_param["app"].model_copy(update={"evidence_ids": ["ev_app", "ev_shared_cl"]})
+    det_proxies = by_param["proxies"].model_copy(
+        update={"evidence_ids": ["ev_proxies", "ev_shared_cl"]}
+    )
+    det_reordered = Finding(
+        id="SIG-REORD",
+        category="signature_changed",
+        severity="high",
+        confidence="high",
+        deterministic=True,
+        change_kind="param_reordered",
+        parameter_name=None,
+        description="Reordered positional parameters of `pkg.fn_a`.",
+        affected_symbols=["pkg.fn_a"],
+        evidence=["https://github.com/org/pkg/blob/2.0/pkg/__init__.py"],
+        evidence_ids=["ev_shared_cl"],
+    )
+    det_app_dup = det_app.model_copy(update={"id": "SIG-APP-COPY"})
+
+    deduped = deduplicate_findings([det_app, det_proxies, det_reordered, det_app_dup])
+    assert len(deduped) == 3
+    params = {f.parameter_name for f in deduped}
+    assert params == {"app", "proxies", None}
+    kinds = {f.change_kind for f in deduped}
+    assert kinds == {"param_removed", "param_reordered"}

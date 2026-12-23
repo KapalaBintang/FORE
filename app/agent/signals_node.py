@@ -143,17 +143,29 @@ def make_signals_node(
                     )
                 )
                 raw_ev_urls = [str(u) for u in raw_item.get("evidence_urls", []) if str(u).strip()]
+                raw_affected = list(raw_item.get("affected_symbols", []))
+                raw_change_kind = raw_item.get("change_kind")
+                raw_recorded = list(raw_item.get("recorded_symbols", []))
+                if (
+                    not raw_recorded
+                    and raw_change_kind == "param_removed"
+                    and len(raw_affected) > 1
+                ):
+                    raw_recorded = list(raw_affected)
                 collected_findings.append(
                     Finding(
                         id=finding_id,
                         category=raw_item["category"],
                         severity=raw_item["severity"],
                         description=desc,
-                        affected_symbols=list(raw_item.get("affected_symbols", [])),
+                        affected_symbols=raw_affected,
                         evidence=raw_ev_urls or [url],
                         evidence_ids=[ev_id],
                         confidence=raw_item.get("confidence", "high"),
                         deterministic=True,
+                        change_kind=raw_change_kind,
+                        parameter_name=raw_item.get("parameter_name"),
+                        recorded_symbols=raw_recorded,
                     )
                 )
 
