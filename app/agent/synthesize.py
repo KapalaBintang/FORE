@@ -55,6 +55,8 @@ def _render_findings_only_prompt(
     unsupported_findings: Sequence[Finding],
     regressions: Sequence[Regression],
     coverage: Coverage,
+    public_symbols: Sequence[str] = (),
+    public_params: dict[str, list[str]] | None = None,
 ) -> str:
     lines = [
         f"Package: {package}",
@@ -91,7 +93,32 @@ def _render_findings_only_prompt(
         lines.append("(None)")
     else:
         for reg in regressions:
-            lines.append(f"- [{reg.status}] {reg.summary} ({reg.url})")
+            lines.append(f"- [status={reg.status}] {reg.summary} ({reg.url})")
+
+    if public_symbols:
+        # Include a compact, relevant subset of known public symbols/parameters to ground steps.
+        mentioned = {s.lower() for f in supported_findings for s in f.affected_symbols}
+        relevant: list[str] = []
+        params_map = public_params or {}
+        for sym in public_symbols:
+            if (
+                sym.lower() in mentioned
+                or any(
+                    sym.lower().startswith(m.split(".")[0] + ".") and m.startswith(sym.lower())
+                    for m in mentioned
+                )
+                or sym in params_map
+            ):
+                p_list = params_map.get(sym, [])
+                entry = f"{sym}({', '.join(p_list)})" if p_list else sym
+                if entry not in relevant:
+                    relevant.append(entry)
+            if len(relevant) >= 40:
+                break
+        if relevant:
+            lines.append("\n=== PROVIDED PUBLIC SYMBOLS/PARAMETERS ===")
+            for entry in relevant:
+                lines.append(f"- {entry}")
 
     return "\n".join(lines)
 
@@ -231,6 +258,8 @@ def make_synthesize_node(
             unsupported_findings=unsupported,
             regressions=regressions,
             coverage=coverage,
+            public_symbols=state.get("public_api_symbols", []),
+            public_params=state.get("public_api_params", {}),
         )
         messages = [
             ChatMessage(role="system", content=system_prompt),

@@ -71,6 +71,7 @@ class ReportEvalOutput(BaseModel):
     limit: int | None = None
     max_tokens: int = 24_000
     max_wall_seconds: float = 120.0
+    prompt_versions: dict[str, str] = Field(default_factory=dict)
     stopped_reason: str | None = None
     summary: ReportSummaryMetrics
     cases: list[ReportCaseMetrics] = Field(default_factory=list)
@@ -331,6 +332,7 @@ def run_report_eval(
         limit=limit,
         max_tokens=max_tokens,
         max_wall_seconds=max_wall_seconds,
+        prompt_versions=prompt_versions,
         stopped_reason=stopped_reason,
         summary=summary,
         cases=per_case,

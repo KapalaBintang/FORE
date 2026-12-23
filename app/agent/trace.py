@@ -4,6 +4,12 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from app.agent.prompts import (
+    CLASSIFY_PROMPT_VERSION,
+    SYNTHESIZE_PROMPT_VERSION,
+    VERIFY_PROMPT_VERSION,
+)
+
 ClockFn = Callable[[], float]
 NodeStatus = Literal["ran", "skipped", "failed"]
 
@@ -43,6 +49,7 @@ class AgentRunTrace(BaseModel):
     nodes: list[NodeTraceEntry] = Field(default_factory=list)
     skipped_optional_nodes: list[str] = Field(default_factory=list)
     truncation_notes: list[str] = Field(default_factory=list)
+    prompt_versions: dict[str, str] = Field(default_factory=dict)
 
 
 def wrap_traced_node(
@@ -179,6 +186,16 @@ def build_run_trace(
         if note not in truncation_notes:
             truncation_notes.append(note)
 
+    prompt_versions: dict[str, str] = (
+        {
+            "classify": CLASSIFY_PROMPT_VERSION,
+            "synthesize": SYNTHESIZE_PROMPT_VERSION,
+            "verify": VERIFY_PROMPT_VERSION,
+        }
+        if include_optional_llm_nodes
+        else {}
+    )
+
     return AgentRunTrace(
         thread_id=thread_id,
         stop_reason=stop_reason,
@@ -189,4 +206,5 @@ def build_run_trace(
         nodes=entries,
         skipped_optional_nodes=skipped_optional,
         truncation_notes=truncation_notes,
+        prompt_versions=prompt_versions,
     )

@@ -101,3 +101,109 @@ async def test_synthesize_falls_back_deterministically_when_budget_exhausted() -
     assert len(llm.calls) == 0
     assert out["report"].verdict == "high"
     assert "budget was exhausted" in out["report"].summary
+
+
+@pytest.mark.asyncio
+async def test_synthesize_v2_prompt_rules_and_version_recorded_in_trace_eval_and_ledger(
+    tmp_path,
+) -> None:
+    import json
+    from pathlib import Path
+
+    from app.agent.graph import make_finalize_node
+    from app.agent.prompts import PROMPTS_DIR, SYNTHESIZE_PROMPT_VERSION
+    from evals.runner import run_report_eval
+    from evals.schema import EvalCase
+    from evals.test_guard import load_test_split_runs
+    from tests.test_mcp_tools import make_fixture_case
+
+    assert SYNTHESIZE_PROMPT_VERSION == "synthesize_v2"
+    assert (PROMPTS_DIR / "synthesize_v1.txt").is_file()
+    assert (PROMPTS_DIR / "synthesize_v2.txt").is_file()
+
+    state = initial_agent_state("httpx", "0.27.0", "0.28.0")
+    state["coverage"] = Coverage(
+        sources_found=["mapped_tags", "releases", "changelog", "compare"],
+        is_low_coverage=False,
+    )
+    state["findings"] = [
+        Finding(
+            id="F-001",
+            category="signature_changed",
+            severity="high",
+            description="Removed parameter `proxies` from `httpx.Client.__init__`.",
+            affected_symbols=["httpx.Client.__init__"],
+            evidence=["https://github.com/encode/httpx/blob/0.28.0/CHANGELOG.md"],
+            evidence_ids=["ev_1"],
+        )
+    ]
+    state["public_api_symbols"] = ["httpx.Client", "httpx.Client.__init__"]
+    state["public_api_params"] = {"httpx.Client": ["proxy", "verify"]}
+
+    llm = ScriptedLLM(
+        [
+            _synth_resp(
+                SynthesisDraft(
+                    verdict="high",
+                    summary="High risk upgrade.",
+                    recommended_steps=["See the cited source for migration details."],
+                    not_found=[],
+                )
+            )
+        ]
+    )
+    synth_out = await make_synthesize_node(llm)(state)
+    sys_prompt = llm.calls[0][0].content
+    assert "see the cited source" in sys_prompt.lower()
+    assert "confirm" in sys_prompt.lower()
+    assert "recorded status" in sys_prompt.lower()
+
+    # run_trace records prompt_versions including synthesize_v2.
+    state["report"] = synth_out["report"]
+    fin = await make_finalize_node()(state)
+    assert fin["trace"].prompt_versions["synthesize"] == "synthesize_v2"
+    assert fin["report"].run_trace["prompt_versions"]["synthesize"] == "synthesize_v2"
+
+    # Eval result JSON and test-split ledger record synthesize_v2.
+    ledger = tmp_path / "results" / "test_split_runs.jsonl"
+    case_data = make_fixture_case()
+    eval_case = EvalCase(
+        id="test-prompt-ver",
+        package="httpx",
+        from_version="0.27.0",
+        to_version="0.28.0",
+        category="minor_control",
+        split="test",
+        expected_verdict="low",
+        gold_findings=[],
+    )
+
+    class _MinEvalLLM:
+        def chat(self, messages, *, tools=None, response_schema=None, temperature=0.0):
+            from app.report.schema import LLMReportDraft
+
+            parsed = LLMReportDraft(verdict="low", summary="Clean", findings=[])
+            return LLMResponse(
+                text=parsed.model_dump_json(),
+                model="fake:free",
+                usage=LLMUsage(prompt_tokens=5, completion_tokens=5),
+                latency=0.01,
+                parsed=parsed,
+            )
+
+    eval_out, eval_path = run_report_eval(
+        [eval_case],
+        dataset_label="inline.jsonl",
+        case_loader=lambda _c: case_data,
+        llm=_MinEvalLLM(),  # type: ignore[arg-type]
+        mode="baseline-a",
+        split="test",
+        out_path=Path(tmp_path / "eval_out.json"),
+        test_ledger_path=ledger,
+    )
+    raw = json.loads(eval_path.read_text(encoding="utf-8"))
+    assert "finding_match" in eval_out.prompt_versions
+    assert raw["prompt_versions"] == eval_out.prompt_versions
+    records = load_test_split_runs(ledger)
+    assert len(records) == 1
+    assert "finding_match" in records[0].prompt_versions

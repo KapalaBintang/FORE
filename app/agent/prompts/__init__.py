@@ -3,7 +3,7 @@ from pathlib import Path
 PROMPTS_DIR = Path(__file__).resolve().parent
 
 CLASSIFY_PROMPT_VERSION = "classify_v1"
-SYNTHESIZE_PROMPT_VERSION = "synthesize_v1"
+SYNTHESIZE_PROMPT_VERSION = "synthesize_v2"
 VERIFY_PROMPT_VERSION = "verify_v1"
 
 
