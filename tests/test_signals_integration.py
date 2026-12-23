@@ -997,3 +997,136 @@ async def test_three_state_grounding_params_uncaptured_descriptions_and_recommen
     steps_block = md.split("## Recommended steps", 1)[1].split("## Coverage", 1)[0]
     assert "httpx.SSLContext" in steps_block
     assert "symbol_not_found" in steps_block or "ungrounded" in steps_block.lower()
+
+
+def test_grounding_enumerates_inherited_public_methods_like_build_request() -> None:
+    from app.report.schema import Finding
+    from app.signals.api_diff import diff_public_api, ground_llm_findings
+
+    init_fc = SnapshotFileContent(
+        path="httpx/__init__.py",
+        from_ref="0.27.0",
+        to_ref="0.28.0",
+        from_content=(
+            'from ._client import AsyncClient, Client\n__all__ = ["Client", "AsyncClient"]\n'
+        ),
+        to_content=(
+            'from ._client import AsyncClient, Client\n__all__ = ["Client", "AsyncClient"]\n'
+        ),
+    )
+    client_fc = SnapshotFileContent(
+        path="httpx/_client.py",
+        from_ref="0.27.0",
+        to_ref="0.28.0",
+        from_content=(
+            "class BaseClient:\n"
+            "    def build_request(self, method, url, *, json=None): ...\n\n"
+            "class Client(BaseClient):\n"
+            "    def __init__(self, *, proxies=None): ...\n\n"
+            "class AsyncClient(BaseClient):\n"
+            "    def __init__(self, *, proxies=None): ...\n"
+        ),
+        to_content=(
+            "class BaseClient:\n"
+            "    def build_request(self, method, url, *, json=None): ...\n\n"
+            "class Client(BaseClient):\n"
+            "    def __init__(self): ...\n\n"
+            "class AsyncClient(BaseClient):\n"
+            "    def __init__(self): ...\n"
+        ),
+    )
+    batch = diff_public_api([init_fc, client_fc], version_window="0.27.0..0.28.0")
+    assert "httpx.Client.build_request" in batch.public_symbols
+    assert "httpx.AsyncClient.build_request" in batch.public_symbols
+
+    f_sync = Finding(
+        id="F-1",
+        category="behavior_changed",
+        severity="medium",
+        description="httpx.Client.build_request uses compact JSON.",
+        affected_symbols=["httpx.Client.build_request"],
+        evidence=["https://github.com/encode/httpx/blob/0.28.0/CHANGELOG.md"],
+        deterministic=False,
+    )
+    f_async = Finding(
+        id="F-2",
+        category="behavior_changed",
+        severity="medium",
+        description="httpx.AsyncClient.build_request uses compact JSON.",
+        affected_symbols=["httpx.AsyncClient.build_request"],
+        evidence=["https://github.com/encode/httpx/blob/0.28.0/CHANGELOG.md"],
+        deterministic=False,
+    )
+    grounded = ground_llm_findings(
+        [f_sync, f_async],
+        package="httpx",
+        public_symbols=batch.public_symbols,
+        symbol_params=batch.symbol_params,
+        uncaptured_symbols=batch.uncaptured_symbols,
+    )
+    assert grounded[0].grounding == "grounded"
+    assert grounded[1].grounding == "grounded"
+
+
+def test_grounding_marks_private_segment_as_cannot_check_with_reason() -> None:
+    from app.report.schema import Finding
+    from app.signals.api_diff import ground_llm_findings
+
+    f_priv = Finding(
+        id="F-PRIV",
+        category="behavior_changed",
+        severity="medium",
+        description="Internal URL parsing in httpx._urlparse changed.",
+        affected_symbols=["httpx._urlparse"],
+        evidence=["https://github.com/encode/httpx/pull/3371"],
+        deterministic=False,
+    )
+    grounded = ground_llm_findings(
+        [f_priv],
+        package="httpx",
+        public_symbols=["httpx.Client", "httpx.URL"],
+    )
+    assert grounded[0].grounding == "cannot_check"
+    assert grounded[0].grounding_note is not None
+    assert "private module, outside the public API diff" in grounded[0].grounding_note
+
+
+def test_grounding_marks_class_attribute_or_constant_as_cannot_check_not_missing() -> None:
+    from app.report.schema import Finding
+    from app.signals.api_diff import ground_llm_findings
+
+    f_attr = Finding(
+        id="F-ATTR",
+        category="behavior_changed",
+        severity="low",
+        description="httpx.Client.ATTRIBUTE behavior changed.",
+        affected_symbols=["httpx.Client.ATTRIBUTE"],
+        evidence=["https://github.com/encode/httpx/blob/0.28.0/CHANGELOG.md"],
+        deterministic=False,
+    )
+    f_const = Finding(
+        id="F-CONST",
+        category="config_changed",
+        severity="low",
+        description="httpx.DEFAULT_TIMEOUT_CONFIG updated.",
+        affected_symbols=["httpx.DEFAULT_TIMEOUT_CONFIG"],
+        evidence=["https://github.com/encode/httpx/blob/0.28.0/CHANGELOG.md"],
+        deterministic=False,
+    )
+    f_absent = Finding(
+        id="F-ABSENT",
+        category="api_removed",
+        severity="medium",
+        description="Removed httpx.SSLContext.",
+        affected_symbols=["httpx.SSLContext"],
+        evidence=["https://github.com/encode/httpx/blob/0.28.0/CHANGELOG.md"],
+        deterministic=False,
+    )
+    grounded = ground_llm_findings(
+        [f_attr, f_const, f_absent],
+        package="httpx",
+        public_symbols=["httpx.Client", "httpx.Client.__init__"],
+    )
+    assert grounded[0].grounding == "cannot_check"
+    assert grounded[1].grounding == "cannot_check"
+    assert grounded[2].grounding == "symbol_not_found"

@@ -59,6 +59,7 @@ class FuncSpec:
 class ClassSpec:
     name: str
     methods: dict[str, FuncSpec] = field(default_factory=dict)
+    bases: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -180,7 +181,13 @@ def extract_all_module_defs(source: str) -> ModuleAPI:
                     item.name == "__init__" or not item.name.startswith("_")
                 ):
                     methods[item.name] = _extract_func_spec(item, drop_self=True)
-            api.classes[node.name] = ClassSpec(name=node.name, methods=methods)
+            bases: list[str] = []
+            for base in node.bases:
+                if isinstance(base, ast.Name):
+                    bases.append(base.id)
+                elif isinstance(base, ast.Attribute):
+                    bases.append(base.attr)
+            api.classes[node.name] = ClassSpec(name=node.name, methods=methods, bases=bases)
     return api
 
 
@@ -862,6 +869,54 @@ def diff_public_api(
     uncaptured_symbols: set[str] = set(from_map.unresolved_names) | set(to_map.unresolved_names)
     symbol_params_sets: dict[str, set[str]] = {}
 
+    def _collect_inherited_methods(
+        side: str,
+        module_path: str,
+        cls_name: str,
+        *,
+        depth: int = 0,
+        visited: set[tuple[str, str]] | None = None,
+    ) -> dict[str, FuncSpec]:
+        if depth > 5:
+            return {}
+        seen = visited if visited is not None else set()
+        key = (module_path, cls_name)
+        if key in seen:
+            return {}
+        seen.add(key)
+
+        defs = _get_defs(side, module_path)
+        if defs is None:
+            return {}
+        cls_spec = defs.classes.get(cls_name)
+        if cls_spec is None:
+            return {}
+
+        collected: dict[str, FuncSpec] = {}
+        side_files = from_files if side == "from" else to_files
+        for base_name in cls_spec.bases:
+            if base_name in defs.classes:
+                base_methods = _collect_inherited_methods(
+                    side, module_path, base_name, depth=depth + 1, visited=seen
+                )
+                collected.update(base_methods)
+            else:
+                # Look up base class in other captured modules if defined elsewhere.
+                for other_path in sorted(side_files):
+                    if other_path == module_path:
+                        continue
+                    other_defs = _get_defs(side, other_path)
+                    if other_defs is not None and base_name in other_defs.classes:
+                        base_methods = _collect_inherited_methods(
+                            side, other_path, base_name, depth=depth + 1, visited=seen
+                        )
+                        collected.update(base_methods)
+                        break
+
+        # Subclass methods override inherited ones.
+        collected.update(cls_spec.methods)
+        return collected
+
     for side, sym_map in (("from", from_map), ("to", to_map)):
         for pub_name, sym_info in sym_map.symbols.items():
             defs = _get_defs(side, sym_info.defining_path)
@@ -876,7 +931,10 @@ def diff_public_api(
                 )
             cls_spec = defs.classes.get(sym_info.defining_symbol)
             if cls_spec is not None:
-                for meth_name, meth_spec in cls_spec.methods.items():
+                all_methods = _collect_inherited_methods(
+                    side, sym_info.defining_path, sym_info.defining_symbol
+                )
+                for meth_name, meth_spec in all_methods.items():
                     meth_qual = f"{pub_name}.{meth_name}"
                     known_public_symbols.add(meth_qual)
                     pnames = [p.name for p in meth_spec.params if p.name]
@@ -928,36 +986,66 @@ def _extract_dotted_package_symbols(text: str, *, package: str) -> list[str]:
     return found
 
 
+def _raw_symbol_segments(raw_sym: str) -> list[str]:
+    cleaned = raw_sym.strip().strip("`'\"()[]{}").rstrip(".,;:")
+    return [seg for seg in cleaned.split(".") if seg]
+
+
+def _has_private_segment(raw_sym: str) -> bool:
+    """Return True if any non-dunder segment after the package name starts with '_'."""
+    segs = _raw_symbol_segments(raw_sym)
+    for seg in segs[1:]:
+        if seg.startswith("_") and not (
+            len(seg) >= 4 and seg.startswith("__") and seg.endswith("__")
+        ):
+            return True
+    return False
+
+
+def _is_constant_or_class_attr(raw_sym: str) -> bool:
+    """Return True for ALL_CAPS module constants or class attributes (<pkg>.Class.ATTRIBUTE)."""
+    segs = _raw_symbol_segments(raw_sym)
+    if len(segs) < 2:
+        return False
+    last = segs[-1]
+    return any(ch.isalpha() for ch in last) and last == last.upper()
+
+
 def _classify_symbol_grounding(
     raw_sym: str,
     *,
     known: set[str],
     params_by_owner: Mapping[str, set[str]],
     uncaptured: set[str],
-) -> GroundingStatus:
+) -> tuple[GroundingStatus, str | None]:
     norm = normalize_symbol(raw_sym)
     if not norm:
-        return "cannot_check"
+        return "cannot_check", "empty symbol"
+    if _has_private_segment(raw_sym):
+        return "cannot_check", "private module, outside the public API diff"
     if not known and not uncaptured:
-        return "cannot_check"
+        return "cannot_check", "no public API AST available"
     if norm in known:
-        return "grounded"
+        return "grounded", None
 
     owner, sep, member = norm.rpartition(".")
     if sep:
         if owner in known and member in params_by_owner.get(owner, set()):
-            return "grounded"
+            return "grounded", None
         if owner in uncaptured:
-            return "cannot_check"
+            return "cannot_check", "defining module absent from snapshot"
+
+    if _is_constant_or_class_attr(raw_sym):
+        return "cannot_check", "class attribute or module constant, outside the public API diff"
 
     if norm in uncaptured:
-        return "cannot_check"
+        return "cannot_check", "defining module absent from snapshot"
 
     parts = norm.split(".")
     if len(parts) >= 2 and f"{parts[0]}.{parts[1]}" in uncaptured:
-        return "cannot_check"
+        return "cannot_check", "defining module absent from snapshot"
 
-    return "symbol_not_found"
+    return "symbol_not_found", None
 
 
 def _build_grounding_sets(
@@ -1024,9 +1112,9 @@ def ground_llm_findings(
             continue
 
         missing: list[str] = []
-        cannot_check: list[str] = []
+        cannot_check: list[tuple[str, str]] = []
         for sym in pkg_symbols:
-            status = _classify_symbol_grounding(
+            status, reason = _classify_symbol_grounding(
                 sym,
                 known=known,
                 params_by_owner=params_by_owner,
@@ -1035,7 +1123,7 @@ def ground_llm_findings(
             if status == "symbol_not_found":
                 missing.append(sym)
             elif status == "cannot_check":
-                cannot_check.append(sym)
+                cannot_check.append((sym, reason or "defining module absent from snapshot"))
 
         if missing:
             grounded.append(
@@ -1049,14 +1137,12 @@ def ground_llm_findings(
                 )
             )
         elif cannot_check:
+            detail = "; ".join(f"{sym} ({reason})" for sym, reason in cannot_check)
             grounded.append(
                 finding.model_copy(
                     update={
                         "grounding": "cannot_check",
-                        "grounding_note": (
-                            "Symbol(s) could not be checked because defining module is absent "
-                            f"from snapshot: {', '.join(cannot_check)}"
-                        ),
+                        "grounding_note": f"Symbol(s) could not be checked: {detail}",
                     }
                 )
             )
@@ -1101,7 +1187,7 @@ def ground_recommended_steps(
         missing: list[str] = []
         cannot_check: list[str] = []
         for sym in syms:
-            status = _classify_symbol_grounding(
+            status, _ = _classify_symbol_grounding(
                 sym,
                 known=known,
                 params_by_owner=params_by_owner,
