@@ -67,10 +67,19 @@ class ReportCaseMetrics(BaseModel):
     supported_citations: int = 0
     total_findings_checked: int = 0
     citation_accuracy: float | None = None
+    grounded_findings: int = 0
+    groundedness_rate: float | None = None
+    symbol_not_found_count: int = 0
+    step_groundedness_rate: float | None = None
     control_pass: bool | None = None
     coverage_honest: bool | None = None
     judge_llm_calls: int = 0
     llm_requests: int = 0
+    total_tokens: int = 0
+    steps_used: int = 0
+    tool_calls: int = 0
+    tool_errors: int = 0
+    hypothetical_cost_usd: float = 0.0
     latency_ms: float | None = None
     followup_skipped: bool = False
     verify_skipped: bool = False
@@ -89,6 +98,8 @@ class ReportSummaryMetrics(BaseModel):
     mean_symbol_recall: float | None = None
     hidden_finding_recall: float | None = None
     mean_citation_accuracy: float | None = None
+    mean_groundedness_rate: float | None = None
+    mean_step_groundedness_rate: float | None = None
     verdict_match_rate: float | None = None
     control_pass_count: int = 0
     control_total: int = 0
@@ -96,6 +107,9 @@ class ReportSummaryMetrics(BaseModel):
     coverage_honest_total: int = 0
     total_judge_llm_calls: int = 0
     mean_llm_requests: float | None = None
+    mean_tokens: float | None = None
+    tool_error_rate: float | None = None
+    total_hypothetical_cost_usd: float = 0.0
     followup_skipped_count: int = 0
     verify_skipped_count: int = 0
     latency_p50_ms: float | None = None
@@ -337,6 +351,38 @@ def compute_case_symbol_recall(
     return round(matched / total, 4), matched, total
 
 
+def compute_case_groundedness(
+    report: UpgradeReport,
+    citation_verdicts: Sequence[CitationVerdict],
+) -> tuple[int, float | None, int, float | None]:
+    """Compute finding and recommended-step groundedness rates for one report."""
+    verdict_by_id = {v.finding_id: v for v in citation_verdicts}
+    grounded_findings = 0
+    symbol_not_found_count = 0
+
+    for finding in report.findings:
+        if finding.grounding == "symbol_not_found":
+            symbol_not_found_count += 1
+            continue
+        verdict = verdict_by_id.get(finding.id)
+        if verdict is not None and verdict.supported:
+            grounded_findings += 1
+
+    reported_count = len(report.findings)
+    groundedness_rate = round(grounded_findings / reported_count, 4) if reported_count > 0 else None
+
+    checkable_steps = [
+        s for s in report.step_grounding if s.grounding in ("grounded", "symbol_not_found")
+    ]
+    if checkable_steps:
+        grounded_steps = sum(1 for s in checkable_steps if s.grounding == "grounded")
+        step_groundedness_rate: float | None = round(grounded_steps / len(checkable_steps), 4)
+    else:
+        step_groundedness_rate = None
+
+    return grounded_findings, groundedness_rate, symbol_not_found_count, step_groundedness_rate
+
+
 def evaluate_report_case(
     case: EvalCase,
     report: UpgradeReport,
@@ -379,6 +425,12 @@ def evaluate_report_case(
 
     supported_citations = sum(1 for v in citation_verdicts if v.supported)
     citation_accuracy = (supported_citations / reported_count) if reported_count > 0 else None
+    (
+        grounded_findings,
+        groundedness_rate,
+        symbol_not_found_count,
+        step_groundedness_rate,
+    ) = compute_case_groundedness(report, citation_verdicts)
 
     control_pass: bool | None = None
     if case.category == "minor_control":
@@ -408,6 +460,10 @@ def evaluate_report_case(
         supported_citations=supported_citations,
         total_findings_checked=reported_count,
         citation_accuracy=(round(citation_accuracy, 4) if citation_accuracy is not None else None),
+        grounded_findings=grounded_findings,
+        groundedness_rate=groundedness_rate,
+        symbol_not_found_count=symbol_not_found_count,
+        step_groundedness_rate=step_groundedness_rate,
         control_pass=control_pass,
         coverage_honest=coverage_honest,
         judge_llm_calls=match_calls + citation_calls,
@@ -446,10 +502,21 @@ def aggregate_report_metrics(results: Sequence[ReportCaseMetrics]) -> ReportSumm
         r.finding_recall for r in results if r.category == "hidden" and r.finding_recall is not None
     ]
     citations = [r.citation_accuracy for r in results if r.citation_accuracy is not None]
+    grounded_rates = [r.groundedness_rate for r in results if r.groundedness_rate is not None]
+    step_grounded_rates = [
+        r.step_groundedness_rate for r in results if r.step_groundedness_rate is not None
+    ]
     verdicts = [1.0 if r.verdict_match else 0.0 for r in results]
     controls = [r.control_pass for r in results if r.control_pass is not None]
     honesty = [r.coverage_honest for r in results if r.coverage_honest is not None]
     requests_list = [float(r.llm_requests) for r in results if r.llm_requests > 0]
+    tokens_list = [float(r.total_tokens) for r in results if r.total_tokens > 0]
+    total_tool_calls = sum(r.tool_calls for r in results)
+    total_tool_errors = sum(r.tool_errors for r in results)
+    tool_error_rate = (
+        round(total_tool_errors / total_tool_calls, 4) if total_tool_calls > 0 else None
+    )
+    total_hypo_cost = round(sum(r.hypothetical_cost_usd for r in results), 8)
     latencies = [r.latency_ms for r in results if r.latency_ms is not None]
 
     return ReportSummaryMetrics(
@@ -459,6 +526,8 @@ def aggregate_report_metrics(results: Sequence[ReportCaseMetrics]) -> ReportSumm
         mean_symbol_recall=_mean_or_none(symbol_recalls),
         hidden_finding_recall=_mean_or_none(hidden_recalls),
         mean_citation_accuracy=_mean_or_none(citations),
+        mean_groundedness_rate=_mean_or_none(grounded_rates),
+        mean_step_groundedness_rate=_mean_or_none(step_grounded_rates),
         verdict_match_rate=_mean_or_none(verdicts),
         control_pass_count=sum(1 for c in controls if c),
         control_total=len(controls),
@@ -466,6 +535,9 @@ def aggregate_report_metrics(results: Sequence[ReportCaseMetrics]) -> ReportSumm
         coverage_honest_total=len(honesty),
         total_judge_llm_calls=sum(r.judge_llm_calls for r in results),
         mean_llm_requests=_mean_or_none(requests_list),
+        mean_tokens=_mean_or_none(tokens_list),
+        tool_error_rate=tool_error_rate,
+        total_hypothetical_cost_usd=total_hypo_cost,
         followup_skipped_count=sum(1 for r in results if r.followup_skipped),
         verify_skipped_count=sum(1 for r in results if r.verify_skipped),
         latency_p50_ms=_percentile(latencies, 50.0),

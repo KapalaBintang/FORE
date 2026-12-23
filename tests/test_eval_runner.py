@@ -296,8 +296,10 @@ def test_report_runner_limit_and_cache_resume(tmp_path: Path) -> None:
     assert run2.summary.control_pass_count == 1
     assert run2.summary.coverage_honest_count == 1
     assert run2.cases[2].actual_verdict == "unknown"
+    assert run2.summary.mean_groundedness_rate == 1.0
     table = format_report_table(run2)
     assert "EXAMPLE-03-low-coverage" in table
+    assert "Groundedness:" in table
 
 
 @respx.mock

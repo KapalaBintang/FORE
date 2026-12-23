@@ -5,7 +5,7 @@ from typing import Any
 from pydantic import BaseModel
 
 from app.llm.base import ChatMessage, LLMResponse, LLMUsage
-from app.report.schema import Coverage, Finding, UpgradeReport
+from app.report.schema import Coverage, Finding, StepGrounding, UpgradeReport
 from evals.report_metrics import (
     BatchedCitationCheckResult,
     BatchedFindingMatchResult,
@@ -13,6 +13,7 @@ from evals.report_metrics import (
     GoldMatchDecision,
     ReportedFindingDecision,
     aggregate_report_metrics,
+    compute_case_groundedness,
     evaluate_report_case,
 )
 from evals.retrieval_metrics import aggregate_retrieval_metrics, compute_case_retrieval_metrics
@@ -309,3 +310,137 @@ def test_report_metrics_control_and_low_coverage_use_zero_judge_calls() -> None:
     assert summary.coverage_honest_total == 1
     assert summary.verdict_match_rate == 1.0
     assert summary.total_judge_llm_calls == 0
+
+
+def test_groundedness_metric_combines_citation_support_and_symbol_grounding() -> None:
+    report = UpgradeReport(
+        package="httpx",
+        from_version="0.27.0",
+        to_version="0.28.0",
+        mode="agent+signals",
+        verdict="high",
+        summary="Upgrade changes found.",
+        findings=[
+            Finding(
+                id="F1",
+                category="signature_changed",
+                severity="high",
+                description="Removed proxies.",
+                evidence=["https://github.com/encode/httpx/blob/0.28.0/CHANGELOG.md"],
+                grounding="grounded",
+            ),
+            Finding(
+                id="F2",
+                category="api_removed",
+                severity="high",
+                description="Hallucinated httpx.SSLContext removed.",
+                evidence=["https://github.com/encode/httpx/blob/0.28.0/CHANGELOG.md"],
+                grounding="symbol_not_found",
+            ),
+            Finding(
+                id="F3",
+                category="behavior_changed",
+                severity="medium",
+                description="Internal helper changed.",
+                evidence=["https://github.com/encode/httpx/blob/0.28.0/CHANGELOG.md"],
+                grounding="cannot_check",
+            ),
+            Finding(
+                id="F4",
+                category="deprecation",
+                severity="low",
+                description="Unsupported claim.",
+                evidence=["https://github.com/encode/httpx/blob/0.28.0/CHANGELOG.md"],
+                grounding="grounded",
+            ),
+        ],
+        step_grounding=[
+            StepGrounding(index=0, step="Replace httpx.Client proxies", grounding="grounded"),
+            StepGrounding(
+                index=1,
+                step="Use httpx.SSLContext",
+                grounding="symbol_not_found",
+                missing_symbols=["httpx.SSLContext"],
+            ),
+            StepGrounding(
+                index=2,
+                step="Check httpx._urlparse",
+                grounding="cannot_check",
+                cannot_check_symbols=["httpx._urlparse"],
+            ),
+        ],
+        coverage=Coverage(sources_found=["mapped_tags", "releases", "changelog", "compare"]),
+    )
+    verdicts = [
+        CitationVerdict(finding_id="F1", supported=True, justification="ok"),
+        CitationVerdict(finding_id="F2", supported=True, justification="text mentions ssl"),
+        CitationVerdict(finding_id="F3", supported=True, justification="ok"),
+        CitationVerdict(finding_id="F4", supported=False, justification="not in source"),
+    ]
+
+    grounded_count, grounded_rate, missing_sym_count, step_rate = compute_case_groundedness(
+        report, verdicts
+    )
+    # F1 (grounded + supported) and F3 (cannot_check + supported) are grounded;
+    # F2 fails symbol grounding and F4 fails citation support -> 2/4 = 0.5.
+    assert grounded_count == 2
+    assert grounded_rate == 0.5
+    assert missing_sym_count == 1
+    # Steps: 1 grounded, 1 symbol_not_found, 1 cannot_check (excluded) -> 1/2 = 0.5.
+    assert step_rate == 0.5
+
+    case = EvalCase(
+        id="c-grnd",
+        package="httpx",
+        from_version="0.27.0",
+        to_version="0.28.0",
+        category="major",
+        gold_findings=[
+            GoldFinding(
+                description="Removed proxies",
+                category="signature_changed",
+                gold_source_urls=["https://github.com/encode/httpx/blob/0.28.0/CHANGELOG.md"],
+            )
+        ],
+        expected_verdict="high",
+    )
+    judge = _ScriptedJudgeLLM(
+        [
+            BatchedFindingMatchResult(
+                gold_matches=[
+                    GoldMatchDecision(
+                        gold_index=0, matched=True, matched_finding_id="F1", justification="match"
+                    )
+                ],
+                reported_matches=[
+                    ReportedFindingDecision(
+                        finding_id="F1", matched=True, matched_gold_index=0, justification="match"
+                    )
+                ],
+            ),
+            BatchedCitationCheckResult(results=verdicts),
+        ]
+    )
+    case_metrics = evaluate_report_case(
+        case,
+        report,
+        {"https://github.com/encode/httpx/blob/0.28.0/CHANGELOG.md": "Removed proxies."},
+        judge,
+    ).model_copy(
+        update={
+            "total_tokens": 1000,
+            "tool_calls": 10,
+            "tool_errors": 1,
+            "hypothetical_cost_usd": 0.0012,
+        }
+    )
+    assert case_metrics.citation_accuracy == 0.75
+    assert case_metrics.groundedness_rate == 0.5
+    assert case_metrics.step_groundedness_rate == 0.5
+
+    agg = aggregate_report_metrics([case_metrics])
+    assert agg.mean_groundedness_rate == 0.5
+    assert agg.mean_step_groundedness_rate == 0.5
+    assert agg.mean_tokens == 1000.0
+    assert agg.tool_error_rate == 0.1
+    assert agg.total_hypothetical_cost_usd == 0.0012

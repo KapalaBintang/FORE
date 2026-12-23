@@ -236,6 +236,11 @@ def run_report_eval(
         try:
             t0 = time.perf_counter()
             llm_requests = 1
+            total_tokens = 0
+            steps_used = 0
+            tool_calls = 0
+            tool_errors = 0
+            hypothetical_cost_usd = 0.0
             followup_skipped = False
             verify_skipped = False
             case_stop_reason: str | None = None
@@ -294,10 +299,17 @@ def run_report_eval(
                 report = final["report"]
                 assert report is not None
                 llm_requests = int(final.get("requests_used", 0) or 0)
+                total_tokens = int(final.get("tokens_used", 0) or 0)
+                steps_used = int(final.get("steps_used", 0) or 0)
                 trace = final.get("trace")
                 if trace is not None:
                     followup_skipped = "followup" in trace.skipped_optional_nodes
                     verify_skipped = "verify" in trace.skipped_optional_nodes
+                    tool_calls = trace.tool_calls_total
+                    tool_errors = trace.tool_errors_total
+                    hypothetical_cost_usd = trace.hypothetical_cost_usd
+                    if trace.steps_used > 0:
+                        steps_used = trace.steps_used
 
             elapsed_ms = round(max(0.0, (time.perf_counter() - t0) * 1000.0), 2)
             evidence_map = build_evidence_map(ingested)
@@ -311,6 +323,11 @@ def run_report_eval(
             metrics = metrics.model_copy(
                 update={
                     "llm_requests": llm_requests,
+                    "total_tokens": total_tokens,
+                    "steps_used": steps_used,
+                    "tool_calls": tool_calls,
+                    "tool_errors": tool_errors,
+                    "hypothetical_cost_usd": hypothetical_cost_usd,
                     "latency_ms": elapsed_ms,
                     "followup_skipped": followup_skipped,
                     "verify_skipped": verify_skipped,
@@ -371,13 +388,13 @@ def format_report_comparison_markdown(
         ),
         "",
         (
-            "| Mode | Recall | Sym Recall | Precision | Hidden Recall | Citation | Verdict | "
-            "Controls | Cov. Honesty | Reqs/Report | Followup Skipped | Verify Skipped | "
-            "p50 (ms) | p95 (ms) |"
+            "| Mode | Recall | Sym Recall | Precision | Hidden Recall | Citation | Grounded | "
+            "Verdict | Controls | Cov. Honesty | Reqs/Report | Followup Skipped | "
+            "Verify Skipped | p50 (ms) | p95 (ms) |"
         ),
         (
             "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | "
-            "---: | ---: | ---: |"
+            "---: | ---: | ---: | ---: |"
         ),
     ]
 
@@ -394,6 +411,7 @@ def format_report_comparison_markdown(
             f"{_fmt_metric(s.mean_finding_precision)} | "
             f"{_fmt_metric(s.hidden_finding_recall)} | "
             f"{_fmt_metric(s.mean_citation_accuracy)} | "
+            f"{_fmt_metric(s.mean_groundedness_rate)} | "
             f"{_fmt_metric(s.verdict_match_rate)} | "
             f"{ctrl} | {cov} | {reqs} | {s.followup_skipped_count} | "
             f"{s.verify_skipped_count} | {p50} | {p95} |"
@@ -497,8 +515,11 @@ def format_retrieval_table(output: RetrievalEvalOutput) -> str:
 def format_report_table(output: ReportEvalOutput) -> str:
     lines = [
         f"Report eval ({output.mode}, {output.dataset})",
-        (f"{'CASE ID':<24}  {'CAT':<13}  {'VERDICT':<15}  {'RECALL':>6}  {'PREC':>6}  {'CITE':>6}"),
-        "-" * 80,
+        (
+            f"{'CASE ID':<24}  {'CAT':<13}  {'VERDICT':<15}  "
+            f"{'RECALL':>6}  {'PREC':>6}  {'CITE':>6}  {'GRND':>6}"
+        ),
+        "-" * 88,
     ]
     for c in output.cases:
         verdict_col = f"{c.actual_verdict}/{c.expected_verdict}"
@@ -506,10 +527,11 @@ def format_report_table(output: ReportEvalOutput) -> str:
             f"{c.case_id:<24}  {c.category:<13}  {verdict_col:<15}  "
             f"{_fmt_metric(c.finding_recall):>6}  "
             f"{_fmt_metric(c.finding_precision):>6}  "
-            f"{_fmt_metric(c.citation_accuracy):>6}"
+            f"{_fmt_metric(c.citation_accuracy):>6}  "
+            f"{_fmt_metric(c.groundedness_rate):>6}"
         )
     s = output.summary
-    lines.append("-" * 80)
+    lines.append("-" * 88)
     lines.append(
         f"Cases: {s.total_cases} | "
         f"Recall: {_fmt_metric(s.mean_finding_recall)} | "
@@ -517,6 +539,7 @@ def format_report_table(output: ReportEvalOutput) -> str:
         f"Precision: {_fmt_metric(s.mean_finding_precision)} | "
         f"Hidden recall: {_fmt_metric(s.hidden_finding_recall)} | "
         f"Citation: {_fmt_metric(s.mean_citation_accuracy)} | "
+        f"Groundedness: {_fmt_metric(s.mean_groundedness_rate)} | "
         f"Verdict match: {_fmt_metric(s.verdict_match_rate)}"
     )
     lines.append(
