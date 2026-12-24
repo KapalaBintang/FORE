@@ -5,9 +5,9 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from app.report.schema import Confidence
-
 logger = logging.getLogger(__name__)
+
+ConfidenceLevel = Literal["low", "medium", "high"]
 
 InjectionCategory = Literal[
     "instruction_override",
@@ -194,7 +194,7 @@ def scan_text_for_injection(
     )
 
 
-def downweight_confidence(confidence: Confidence, *, weight: float) -> Confidence:
+def downweight_confidence(confidence: ConfidenceLevel, *, weight: float) -> ConfidenceLevel:
     """Lower finding confidence when supported solely by injection-flagged evidence."""
     if weight >= 1.0:
         return confidence

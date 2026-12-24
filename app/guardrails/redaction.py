@@ -1,16 +1,21 @@
+from __future__ import annotations
+
 import re
 from collections.abc import Sequence
+from typing import TYPE_CHECKING
 
-from app.impact.models import ImpactHit, ImpactResult
 from app.obs.redact import REDACTED, redact_text
-from app.report.schema import (
-    Coverage,
-    Finding,
-    LargeFileChange,
-    Regression,
-    StepGrounding,
-    UpgradeReport,
-)
+
+if TYPE_CHECKING:
+    from app.impact.models import ImpactHit, ImpactResult
+    from app.report.schema import (
+        Coverage,
+        Finding,
+        LargeFileChange,
+        Regression,
+        StepGrounding,
+        UpgradeReport,
+    )
 
 REDACTED_EMAIL = "[REDACTED_EMAIL]"
 
