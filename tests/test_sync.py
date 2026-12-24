@@ -153,23 +153,27 @@ async def test_sync_full_and_fast_incremental_second_run() -> None:
             httpx.Response(304),
         ]
     )
-    respx.get("https://api.github.com/repos/org/demo/issues").mock(
+    respx.get("https://api.github.com/search/issues").mock(
         side_effect=[
             httpx.Response(
                 200,
-                json=[
-                    {
-                        "number": 30,
-                        "title": "Install fails on 3.10",
-                        "body": "Regression",
-                        "html_url": "https://github.com/org/demo/issues/30",
-                        "state": "open",
-                        "created_at": "2025-02-05T00:00:00Z",
-                        "updated_at": "2025-02-05T00:00:00Z",
-                        "labels": [{"name": "bug"}],
-                        "comments": 2,
-                    }
-                ],
+                json={
+                    "total_count": 1,
+                    "incomplete_results": False,
+                    "items": [
+                        {
+                            "number": 30,
+                            "title": "Install fails on 3.10",
+                            "body": "Regression",
+                            "html_url": "https://github.com/org/demo/issues/30",
+                            "state": "open",
+                            "created_at": "2025-02-05T00:00:00Z",
+                            "updated_at": "2025-02-05T00:00:00Z",
+                            "labels": [{"name": "bug"}],
+                            "comments": 2,
+                        }
+                    ],
+                },
                 headers={"ETag": '"iss-1"'},
             ),
             httpx.Response(304),
@@ -295,13 +299,17 @@ async def test_sync_caps_window_and_flags_truncation() -> None:
             ],
         )
     )
-    respx.get("https://api.github.com/repos/org/demo/issues").mock(
+    respx.get("https://api.github.com/search/issues").mock(
         return_value=httpx.Response(
             200,
-            json=[
-                {"number": 10, "title": "I1", "created_at": "2025-02-02T00:00:00Z"},
-                {"number": 11, "title": "I2", "created_at": "2025-02-03T00:00:00Z"},
-            ],
+            json={
+                "total_count": 2,
+                "incomplete_results": False,
+                "items": [
+                    {"number": 10, "title": "I1", "created_at": "2025-02-02T00:00:00Z"},
+                    {"number": 11, "title": "I2", "created_at": "2025-02-03T00:00:00Z"},
+                ],
+            },
         )
     )
 

@@ -144,27 +144,31 @@ async def test_list_merged_prs_filters_window_and_early_stops() -> None:
 @respx.mock
 async def test_list_post_release_issues_excludes_pull_requests() -> None:
     since = datetime(2025, 2, 1, tzinfo=UTC)
-    respx.get("https://api.github.com/repos/org/pkg/issues").mock(
+    respx.get("https://api.github.com/search/issues").mock(
         return_value=httpx.Response(
             200,
-            json=[
-                {
-                    "number": 50,
-                    "title": "Regression in 2.0",
-                    "created_at": "2025-02-05T00:00:00Z",
-                },
-                {
-                    "number": 49,
-                    "title": "A PR returned by issues API",
-                    "created_at": "2025-02-04T00:00:00Z",
-                    "pull_request": {"url": "https://api.github.com/repos/org/pkg/pulls/49"},
-                },
-                {
-                    "number": 48,
-                    "title": "Old issue before release",
-                    "created_at": "2025-01-15T00:00:00Z",
-                },
-            ],
+            json={
+                "total_count": 3,
+                "incomplete_results": False,
+                "items": [
+                    {
+                        "number": 48,
+                        "title": "Old issue before release",
+                        "created_at": "2025-01-15T00:00:00Z",
+                    },
+                    {
+                        "number": 49,
+                        "title": "A PR returned by issues API",
+                        "created_at": "2025-02-04T00:00:00Z",
+                        "pull_request": {"url": "https://api.github.com/repos/org/pkg/pulls/49"},
+                    },
+                    {
+                        "number": 50,
+                        "title": "Regression in 2.0",
+                        "created_at": "2025-02-05T00:00:00Z",
+                    },
+                ],
+            },
         )
     )
 
@@ -172,6 +176,150 @@ async def test_list_post_release_issues_excludes_pull_requests() -> None:
         result = await client.list_post_release_issues("org", "pkg", since=since)
 
     assert [item["number"] for item in result.items] == [50]
+
+
+@respx.mock
+async def test_list_post_release_issues_keeps_earliest_within_window_and_stops_at_window() -> None:
+    since = datetime(2024, 5, 20, tzinfo=UTC)
+    page1 = respx.get(
+        "https://api.github.com/search/issues",
+        params={
+            "q": "repo:org/pkg is:issue created:2024-05-20T00:00:00Z..2024-08-18T00:00:00Z",
+            "sort": "created",
+            "order": "asc",
+            "per_page": "100",
+        },
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "total_count": 4,
+                "incomplete_results": False,
+                "items": [
+                    {
+                        "number": 102,
+                        "title": "Earliest regression",
+                        "created_at": "2024-05-21T01:00:00Z",
+                    },
+                    {
+                        "number": 103,
+                        "title": "Second regression",
+                        "created_at": "2024-06-15T00:00:00Z",
+                    },
+                ],
+            },
+            headers={
+                "Link": '<https://api.github.com/search/issues?page=2>; rel="next"',
+            },
+        )
+    )
+    page2 = respx.get("https://api.github.com/search/issues", params={"page": "2"}).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "total_count": 4,
+                "incomplete_results": False,
+                "items": [
+                    {
+                        "number": 104,
+                        "title": "Within 90-day window",
+                        "created_at": "2024-08-10T00:00:00Z",
+                    },
+                    {
+                        "number": 105,
+                        "title": "Past 90-day window triggers stop",
+                        "created_at": "2024-09-15T00:00:00Z",
+                    },
+                ],
+            },
+            headers={
+                "Link": '<https://api.github.com/search/issues?page=3>; rel="next"',
+            },
+        )
+    )
+    page3 = respx.get("https://api.github.com/search/issues", params={"page": "3"}).mock(
+        return_value=httpx.Response(200, json={"total_count": 0, "items": []})
+    )
+
+    async with _mock_client() as raw, GitHubClient(http_client=raw) as client:
+        result = await client.list_post_release_issues(
+            "org",
+            "pkg",
+            since=since,
+            window_days=90,
+            max_issues=200,
+            max_pages=5,
+        )
+
+    assert [item["number"] for item in result.items] == [102, 103, 104]
+    assert result.truncated is False
+    assert page1.called
+    assert page2.called
+    assert not page3.called
+
+
+@respx.mock
+async def test_list_post_release_issues_bounds_requests_with_max_pages_and_marks_truncated() -> (
+    None
+):
+    since = datetime(2024, 5, 20, tzinfo=UTC)
+    page1 = respx.get(
+        "https://api.github.com/search/issues",
+        params={
+            "q": "repo:org/pkg is:issue created:2024-05-20T00:00:00Z..2024-08-18T00:00:00Z",
+            "sort": "created",
+            "order": "asc",
+            "per_page": "100",
+        },
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "total_count": 250,
+                "incomplete_results": False,
+                "items": [
+                    {"number": 201, "title": "Issue 1", "created_at": "2024-05-21T00:00:00Z"}
+                ],
+            },
+            headers={
+                "Link": '<https://api.github.com/search/issues?page=2>; rel="next"',
+            },
+        )
+    )
+    page2 = respx.get("https://api.github.com/search/issues", params={"page": "2"}).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "total_count": 250,
+                "incomplete_results": False,
+                "items": [
+                    {"number": 202, "title": "Issue 2", "created_at": "2024-05-22T00:00:00Z"}
+                ],
+            },
+            headers={
+                "Link": '<https://api.github.com/search/issues?page=3>; rel="next"',
+            },
+        )
+    )
+    page3 = respx.get("https://api.github.com/search/issues", params={"page": "3"}).mock(
+        return_value=httpx.Response(200, json={"total_count": 0, "items": []})
+    )
+
+    async with _mock_client() as raw, GitHubClient(http_client=raw) as client:
+        result = await client.list_post_release_issues(
+            "org",
+            "pkg",
+            since=since,
+            window_days=90,
+            max_issues=200,
+            max_pages=2,
+        )
+
+    assert [item["number"] for item in result.items] == [201, 202]
+    assert result.truncated is True
+    assert page1.called
+    assert page2.called
+    assert not page3.called
 
 
 @respx.mock

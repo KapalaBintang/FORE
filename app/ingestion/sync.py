@@ -33,6 +33,8 @@ class SyncLimits(BaseModel):
     max_files: int = Field(default=300, ge=1)
     max_prs: int = Field(default=200, ge=1)
     max_issues: int = Field(default=200, ge=1)
+    post_release_issue_window_days: int = Field(default=90, ge=1)
+    max_issue_pages: int = Field(default=10, ge=1)
     max_releases: int = Field(default=200, ge=1)
     max_tags: int = Field(default=500, ge=1)
 
@@ -467,7 +469,9 @@ class SyncService:
             repo.owner,
             repo.name,
             since=window_end,
+            window_days=self._limits.post_release_issue_window_days,
             max_issues=self._limits.max_issues,
+            max_pages=self._limits.max_issue_pages,
         )
         if not issues_res.not_modified:
             truncated["issues"] = issues_res.truncated

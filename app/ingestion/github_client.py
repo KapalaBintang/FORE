@@ -4,7 +4,7 @@ import re
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import quote, urlencode, urlparse
 
@@ -377,27 +377,103 @@ class GitHubClient:
         repo: str,
         *,
         since: datetime | None = None,
+        window_days: int | None = 90,
         max_issues: int = 200,
+        max_pages: int = 10,
     ) -> ListFetchResult:
+        """Fetch earliest issues created after `since` within `window_days`, bounded by `max_pages`.
+
+        Note: GitHub's `/repos/{owner}/{repo}/issues` `since` parameter filters by `updated_at`,
+        not `created_at` (so active repos with many bulk-updated historical issues can exhaust page
+        caps before reaching the release date). When `since` is set, this method queries
+        `/search/issues` with `is:issue created:<since>..<until>` sorted by `created` ascending.
+        """
         matched: list[dict[str, Any]] = []
         truncated = False
-        next_url: str | None = f"/repos/{quote(owner, safe='')}/{quote(repo, safe='')}/issues"
-        next_params: dict[str, Any] | None = {
+        until = (
+            since + timedelta(days=window_days)
+            if since is not None and window_days is not None
+            else None
+        )
+
+        if since is not None:
+            since_iso = since.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+            if until is not None:
+                until_iso = until.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+                created_qual = f"created:{since_iso}..{until_iso}"
+            else:
+                created_qual = f"created:>={since_iso}"
+            next_url: str | None = "/search/issues"
+            next_params: dict[str, Any] | None = {
+                "q": f"repo:{owner}/{repo} is:issue {created_qual}",
+                "sort": "created",
+                "order": "asc",
+                "per_page": 100,
+            }
+            is_first_page = True
+            pages_fetched = 0
+
+            while next_url is not None:
+                if pages_fetched >= max_pages:
+                    truncated = True
+                    break
+
+                response = await self._request(
+                    next_url,
+                    params=next_params,
+                    use_etag=is_first_page,
+                )
+                pages_fetched += 1
+                next_params = None
+                if response.status_code == 304 and is_first_page:
+                    return ListFetchResult(items=[], truncated=False, not_modified=True)
+                is_first_page = False
+
+                payload = response.json()
+                if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
+                    raise GitHubAPIError(
+                        f"Expected search response from GitHub endpoint {next_url}"
+                    )
+                if payload.get("incomplete_results"):
+                    truncated = True
+
+                for item in payload["items"]:
+                    if "pull_request" in item:
+                        continue
+                    created_at = parse_github_datetime(item.get("created_at"))
+                    if created_at is not None and created_at < since:
+                        continue
+                    if until is not None and created_at is not None and created_at > until:
+                        return ListFetchResult(items=matched, truncated=truncated)
+                    if len(matched) >= max_issues:
+                        return ListFetchResult(items=matched, truncated=True)
+                    matched.append(item)
+
+                next_url = parse_next_link(response.headers.get("link"))
+
+            return ListFetchResult(items=matched, truncated=truncated)
+
+        next_url = f"/repos/{quote(owner, safe='')}/{quote(repo, safe='')}/issues"
+        next_params = {
             "state": "all",
             "sort": "created",
-            "direction": "desc",
+            "direction": "asc",
             "per_page": 100,
         }
-        if since is not None:
-            next_params["since"] = since.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
         is_first_page = True
+        pages_fetched = 0
 
         while next_url is not None:
+            if pages_fetched >= max_pages:
+                truncated = True
+                break
+
             response = await self._request(
                 next_url,
                 params=next_params,
                 use_etag=is_first_page,
             )
+            pages_fetched += 1
             next_params = None
             if response.status_code == 304 and is_first_page:
                 return ListFetchResult(items=[], truncated=False, not_modified=True)
@@ -407,22 +483,13 @@ class GitHubClient:
             if not isinstance(page, list):
                 raise GitHubAPIError(f"Expected list response from GitHub endpoint {next_url}")
 
-            stop_paging = False
             for item in page:
                 if "pull_request" in item:
                     continue
-                created_at = parse_github_datetime(item.get("created_at"))
-                if since is not None and created_at is not None and created_at < since:
-                    stop_paging = True
-                    break
-
                 if len(matched) >= max_issues:
-                    truncated = True
                     return ListFetchResult(items=matched, truncated=True)
                 matched.append(item)
 
-            if stop_paging:
-                break
             next_url = parse_next_link(response.headers.get("link"))
 
         return ListFetchResult(items=matched, truncated=truncated)
