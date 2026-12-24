@@ -40,6 +40,7 @@ from app.agent.state import AgentBudgets, AgentState, initial_agent_state
 from app.agent.synthesize import build_deterministic_report, make_synthesize_node
 from app.agent.trace import NodeStreamEvent, build_run_trace, wrap_traced_node
 from app.agent.verify import make_verify_node
+from app.guardrails.redaction import redact_report
 from app.llm.base import LLMClient
 from app.obs.tracing import ReportTracer, get_current_tracer
 from app.report.schema import SignalsStatus, VerificationStatus, compute_finding_counts
@@ -269,20 +270,22 @@ def make_finalize_node(clock_fn: ClockFn = time.monotonic) -> NodeFn:
             entry = f"consistency_error:{violation}"
             if entry not in not_found:
                 not_found.append(entry)
-        report = report.model_copy(
-            update={
-                "summary": summary,
-                "verification": verification,
-                "verification_reason": verification_reason,
-                "signals_status": signals_status,
-                "signals_unavailable_reason": signals_unavailable_reason,
-                "findings": ordered_findings,
-                "finding_counts": compute_finding_counts(ordered_findings),
-                "recommended_steps": grounded_steps,
-                "step_grounding": step_grounding,
-                "not_found": not_found,
-                "run_trace": trace.model_dump(mode="json"),
-            }
+        report = redact_report(
+            report.model_copy(
+                update={
+                    "summary": summary,
+                    "verification": verification,
+                    "verification_reason": verification_reason,
+                    "signals_status": signals_status,
+                    "signals_unavailable_reason": signals_unavailable_reason,
+                    "findings": ordered_findings,
+                    "finding_counts": compute_finding_counts(ordered_findings),
+                    "recommended_steps": grounded_steps,
+                    "step_grounding": step_grounding,
+                    "not_found": not_found,
+                    "run_trace": trace.model_dump(mode="json"),
+                }
+            )
         )
         active_tracer.finish_report(
             verdict=report.verdict,

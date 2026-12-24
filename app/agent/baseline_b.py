@@ -5,6 +5,7 @@ from app.agent.context import (
     estimate_messages_tokens,
     estimate_tokens_conservative,
 )
+from app.guardrails.redaction import redact_report
 from app.guardrails.untrusted import append_untrusted_data_instruction, wrap_untrusted_data
 from app.ingestion.models import IngestedCase
 from app.llm.base import ChatMessage, LLMClient
@@ -173,11 +174,13 @@ def run_baseline_b(
         if isinstance(response.parsed, LLMReportDraft)
         else LLMReportDraft.model_validate_json(response.text)
     )
-    return enforce_coverage_rule(
-        draft,
-        package=plan.package,
-        from_version=plan.from_version,
-        to_version=plan.to_version,
-        mode="baseline-b",
-        coverage=coverage,
+    return redact_report(
+        enforce_coverage_rule(
+            draft,
+            package=plan.package,
+            from_version=plan.from_version,
+            to_version=plan.to_version,
+            mode="baseline-b",
+            coverage=coverage,
+        )
     )

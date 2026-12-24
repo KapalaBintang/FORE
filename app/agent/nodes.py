@@ -19,6 +19,7 @@ from app.agent.state import (
     SourceOutcome,
 )
 from app.guardrails.injection import scan_text_for_injection
+from app.guardrails.redaction import redact_report
 from app.obs.tracing import get_current_tracer
 from app.report.schema import (
     Coverage,
@@ -709,18 +710,20 @@ def make_stub_finalize_node() -> NodeFn:
             if note not in not_found:
                 not_found.append(note)
 
-        report = UpgradeReport(
-            package=state["package"],
-            from_version=state["from_version"],
-            to_version=state["to_version"],
-            mode="agent-stub",
-            verdict="unknown",
-            summary=summary,
-            findings=[],
-            regressions=[],
-            recommended_steps=[],
-            coverage=coverage,
-            not_found=not_found,
+        report = redact_report(
+            UpgradeReport(
+                package=state["package"],
+                from_version=state["from_version"],
+                to_version=state["to_version"],
+                mode="agent-stub",
+                verdict="unknown",
+                summary=summary,
+                findings=[],
+                regressions=[],
+                recommended_steps=[],
+                coverage=coverage,
+                not_found=not_found,
+            )
         )
         return {
             "coverage": coverage,

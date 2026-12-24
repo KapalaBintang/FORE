@@ -1,3 +1,4 @@
+from app.guardrails.redaction import redact_output_text
 from app.report.schema import UpgradeReport
 
 _SEVERITY_RANK = {"high": 0, "medium": 1, "low": 2}
@@ -195,4 +196,4 @@ def render_report_markdown(report: UpgradeReport) -> str:
             "Check cited sources before acting._",
         ]
     )
-    return "\n".join(lines)
+    return redact_output_text("\n".join(lines))
