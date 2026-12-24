@@ -53,3 +53,14 @@ Langfuse tracing attaches `langfuse.langchain.CallbackHandler` (SDK v5, scoped v
 
 ### 14. Groundedness metric combines citation support and symbol grounding
 In `evals/report_metrics.py`, `groundedness_rate` counts a reported finding as grounded only when its citation check is `supported=True` AND its deterministic AST symbol grounding is not `symbol_not_found` (`cannot_check` is not penalized). This distinguishes findings with real citations that still hallucinate public symbol names, while `step_groundedness_rate` tracks checkable `recommended_steps` separately.
+
+## 2026-12-24
+
+### 15. Post-release issue collection window bounded to 90 days
+`GitHubClient.list_post_release_issues` collects the earliest issues created within a configurable window (default 90 days) after the target release timestamp via `/search/issues` (`is:issue created:<since>..<until>`, `sort=created`, `order=asc`), bounded by `max_issue_pages` and `max_issues`. This replaces the previous descending `/repos/{owner}/{repo}/issues` query (where `since` filters by `updated_at` rather than `created_at` and busy repositories returned only recent issues instead of early post-release regressions).
+
+### 16. Limitation: PRs merged before the from-version upload date are excluded
+`SyncService.sync` sets the merged-PR window start to the `from_version` upload timestamp (`merged_at >= since`). When `from_version` is a patch release cut from a maintenance branch (e.g., `flask` `2.3.3` uploaded `2023-08-21`), PRs already merged onto `main` before that upload date (such as `pallets/flask#5223`, merged `2023-08-16`) are excluded from the PR list. This is a known limitation and is not fixed.
+
+### 17. Gold dataset adjustments from ingest coverage before any FORE run
+Before any formal evaluation (FORE) run on those cases, gold labels in `evals/datasets/cases.jsonl` for `rich-13.7.0-13.7.1`, `click-8.1.6-8.1.7`, `idna-3.6-3.7`, `certifi-2023.5.7-2023.7.22`, `iniconfig-1.1.1-2.0.0`, and `flask-2.3.3-3.0.0` were adjusted based on deterministic ingest coverage and dataset schema rules (`eval-validate`), without inspecting any model output on those cases.
