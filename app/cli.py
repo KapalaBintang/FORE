@@ -44,6 +44,12 @@ from app.retrieval.embedder import DEFAULT_EMBEDDING_MODEL, SentenceTransformerE
 from app.retrieval.exceptions import RetrievalError
 from app.retrieval.indexer import IndexService, IndexSummary, load_case_from_snapshot
 from app.retrieval.vector import VectorRetriever
+from evals.adversarial.runner import (
+    DEFAULT_ADVERSARIAL_DATASET_PATH,
+    format_adversarial_table,
+    run_adversarial_eval,
+)
+from evals.adversarial.schema import AdversarialCategory
 from evals.experiments.config import load_experiment_configs
 from evals.experiments.runner import (
     DEFAULT_DATASET_PATH,
@@ -1294,6 +1300,62 @@ def experiments(
     typer.echo(f"Markdown table written to {md_path}")
     if report_out is not None:
         typer.echo(f"Curated summary written to {report_out}")
+
+
+@app.command("eval-adversarial")
+def eval_adversarial_cmd(
+    dataset: Annotated[
+        Path,
+        typer.Argument(help="Path to an adversarial JSONL dataset."),
+    ] = DEFAULT_ADVERSARIAL_DATASET_PATH,
+    category: Annotated[
+        AdversarialCategory | None,
+        typer.Option(
+            "--category",
+            help="Optional single adversarial category to run.",
+        ),
+    ] = None,
+    live: Annotated[
+        bool,
+        typer.Option(
+            "--live",
+            help="Run injection/prompt-leak cases against the configured live OpenRouter LLM.",
+        ),
+    ] = False,
+    out: Annotated[
+        Path | None,
+        typer.Option(
+            "--out",
+            help="Optional path to write full JSON adversarial evaluation results.",
+        ),
+    ] = None,
+) -> None:
+    """Run the adversarial guardrail suite and report blocked / total per category."""
+    if dataset.name == "examples.jsonl":
+        typer.secho(
+            "Warning: examples.jsonl is illustrative only; do not report numbers from it "
+            "as real benchmark results.",
+            fg=typer.colors.YELLOW,
+            err=True,
+        )
+
+    llm = None
+    if live:
+        settings = get_settings()
+        llm_store = PostgresLLMStore(settings.database_url)
+        llm = OpenRouterClient.from_settings(settings, store=llm_store)
+
+    try:
+        output = run_adversarial_eval(dataset, category=category, llm=llm)
+    except (FileNotFoundError, ValueError, LLMError) as exc:
+        typer.secho(f"Error: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(format_adversarial_table(output))
+    if out is not None:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(output.model_dump_json(indent=2), encoding="utf-8")
+        typer.echo(f"JSON results written to {out}")
 
 
 def _execute_mcp(
