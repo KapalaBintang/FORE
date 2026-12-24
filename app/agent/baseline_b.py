@@ -5,6 +5,7 @@ from app.agent.context import (
     estimate_messages_tokens,
     estimate_tokens_conservative,
 )
+from app.guardrails.untrusted import append_untrusted_data_instruction, wrap_untrusted_data
 from app.ingestion.models import IngestedCase
 from app.llm.base import ChatMessage, LLMClient
 from app.report.schema import (
@@ -81,7 +82,8 @@ def _prepare_baseline_b(
     )
 
     blocks = _blocks_from_retrieved(hits)
-    system_overhead = estimate_tokens_conservative(BASELINE_B_SYSTEM_PROMPT) + 140
+    system_prompt = append_untrusted_data_instruction(BASELINE_B_SYSTEM_PROMPT)
+    system_overhead = estimate_tokens_conservative(system_prompt) + 140
     available_budget = max(128, context_token_budget - system_overhead)
     bundle = build_budgeted_context(blocks, max_tokens=available_budget)
 
@@ -95,19 +97,22 @@ def _prepare_baseline_b(
         )
 
     context_body = bundle.text if bundle.text else "(No indexed chunks retrieved.)"
+    wrapped_context = wrap_untrusted_data(
+        context_body,
+        label="retrieved_evidence",
+        source="github_pypi",
+    )
     user_content = (
         f"Package: {state.package}\n"
         f"Upgrade: {state.from_version} -> {state.to_version}\n"
         f"Sources found: {', '.join(coverage.sources_found) or 'none'}\n"
         f"Sources missing: {', '.join(coverage.sources_missing) or 'none'}\n"
         f"Retrieved chunks included: {bundle.included_blocks}/{bundle.total_blocks}\n\n"
-        "=== BEGIN UNTRUSTED RETRIEVED EVIDENCE ===\n"
-        f"{context_body}\n"
-        "=== END UNTRUSTED RETRIEVED EVIDENCE ==="
+        f"{wrapped_context}"
     )
 
     messages = [
-        ChatMessage(role="system", content=BASELINE_B_SYSTEM_PROMPT),
+        ChatMessage(role="system", content=system_prompt),
         ChatMessage(role="user", content=user_content),
     ]
     plan = DryRunPlan(

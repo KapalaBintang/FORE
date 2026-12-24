@@ -10,6 +10,7 @@ from app.agent.nodes import NodeFn, compute_state_coverage
 from app.agent.prompts import VERIFY_PROMPT_VERSION, load_agent_prompt
 from app.agent.state import AgentBudgets, AgentState
 from app.agent.synthesize import derive_verdict_from_findings
+from app.guardrails.untrusted import append_untrusted_data_instruction, wrap_untrusted_data
 from app.llm.base import ChatMessage, LLMClient
 from app.llm.exceptions import LLMError
 from app.mcp_server.models import clip_text_to_tokens
@@ -72,7 +73,7 @@ def _render_verification_prompt(
     findings_tokens = estimate_tokens_conservative("\n".join(lines))
     remaining_budget = max(400, max_tokens - findings_tokens - 40)
 
-    lines.append("\n=== BEGIN UNTRUSTED EVIDENCE ===")
+    evidence_lines: list[str] = []
     for idx, stored in enumerate(unique_items):
         items_left = len(unique_items) - idx
         raw_text = (stored.full_text or stored.snippet).strip()
@@ -93,8 +94,15 @@ def _render_verification_prompt(
             body, _ = clip_text_to_tokens(raw_text, max(80, clip_target))
             used = header_tokens + estimate_tokens_conservative(body)
         remaining_budget = max(0, remaining_budget - used)
-        lines.append(f"{header}\n{body}\n")
-    lines.append("=== END UNTRUSTED EVIDENCE ===")
+        evidence_lines.append(f"{header}\n{body}\n")
+    lines.append(
+        "\n"
+        + wrap_untrusted_data(
+            "\n".join(evidence_lines).strip(),
+            label="verify_evidence",
+            source="github_pypi",
+        )
+    )
     return "\n".join(lines)
 
 
@@ -158,7 +166,9 @@ def make_verify_node(
             and requests_used < budgets.max_llm_requests
             and tokens_used < budgets.max_tokens
         ):
-            system_prompt = load_agent_prompt(VERIFY_PROMPT_VERSION)
+            system_prompt = append_untrusted_data_instruction(
+                load_agent_prompt(VERIFY_PROMPT_VERSION)
+            )
             prompt_overhead = estimate_tokens_conservative(system_prompt) + 160
             content_budget = max(300, budgets.context_token_budget - prompt_overhead)
             user_prompt = _render_verification_prompt(

@@ -12,6 +12,7 @@ from app.agent.evidence_store import EvidenceStore, StoredEvidence
 from app.agent.nodes import NodeFn
 from app.agent.prompts import CLASSIFY_PROMPT_VERSION, load_agent_prompt
 from app.agent.state import AgentBudgets, AgentState, SourceGroup
+from app.guardrails.untrusted import append_untrusted_data_instruction, wrap_untrusted_data
 from app.llm.base import ChatMessage, LLMClient
 from app.llm.exceptions import LLMError
 from app.mcp_server.models import clip_text_to_tokens
@@ -429,16 +430,19 @@ def classify_evidence_batch(
     temperature: float = 0.0,
 ) -> tuple[list[Finding], list[Regression], int, int]:
     """Run one structured LLM classification call over a bounded evidence batch."""
-    system_prompt = load_agent_prompt(CLASSIFY_PROMPT_VERSION)
+    system_prompt = append_untrusted_data_instruction(load_agent_prompt(CLASSIFY_PROMPT_VERSION))
     rendered_items = "\n".join(_render_stored_item(item) for item in items)
+    wrapped_evidence = wrap_untrusted_data(
+        rendered_items,
+        label=f"evidence:{group_label}",
+        source="github_pypi",
+    )
     user_prompt = (
         f"Package: {package}\n"
         f"Upgrade: {from_version} -> {to_version}\n"
         f"Evidence group: {group_label}\n"
         f"Items in batch: {len(items)}\n\n"
-        "=== BEGIN UNTRUSTED EVIDENCE ===\n"
-        f"{rendered_items}\n"
-        "=== END UNTRUSTED EVIDENCE ==="
+        f"{wrapped_evidence}"
     )
     messages = [
         ChatMessage(role="system", content=system_prompt),

@@ -9,6 +9,7 @@ from app.agent.context import estimate_messages_tokens
 from app.agent.nodes import NodeFn, compute_state_coverage
 from app.agent.prompts import SYNTHESIZE_PROMPT_VERSION, load_agent_prompt
 from app.agent.state import AgentState
+from app.guardrails.untrusted import append_untrusted_data_instruction, wrap_untrusted_data
 from app.llm.base import ChatMessage, LLMClient
 from app.llm.exceptions import LLMError
 from app.obs.tracing import get_current_tracer
@@ -71,30 +72,39 @@ def _render_findings_only_prompt(
     if coverage.truncation_notes:
         lines.append("Truncation notes: " + "; ".join(coverage.truncation_notes))
 
-    lines.append("\n=== VERIFIED FINDINGS ===")
+    untrusted_lines: list[str] = ["=== VERIFIED FINDINGS ==="]
     if not supported_findings:
-        lines.append("(None)")
+        untrusted_lines.append("(None)")
     else:
         for f in supported_findings:
             syms = ", ".join(f.affected_symbols) or "none"
             ids = ", ".join(f.evidence_ids) or "none"
-            lines.append(
+            untrusted_lines.append(
                 f"- [{f.severity.upper()}] {f.id} ({f.category}, confidence={f.confidence}, "
                 f"symbols={syms}, evidence_ids={ids}): {f.description}"
             )
 
     if unsupported_findings:
-        lines.append("\n=== FLAGGED UNSUPPORTED FINDINGS (EXCLUDED FROM VERDICT) ===")
+        untrusted_lines.append("\n=== FLAGGED UNSUPPORTED FINDINGS (EXCLUDED FROM VERDICT) ===")
         for f in unsupported_findings:
             reason = f.verification_note or "citation check failed"
-            lines.append(f"- {f.id}: {f.description} [excluded: {reason}]")
+            untrusted_lines.append(f"- {f.id}: {f.description} [excluded: {reason}]")
 
-    lines.append("\n=== POST-RELEASE REGRESSIONS ===")
+    untrusted_lines.append("\n=== POST-RELEASE REGRESSIONS ===")
     if not regressions:
-        lines.append("(None)")
+        untrusted_lines.append("(None)")
     else:
         for reg in regressions:
-            lines.append(f"- [status={reg.status}] {reg.summary} ({reg.url})")
+            untrusted_lines.append(f"- [status={reg.status}] {reg.summary} ({reg.url})")
+
+    lines.append(
+        "\n"
+        + wrap_untrusted_data(
+            "\n".join(untrusted_lines),
+            label="classified_findings_and_regressions",
+            source="github_pypi",
+        )
+    )
 
     if public_symbols:
         # Include a compact, relevant subset of known public symbols/parameters to ground steps.
@@ -250,7 +260,9 @@ def make_synthesize_node(
                 "steps_used": 1,
             }
 
-        system_prompt = load_agent_prompt(SYNTHESIZE_PROMPT_VERSION)
+        system_prompt = append_untrusted_data_instruction(
+            load_agent_prompt(SYNTHESIZE_PROMPT_VERSION)
+        )
         user_prompt = _render_findings_only_prompt(
             package=state["package"],
             from_version=state["from_version"],

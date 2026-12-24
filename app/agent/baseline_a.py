@@ -5,6 +5,7 @@ from app.agent.context import (
     estimate_messages_tokens,
     estimate_tokens_conservative,
 )
+from app.guardrails.untrusted import append_untrusted_data_instruction, wrap_untrusted_data
 from app.ingestion.models import IngestedCase
 from app.llm.base import ChatMessage, LLMClient
 from app.report.schema import (
@@ -62,7 +63,8 @@ def _prepare_baseline_a(
 ) -> tuple[DryRunPlan, Coverage]:
     state = case.sync_state
     blocks = _build_baseline_a_blocks(case)
-    system_overhead = estimate_tokens_conservative(BASELINE_A_SYSTEM_PROMPT) + 120
+    system_prompt = append_untrusted_data_instruction(BASELINE_A_SYSTEM_PROMPT)
+    system_overhead = estimate_tokens_conservative(system_prompt) + 120
     available_budget = max(128, context_token_budget - system_overhead)
     bundle = build_budgeted_context(blocks, max_tokens=available_budget)
 
@@ -76,18 +78,21 @@ def _prepare_baseline_a(
         )
 
     context_body = bundle.text if bundle.text else "(No release notes or changelog sections found.)"
+    wrapped_context = wrap_untrusted_data(
+        context_body,
+        label="release_notes_and_changelog",
+        source="github_pypi",
+    )
     user_content = (
         f"Package: {state.package}\n"
         f"Upgrade: {state.from_version} -> {state.to_version}\n"
         f"Sources found: {', '.join(coverage.sources_found) or 'none'}\n"
         f"Sources missing: {', '.join(coverage.sources_missing) or 'none'}\n\n"
-        "=== BEGIN UNTRUSTED RELEASE NOTES AND CHANGELOG DATA ===\n"
-        f"{context_body}\n"
-        "=== END UNTRUSTED RELEASE NOTES AND CHANGELOG DATA ==="
+        f"{wrapped_context}"
     )
 
     messages = [
-        ChatMessage(role="system", content=BASELINE_A_SYSTEM_PROMPT),
+        ChatMessage(role="system", content=system_prompt),
         ChatMessage(role="user", content=user_content),
     ]
     plan = DryRunPlan(
