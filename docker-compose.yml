@@ -103,7 +103,7 @@ services:
       retries: 10
 
   langfuse-minio:
-    image: minio/minio:latest
+    image: cgr.dev/chainguard/minio:latest
     profiles: ["obs"]
     entrypoint: sh
     command: -c "mkdir -p /data/langfuse && minio server --address ':9000' --console-address ':9001' /data"
