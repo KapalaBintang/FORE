@@ -94,7 +94,7 @@ class McpToolGateway:
                 error=map_exception_to_error(exc),
             )
 
-        payload = _extract_mcp_payload(raw)
+        payload, malformed_reason = _extract_mcp_payload(raw)
         if raw.is_error:
             try:
                 err = MCPErrorPayload.model_validate(payload)
@@ -106,19 +106,34 @@ class McpToolGateway:
                 )
             return ToolResult(tool_name=tool_name, ok=False, error=err)
 
+        if malformed_reason is not None:
+            return ToolResult(
+                tool_name=tool_name,
+                ok=False,
+                error=MCPErrorPayload(
+                    code="upstream_error",
+                    message=malformed_reason,
+                    retryable=False,
+                ),
+            )
+
         return ToolResult(tool_name=tool_name, ok=True, data=payload)
 
 
-def _extract_mcp_payload(result: types.CallToolResult) -> dict[str, Any]:
-    if isinstance(result.structured_content, dict):
-        return dict(result.structured_content)
+def _extract_mcp_payload(result: types.CallToolResult) -> tuple[dict[str, Any], str | None]:
+    if result.structured_content is not None:
+        if isinstance(result.structured_content, dict):
+            return dict(result.structured_content), None
+        return {}, "Malformed tool output: structured_content must be a JSON object."
+
     for item in result.content:
         text = getattr(item, "text", None)
         if isinstance(text, str) and text.strip():
             try:
                 parsed = json.loads(text)
-                if isinstance(parsed, dict):
-                    return parsed
             except json.JSONDecodeError:
-                return {"message": text}
-    return {}
+                return {"message": text}, "Malformed tool output: invalid JSON payload."
+            if isinstance(parsed, dict):
+                return parsed, None
+            return {}, "Malformed tool output: expected a JSON object."
+    return {}, "Malformed tool output: empty response payload."

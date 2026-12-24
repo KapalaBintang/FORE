@@ -1,3 +1,4 @@
+import logging
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any, Literal
@@ -17,12 +18,15 @@ from app.agent.state import (
     ResolvedMeta,
     SourceOutcome,
 )
+from app.guardrails.injection import scan_text_for_injection
 from app.obs.tracing import get_current_tracer
 from app.report.schema import (
     Coverage,
     UpgradeReport,
     compute_coverage_from_sources,
 )
+
+logger = logging.getLogger(__name__)
 
 NodeFn = Callable[[AgentState], Awaitable[dict[str, Any]]]
 CollectNodeFn = Callable[[CollectTaskInput], Awaitable[dict[str, Any]]]
@@ -133,7 +137,12 @@ def make_resolve_node(
         )
 
         evidence: list[EvidenceRecord] = []
-        for raw_ev in data.get("evidence", []):
+        raw_evidence_list = data.get("evidence")
+        if not isinstance(raw_evidence_list, list):
+            raw_evidence_list = []
+        for raw_ev in raw_evidence_list:
+            if not isinstance(raw_ev, dict):
+                continue
             ev_id = str(raw_ev.get("evidence_id", ""))
             url = str(raw_ev.get("url", ""))
             snippet = str(raw_ev.get("snippet", ""))
@@ -144,6 +153,7 @@ def make_resolve_node(
                 dep_lines = [
                     f"{d.get('change')}: {d.get('requirement')}"
                     for d in resolved.dependency_changes
+                    if isinstance(d, dict)
                 ]
                 dep_summary = "\nDependency changes:\n" + "\n".join(dep_lines)
             py_summary = (
@@ -153,6 +163,17 @@ def make_resolve_node(
                 else ""
             )
             full_text = f"{snippet}{py_summary}{dep_summary}".strip()
+            scan = scan_text_for_injection(
+                full_text,
+                source="pypi_metadata",
+                evidence_id=ev_id,
+            )
+            meta: dict[str, Any] = {
+                "injection_flagged": scan.flagged,
+                "trust_weight": scan.weight,
+            }
+            if scan.flagged:
+                meta["injection_rules"] = list(scan.rule_ids)
             if evidence_store is not None:
                 evidence_store.put(
                     StoredEvidence(
@@ -163,6 +184,7 @@ def make_resolve_node(
                         snippet=snippet,
                         full_text=full_text,
                         untrusted=bool(raw_ev.get("untrusted", True)),
+                        metadata=meta,
                     )
                 )
             evidence.append(
@@ -174,6 +196,7 @@ def make_resolve_node(
                     snippet=snippet,
                     raw_text=full_text,
                     untrusted=bool(raw_ev.get("untrusted", True)),
+                    metadata=meta,
                 )
             )
 
@@ -285,13 +308,19 @@ def extract_evidence_from_tool(
 ) -> tuple[list[EvidenceRecord], list[StoredEvidence]]:
     records: list[EvidenceRecord] = []
     stored_items: list[StoredEvidence] = []
+    if not isinstance(data, dict):
+        logger.warning("Ignoring malformed non-dict tool output for source=%s.", source)
+        return records, stored_items
 
     if source == "compare":
+        raw_files = data.get("files") if isinstance(data.get("files"), list) else []
+        raw_commits = data.get("commits") if isinstance(data.get("commits"), list) else []
+        raw_diffs = data.get("diff_chunks") if isinstance(data.get("diff_chunks"), list) else []
         raw_entries: list[tuple[str, dict[str, Any]]] = [
-            ("file", item) for item in data.get("files", [])
+            ("file", item) for item in raw_files if isinstance(item, dict)
         ]
-        raw_entries.extend(("commit", item) for item in data.get("commits", []))
-        raw_entries.extend(("diff", item) for item in data.get("diff_chunks", []))
+        raw_entries.extend(("commit", item) for item in raw_commits if isinstance(item, dict))
+        raw_entries.extend(("diff", item) for item in raw_diffs if isinstance(item, dict))
         for kind, item in raw_entries:
             ev_id = str(item.get("evidence_id", ""))
             url = str(item.get("url", ""))
@@ -321,6 +350,15 @@ def extract_evidence_from_tool(
                     "start_line": item.get("start_line"),
                     "end_line": item.get("end_line"),
                 }
+            scan = scan_text_for_injection(
+                f"{title or ''}\n{raw_text}",
+                source=source,
+                evidence_id=ev_id,
+            )
+            meta["injection_flagged"] = scan.flagged
+            meta["trust_weight"] = scan.weight
+            if scan.flagged:
+                meta["injection_rules"] = list(scan.rule_ids)
             src_type = str(item.get("source_type", "compare_file"))
             untrusted = bool(item.get("untrusted", True))
             stored_items.append(
@@ -352,7 +390,15 @@ def extract_evidence_from_tool(
         return records, stored_items
 
     release_cutoff = data.get("release_cutoff")
-    for item in data.get("items", []):
+    raw_items = data.get("items")
+    if not isinstance(raw_items, list):
+        if raw_items is not None:
+            logger.warning("Ignoring malformed 'items' field in tool output for source=%s.", source)
+        return records, stored_items
+
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
         ev_id = str(item.get("evidence_id", ""))
         url = str(item.get("url", ""))
         if not ev_id or not url:
@@ -372,9 +418,10 @@ def extract_evidence_from_tool(
             title = f"PR #{num}: {pr_title}" if num is not None else pr_title or None
             body = str(item.get("body") or "")
             raw_text = f"{pr_title}\n{body}".strip() if body else (pr_title or snippet)
+            raw_labels = item.get("labels")
             meta = {
                 "number": num,
-                "labels": list(item.get("labels", [])),
+                "labels": list(raw_labels) if isinstance(raw_labels, list) else [],
                 "merged_at": item.get("merged_at"),
             }
         elif source == "issues":
@@ -383,10 +430,11 @@ def extract_evidence_from_tool(
             title = f"Issue #{num}: {iss_title}" if num is not None else iss_title or None
             body = str(item.get("body") or "")
             raw_text = f"{iss_title}\n{body}".strip() if body else (iss_title or snippet)
+            raw_labels = item.get("labels")
             meta = {
                 "number": num,
                 "state": item.get("state"),
-                "labels": list(item.get("labels", [])),
+                "labels": list(raw_labels) if isinstance(raw_labels, list) else [],
                 "comments": item.get("comments", 0),
                 "created_at": item.get("created_at"),
                 "release_cutoff": release_cutoff,
@@ -400,6 +448,19 @@ def extract_evidence_from_tool(
                 "origin_source_type": item.get("origin_source_type"),
                 "score": item.get("score"),
             }
+
+        scan = scan_text_for_injection(
+            f"{title or ''}\n{raw_text}",
+            source=source,
+            evidence_id=ev_id,
+        )
+        meta["injection_flagged"] = scan.flagged
+        meta["trust_weight"] = scan.weight
+        if scan.flagged:
+            meta["injection_rules"] = list(scan.rule_ids)
+            if source == "context" and isinstance(meta.get("score"), (int, float)):
+                meta["raw_score"] = float(meta["score"])
+                meta["score"] = round(float(meta["score"]) * scan.weight, 6)
 
         src_type = str(item.get("source_type", source))
         untrusted = bool(item.get("untrusted", True))
