@@ -1,9 +1,9 @@
 import re
-from urllib.parse import urlparse
 
+from app.guardrails.policy import ALLOWED_FETCH_HOSTS, DEFAULT_POLICY, PolicyViolationError
 from app.mcp_server.errors import MCPToolError
 
-ALLOWED_HOSTS: frozenset[str] = frozenset({"pypi.org", "api.github.com"})
+ALLOWED_HOSTS: frozenset[str] = ALLOWED_FETCH_HOSTS
 
 _PACKAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+!-]{0,127}$")
@@ -13,16 +13,15 @@ _HTML_DOC_RE = re.compile(r"(?is)^\s*(?:<!doctype\s+html|<html\b)|<head\b|<body\
 
 
 def validate_allowed_url(url: str) -> str:
-    parsed = urlparse(url)
-    host = (parsed.hostname or "").lower()
-    if parsed.scheme != "https" or host not in ALLOWED_HOSTS:
+    try:
+        return DEFAULT_POLICY.check_url(url)
+    except PolicyViolationError as exc:
         raise MCPToolError(
-            "not_allowed",
-            f"Host {host or '<empty>'!r} is not on the read-only allowlist.",
+            exc.code,
+            exc.detail,
             retryable=False,
-            hint=f"Only HTTPS requests to {', '.join(sorted(ALLOWED_HOSTS))} are permitted.",
-        )
-    return url
+            hint=exc.hint,
+        ) from exc
 
 
 def _reject_url_or_traversal(value: str, label: str) -> str:
@@ -38,14 +37,10 @@ def _reject_url_or_traversal(value: str, label: str) -> str:
 
 
 def validate_package_name(package: str) -> str:
-    cleaned = _reject_url_or_traversal(package, "package name")
-    if "/" in cleaned or not _PACKAGE_RE.match(cleaned):
-        raise MCPToolError(
-            "invalid_input",
-            f"Invalid PyPI package name: {cleaned!r}.",
-            hint="Pass a bare PyPI package name such as 'httpx' or 'pydantic'.",
-        )
-    return cleaned
+    try:
+        return DEFAULT_POLICY.validate_package_name(package)
+    except PolicyViolationError as exc:
+        raise MCPToolError(exc.code, exc.detail, hint=exc.hint) from exc
 
 
 def validate_version(version: str) -> str:
@@ -60,21 +55,10 @@ def validate_version(version: str) -> str:
 
 
 def validate_repo_slug(repo: str) -> tuple[str, str]:
-    cleaned = _reject_url_or_traversal(repo, "repository slug")
-    parts = cleaned.split("/")
-    if len(parts) != 2:
-        raise MCPToolError(
-            "invalid_input",
-            f"Invalid repository slug {cleaned!r}; expected 'owner/name'.",
-            hint="Provide a bare 'owner/repo' slug, not a full URL.",
-        )
-    owner, name = parts
-    if not _REPO_SEGMENT_RE.match(owner) or not _REPO_SEGMENT_RE.match(name):
-        raise MCPToolError(
-            "invalid_input",
-            f"Invalid repository slug {cleaned!r}; expected 'owner/name'.",
-        )
-    return owner, name
+    try:
+        return DEFAULT_POLICY.validate_repo_reference(repo, allow_github_url=False)
+    except PolicyViolationError as exc:
+        raise MCPToolError(exc.code, exc.detail, hint=exc.hint) from exc
 
 
 def validate_git_ref(ref: str) -> str:

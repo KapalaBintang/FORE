@@ -6,14 +6,16 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from urllib.parse import quote, urlencode, urlparse
+from urllib.parse import quote, urlencode
 
 import httpx
 
 from app import __version__
+from app.guardrails.policy import DEFAULT_POLICY, PolicyViolationError
 from app.ingestion.exceptions import GitHubAPIError
 
 GITHUB_API_BASE = "https://api.github.com"
+_GITHUB_API_HOSTS = frozenset({"api.github.com"})
 _LINK_RE = re.compile(r'<([^>]+)>;\s*rel="([^"]+)"')
 
 SleepFn = Callable[[float], Awaitable[None]]
@@ -41,10 +43,10 @@ def parse_next_link(link_header: str | None) -> str | None:
     for url, rel in _LINK_RE.findall(link_header):
         if rel != "next":
             continue
-        parsed = urlparse(url)
-        if parsed.scheme != "https" or (parsed.hostname or "").lower() != "api.github.com":
-            raise GitHubAPIError(f"Refusing to follow non-GitHub pagination URL: {url!r}")
-        return url
+        try:
+            return DEFAULT_POLICY.check_http_request("GET", url, allowed_hosts=_GITHUB_API_HOSTS)
+        except PolicyViolationError as exc:
+            raise GitHubAPIError(f"Refusing to follow non-GitHub pagination URL: {url!r}") from exc
     return None
 
 
@@ -113,12 +115,13 @@ class GitHubClient:
             await self._client.aclose()
 
     def _build_url(self, path_or_url: str) -> str:
-        if path_or_url.startswith("https://"):
-            parsed = urlparse(path_or_url)
-            if (parsed.hostname or "").lower() != "api.github.com":
-                raise GitHubAPIError(f"Refusing to request non-GitHub host: {path_or_url!r}")
-            return path_or_url
-        return f"{GITHUB_API_BASE}/{path_or_url.lstrip('/')}"
+        url = (
+            path_or_url if "://" in path_or_url else f"{GITHUB_API_BASE}/{path_or_url.lstrip('/')}"
+        )
+        try:
+            return DEFAULT_POLICY.check_http_request("GET", url, allowed_hosts=_GITHUB_API_HOSTS)
+        except PolicyViolationError as exc:
+            raise GitHubAPIError(f"Refusing to request disallowed URL: {url!r}") from exc
 
     def _rate_limit_delay(self, response: httpx.Response) -> float | None:
         retry_after = response.headers.get("retry-after")

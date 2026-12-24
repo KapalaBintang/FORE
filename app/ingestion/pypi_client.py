@@ -7,6 +7,7 @@ from urllib.parse import quote
 import httpx
 
 from app import __version__
+from app.guardrails.policy import DEFAULT_POLICY, PolicyViolationError
 from app.ingestion.exceptions import (
     IngestionError,
     InvalidInputError,
@@ -21,10 +22,10 @@ _VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+!-]*$")
 
 
 def _validate_package_name(package: str) -> str:
-    cleaned = package.strip()
-    if not cleaned or not _PACKAGE_RE.match(cleaned):
-        raise InvalidInputError(f"Invalid PyPI package name: {package!r}")
-    return cleaned
+    try:
+        return DEFAULT_POLICY.validate_package_name(package)
+    except PolicyViolationError as exc:
+        raise InvalidInputError(exc.detail) from exc
 
 
 def _validate_version(version: str) -> str:
@@ -83,6 +84,10 @@ class PyPIClient:
     async def fetch_package_metadata(self, package: str) -> dict[str, Any]:
         pkg = _validate_package_name(package)
         url = f"{PYPI_BASE_URL}/pypi/{quote(pkg, safe='')}/json"
+        try:
+            DEFAULT_POLICY.check_http_request("GET", url, allowed_hosts=frozenset({"pypi.org"}))
+        except PolicyViolationError as exc:
+            raise IngestionError(exc.detail) from exc
         response = await self._client.get(url)
         if response.status_code == 404:
             raise PackageNotFoundError(f"Package {pkg!r} was not found on PyPI.")
@@ -96,6 +101,10 @@ class PyPIClient:
         pkg = _validate_package_name(package)
         ver = _validate_version(version)
         url = f"{PYPI_BASE_URL}/pypi/{quote(pkg, safe='')}/{quote(ver, safe='')}/json"
+        try:
+            DEFAULT_POLICY.check_http_request("GET", url, allowed_hosts=frozenset({"pypi.org"}))
+        except PolicyViolationError as exc:
+            raise IngestionError(exc.detail) from exc
         response = await self._client.get(url)
         if response.status_code == 404:
             raise VersionNotFoundError(

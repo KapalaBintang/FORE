@@ -3,6 +3,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 
+from app.guardrails.policy import DEFAULT_POLICY, PolicyViolationError
 from app.ingestion.exceptions import RepoResolutionError
 from app.ingestion.models import PackageVersion, RepoRef
 
@@ -74,28 +75,12 @@ def parse_github_repo_url(raw: str) -> tuple[str, str] | None:
 
 
 def _parse_override(repo_override: str) -> tuple[str, str]:
-    cleaned = repo_override.strip()
-    if cleaned.startswith(("http://", "https://")):
-        parsed = parse_github_repo_url(cleaned)
-        if parsed is not None:
-            return parsed
+    try:
+        return DEFAULT_POLICY.validate_repo_reference(repo_override, allow_github_url=True)
+    except PolicyViolationError as exc:
         raise RepoResolutionError(
             f"Invalid --repo override {repo_override!r}. Expected 'owner/name' or a GitHub URL."
-        )
-
-    parts = [segment for segment in cleaned.strip("/").split("/") if segment]
-    if len(parts) != 2:
-        raise RepoResolutionError(
-            f"Invalid --repo override {repo_override!r}. Expected 'owner/name' or a GitHub URL."
-        )
-    owner, repo = parts[0], parts[1].removesuffix(".git")
-    if owner.lower() in _RESERVED_OWNERS or not (
-        _SEGMENT_RE.match(owner) and _SEGMENT_RE.match(repo)
-    ):
-        raise RepoResolutionError(
-            f"Invalid --repo override {repo_override!r}. Expected 'owner/name' or a GitHub URL."
-        )
-    return owner, repo
+        ) from exc
 
 
 def _ordered_project_urls(project_urls: dict[str, str]) -> list[str]:

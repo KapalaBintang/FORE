@@ -5,6 +5,7 @@ import httpx
 import psycopg
 from pydantic import BaseModel, ValidationError
 
+from app.guardrails.policy import PolicyViolationError
 from app.ingestion.exceptions import (
     GitHubAPIError,
     IngestionError,
@@ -91,6 +92,14 @@ def map_exception_to_error(exc: Exception) -> MCPErrorPayload:
             code=exc.code,
             message=sanitize_error_message(exc.message),
             retryable=exc.retryable,
+            hint=sanitize_error_message(exc.hint) if exc.hint else "",
+        )
+
+    if isinstance(exc, PolicyViolationError):
+        return MCPErrorPayload(
+            code=exc.code,
+            message=sanitize_error_message(exc.detail),
+            retryable=False,
             hint=sanitize_error_message(exc.hint) if exc.hint else "",
         )
 

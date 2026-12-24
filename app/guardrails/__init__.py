@@ -6,6 +6,15 @@ from app.guardrails.injection import (
     downweight_confidence,
     scan_text_for_injection,
 )
+from app.guardrails.policy import (
+    ALLOWED_FETCH_HOSTS,
+    ALLOWED_HTTP_METHODS,
+    ALLOWED_READ_ONLY_TOOLS,
+    ALLOWED_REPO_HOSTS,
+    DEFAULT_POLICY,
+    PermissionPolicy,
+    PolicyViolationError,
+)
 from app.guardrails.redaction import (
     REDACTED,
     REDACTED_EMAIL,
@@ -20,10 +29,17 @@ from app.guardrails.untrusted import (
 )
 
 __all__ = [
+    "ALLOWED_FETCH_HOSTS",
+    "ALLOWED_HTTP_METHODS",
+    "ALLOWED_READ_ONLY_TOOLS",
+    "ALLOWED_REPO_HOSTS",
+    "DEFAULT_POLICY",
     "InjectionCategory",
     "InjectionMatch",
     "InjectionScanResult",
     "InjectionSeverity",
+    "PermissionPolicy",
+    "PolicyViolationError",
     "REDACTED",
     "REDACTED_EMAIL",
     "UNTRUSTED_DATA_INSTRUCTION",

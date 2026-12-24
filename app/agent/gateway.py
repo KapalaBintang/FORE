@@ -5,6 +5,7 @@ from mcp import types
 from pydantic import BaseModel, Field
 
 from app.agent.context import estimate_tokens_conservative
+from app.guardrails.policy import DEFAULT_POLICY
 from app.mcp_server.errors import MCPErrorPayload, MCPToolError, map_exception_to_error
 from app.mcp_server.server import MCPServerContext, ToolSpec
 from app.mcp_server.tools import build_all_tools
@@ -39,6 +40,7 @@ class InProcessToolGateway:
         tools: list[ToolSpec] | None = None,
     ) -> None:
         self._context = context
+        self._custom_tools = tools is not None
         registered = tools if tools is not None else build_all_tools(context)
         self._tools: dict[str, ToolSpec] = {spec.name: spec for spec in registered}
 
@@ -48,6 +50,10 @@ class InProcessToolGateway:
 
     async def call(self, tool_name: str, arguments: dict[str, Any]) -> ToolResult:
         try:
+            DEFAULT_POLICY.check_tool_call(
+                tool_name,
+                allow_custom_read_only=self._custom_tools,
+            )
             spec = self._tools.get(tool_name)
             if spec is None:
                 raise MCPToolError(
@@ -86,6 +92,7 @@ class McpToolGateway:
 
     async def call(self, tool_name: str, arguments: dict[str, Any]) -> ToolResult:
         try:
+            DEFAULT_POLICY.check_tool_call(tool_name)
             raw = await self._session.call_tool(tool_name, arguments)
         except Exception as exc:
             return ToolResult(
