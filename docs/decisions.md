@@ -64,3 +64,74 @@ In `evals/report_metrics.py`, `groundedness_rate` counts a reported finding as g
 
 ### 17. Gold dataset adjustments from ingest coverage before any FORE run
 Before any formal evaluation (FORE) run on those cases, gold labels in `evals/datasets/cases.jsonl` for `rich-13.7.0-13.7.1`, `click-8.1.6-8.1.7`, `idna-3.6-3.7`, `certifi-2023.5.7-2023.7.22`, `iniconfig-1.1.1-2.0.0`, and `flask-2.3.3-3.0.0` were adjusted based on deterministic ingest coverage and dataset schema rules (`eval-validate`), without inspecting any model output on those cases.
+
+---
+
+## Core Architecture Decisions (Skeleton)
+
+> Fill each **Measured evidence** section from real evaluation runs and observations.
+
+### D1. Narrow scope (Python package upgrade risk) vs. generic repository Q&A
+- **Context:** Generic repo chatbots are hard to evaluate rigorously because there is no unambiguous ground truth for open-ended questions.
+- **Options:**
+  1. Build a general-purpose repository assistant.
+  2. Scope v1 strictly to PyPI-to-GitHub Python package upgrade risk reports with cited findings and explicit coverage.
+- **Choice:** Narrow v1 scope to Python package upgrade risk reports (`from_version -> to_version`) backed by public PyPI and GitHub sources.
+- **Measured evidence:** _TBD_
+
+### D2. Deterministic signals (metadata + AST API diff) before LLM classification
+- **Context:** Many breaking changes (dropped `requires_python`, dependency constraint changes, removed public functions/classes/parameters) can be detected statically without LLM hallucination or quota cost.
+- **Options:**
+  1. Rely purely on LLM extraction from changelogs and diffs.
+  2. Run deterministic PyPI metadata and AST public API diffs first (`app/signals/`), then pass LLM classification alongside deterministic symbol grounding.
+- **Choice:** Compute deterministic metadata and AST API diffs first without LLM calls, emit structured deterministic findings, and ground LLM findings/steps against the captured public API.
+- **Measured evidence:** _TBD (compare `agent` vs `agent+signals` recall, symbol recall, and precision)_
+
+### D3. Explicit LangGraph `StateGraph` vs. prebuilt ReAct agent
+- **Context:** Free-tier LLM models have strict request/token/latency limits and variable tool-calling reliability; hidden tool loops risk runaway requests and opaque failures.
+- **Options:**
+  1. Use a prebuilt ReAct loop (`create_react_agent`).
+  2. Build an explicit `StateGraph` (`resolve -> plan -> parallel collect -> gather -> signals -> classify -> assess_regressions -> assess -> followup -> synthesize -> verify -> finalize`) with typed state, deterministic planning, and hard step/request/token/time budgets.
+- **Choice:** Explicit LangGraph `StateGraph` with deterministic parallel collection (`Send`), bounded single follow-up, single batched verification, and explicit `stop_reason`.
+- **Measured evidence:** _TBD (mean requests/report, unhandled tool error rate, p50/p95 latency)_
+
+### D4. Verdict `unknown` on low coverage instead of guessing `low`
+- **Context:** Calling an upgrade `low` risk when releases, changelogs, or tag mappings are missing misleads developers into merging breaking upgrades.
+- **Options:**
+  1. Let the LLM guess a verdict from whatever partial text is available.
+  2. Enforce a deterministic coverage rule (`enforce_coverage_rule`) that forces `verdict: "unknown"` whenever tags fail to map or core sources are missing.
+- **Choice:** Enforce `verdict: "unknown"` deterministically on low coverage; never emit `low` without adequate evidence.
+- **Measured evidence:** _TBD (coverage honesty score across low-coverage cases)_
+
+### D5. Retrieval strategy: hybrid (vector + Postgres FTS) + optional cross-encoder reranker
+- **Context:** Exact symbol names (e.g., `HTTPAdapter.send`, `proxies`, `ParamSpec`) often match poorly on dense vector similarity alone, while semantic queries miss keyword-only search.
+- **Options:**
+  1. Dense vector search only (`pgvector` HNSW).
+  2. Keyword full-text search only (Postgres `tsvector`).
+  3. Hybrid retrieval via Reciprocal Rank Fusion (RRF), with an optional local cross-encoder reranker (`BAAI/bge-reranker-v2-m3`).
+- **Choice:** Hybrid vector + Postgres FTS with RRF as the default retrieval path and an optional local reranker behind configuration.
+- **Measured evidence:** _TBD (Hit@5, MRR, and p50 latency across `evals/experiments/01..04`)_
+
+### D6. OpenRouter `:free` models with response cache and replay-mode CI gate
+- **Context:** Keeping development and evaluation at \$0 token cost requires working within OpenRouter's free-tier limits (20 req/min, 50 req/day default) and rotating model availability.
+- **Options:**
+  1. Hardcode a paid frontier model and run live LLM calls on every CI push.
+  2. Route all calls through `app/llm` with configurable `:free` model IDs, fallback models, 429 backoff, a local daily quota guard, and a Postgres response cache supporting strict `replay` mode in CI (live runs via manual `workflow_dispatch` only).
+- **Choice:** Configurable `:free` models behind `app/llm`, `readwrite` cache for local eval resumption, and strict `replay` mode with a frozen smoke fixture for automated CI gating.
+- **Measured evidence:** _TBD (free model comparison table and CI gate runtime)_
+
+### D7. Guardrails: down-weight injection-flagged tool results rather than silently dropping
+- **Context:** Untrusted GitHub issues, PRs, and release notes can contain prompt-injection strings, but legitimate security changelogs may also contain similar phrasing.
+- **Options:**
+  1. Silently drop any evidence item matching an injection regex.
+  2. Wrap all upstream text in delimited `<untrusted_data>` blocks with breakout escaping, flag and log suspicious items, down-weight their packing priority / retrieval score / finding confidence, redact secrets and emails from outputs, and enforce a single frozen read-only `PermissionPolicy` (`pypi.org`, `api.github.com`).
+- **Choice:** Flag, log, and down-weight suspicious evidence while enforcing untrusted-data boundaries, output redaction, and the central read-only host allowlist policy.
+- **Measured evidence:** _TBD (live adversarial block rate per category and false-positive rate on benign gold cases)_
+
+### D8. Hand-written gold dataset from official migration guides with frozen snapshots
+- **Context:** Generating gold findings with an LLM creates circular evaluation, and live GitHub issues/PRs mutate over time.
+- **Options:**
+  1. LLM-generated synthetic gold findings evaluated against live GitHub APIs.
+  2. Human-written gold findings from official changelogs/migration guides paired with frozen schema-v2 JSONL snapshots and a locked `dev` / `test` split ledger.
+- **Choice:** Human-written gold cases, frozen dated snapshots with SHA-256 verification (`eval-validate`), and a test-split ledger guard (`evals/results/test_split_runs.jsonl`).
+- **Measured evidence:** _TBD (human vs LLM judge agreement rate and final `test`-split scores)_
