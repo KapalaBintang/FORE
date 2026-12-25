@@ -84,13 +84,13 @@ services:
       - langfuse_clickhouse_data:/var/lib/clickhouse
       - langfuse_clickhouse_logs:/var/log/clickhouse-server
     healthcheck:
-      test: [ "CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:8123/ping" ]
+      test: [ "CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://127.0.0.1:8123/ping" ]
       interval: 5s
       timeout: 5s
       retries: 10
 
   langfuse-redis:
-    image: redis:7-alpine
+    image: redis:alpine
     profiles: ["obs"]
     # LOCAL DEVELOPMENT ONLY internal Redis password.
     command: --requirepass langfuseredis
@@ -103,21 +103,25 @@ services:
       retries: 10
 
   langfuse-minio:
-    image: cgr.dev/chainguard/minio:latest
+    image: chrislusf/seaweedfs:latest
     profiles: ["obs"]
-    entrypoint: sh
-    command: -c "mkdir -p /data/langfuse && minio server --address ':9000' --console-address ':9001' /data"
+    entrypoint: /bin/sh
+    command:
+      - -c
+      - >-
+        printf '{"identities":[{"name":"minio","credentials":[{"accessKey":"%s","secretKey":"%s"}],"actions":["Admin","Read","Write","List","Tagging"]}]}' "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD" > /tmp/s3.json
+        && exec weed server -dir=/data -filer -s3 -s3.port=9000 -s3.config=/tmp/s3.json
     environment:
-      # LOCAL DEVELOPMENT ONLY internal MinIO credentials.
+      # LOCAL DEVELOPMENT ONLY internal S3 object-store credentials.
       MINIO_ROOT_USER: minio
       MINIO_ROOT_PASSWORD: miniosecret
     volumes:
       - langfuse_minio_data:/data
     healthcheck:
-      test: [ "CMD", "mc", "ready", "local" ]
+      test: [ "CMD-SHELL", "nc -z 127.0.0.1 9000" ]
       interval: 5s
       timeout: 5s
-      retries: 10
+      retries: 15
 
   langfuse-worker:
     image: docker.io/langfuse/langfuse-worker:3
