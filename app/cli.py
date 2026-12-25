@@ -72,6 +72,12 @@ from evals.runner import (
     run_retrieval_eval,
 )
 from evals.schema import SplitFilter, load_eval_cases
+from evals.thresholds import (
+    DEFAULT_THRESHOLDS_PATH,
+    check_eval_thresholds,
+    format_threshold_report,
+    load_thresholds,
+)
 from evals.validate import (
     DatasetValidationError,
     compute_file_sha256,
@@ -974,6 +980,20 @@ def eval_cmd(
             help="Allow rerunning split=test for an already-recorded prompt/config hash.",
         ),
     ] = False,
+    check: Annotated[
+        bool,
+        typer.Option(
+            "--check",
+            help="Fail with exit code 1 if any gated metric falls below thresholds.",
+        ),
+    ] = False,
+    thresholds: Annotated[
+        Path,
+        typer.Option(
+            "--thresholds",
+            help="Path to YAML threshold config used with --check.",
+        ),
+    ] = DEFAULT_THRESHOLDS_PATH,
 ) -> None:
     """Run retrieval or report evaluation over a JSONL dataset."""
     settings = get_settings()
@@ -984,6 +1004,7 @@ def eval_cmd(
     )
 
     try:
+        threshold_cfg = load_thresholds(thresholds) if check else None
         output, result_path = _execute_eval(
             settings,
             suite=suite,
@@ -1017,6 +1038,12 @@ def eval_cmd(
     if isinstance(output, RetrievalEvalOutput):
         typer.echo(format_retrieval_table(output))
         typer.echo(f"\nResults written to {result_path}")
+        if check and threshold_cfg is not None:
+            gate = check_eval_thresholds(output, threshold_cfg, thresholds_path=thresholds)
+            typer.echo("")
+            typer.echo(format_threshold_report(gate))
+            if not gate.passed:
+                raise typer.Exit(code=1)
     elif isinstance(output, list):
         typer.echo(
             format_report_comparison_markdown(
@@ -1027,9 +1054,25 @@ def eval_cmd(
             )
         )
         typer.echo(f"Comparison report written to {result_path}")
+        if check and threshold_cfg is not None:
+            any_failed = False
+            for mode_out in output:
+                gate = check_eval_thresholds(mode_out, threshold_cfg, thresholds_path=thresholds)
+                typer.echo("")
+                typer.echo(format_threshold_report(gate))
+                if not gate.passed:
+                    any_failed = True
+            if any_failed:
+                raise typer.Exit(code=1)
     else:
         typer.echo(format_report_table(output))
         typer.echo(f"\nResults written to {result_path}")
+        if check and threshold_cfg is not None:
+            gate = check_eval_thresholds(output, threshold_cfg, thresholds_path=thresholds)
+            typer.echo("")
+            typer.echo(format_threshold_report(gate))
+            if not gate.passed:
+                raise typer.Exit(code=1)
 
 
 @app.command(name="eval-validate")

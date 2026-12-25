@@ -1,0 +1,15 @@
+# Minimum quality thresholds for CI regression gating (`repo-analyst eval --check`).
+# Finding recall is gated first; update these thresholds intentionally via PR
+# as retrieval and agent quality improve.
+
+report:
+  # Primary gated metric: finding recall against hand-verified gold findings.
+  mean_finding_recall: 0.50
+  mean_citation_accuracy: 0.40
+  mean_groundedness_rate: 0.40
+  # Applied only when coverage_honest_total > 0 in the evaluated split.
+  coverage_honesty_rate: 0.90
+
+retrieval:
+  mean_hit_rate_at_k: 0.50
+  mean_mrr: 0.30
