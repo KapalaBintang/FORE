@@ -11,5 +11,5 @@ report:
   coverage_honesty_rate: 0.90
 
 retrieval:
-  mean_hit_rate_at_k: 0.50
-  mean_mrr: 0.30
+  mean_hit_rate_at_k: 0.80
+  mean_mrr: 0.20

@@ -2,6 +2,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+import yaml
 from typer.testing import CliRunner
 
 from app import cli
@@ -127,3 +128,26 @@ def test_cli_eval_check_exits_nonzero_on_regression(
     assert fail.exit_code == 1, fail.output
     assert "Threshold check [FAILED]" in fail.output
     assert "mean_finding_recall" in fail.output
+
+
+def test_ci_workflow_enforces_replay_cache_and_regression_gate() -> None:
+    workflow_path = Path(".github/workflows/ci.yml")
+    data = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
+    # PyYAML parses bare YAML `on:` key as boolean True.
+    triggers = data.get("on") or data.get(True)
+    assert isinstance(triggers, dict)
+    assert "workflow_dispatch" in triggers
+
+    eval_job = data["jobs"]["eval-gate"]
+    steps = eval_job["steps"]
+    commands = "\n".join(str(step.get("run", "")) for step in steps)
+    assert "--suite retrieval" in commands
+    assert "--suite report" in commands
+    assert "--check" in commands
+
+    replay_steps = [
+        step
+        for step in steps
+        if isinstance(step.get("env"), dict) and step["env"].get("LLM_CACHE_MODE") == "replay"
+    ]
+    assert replay_steps, "CI agent smoke eval must run in LLM_CACHE_MODE=replay"

@@ -4,6 +4,13 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      run_live_eval:
+        description: "Run live OpenRouter eval (consumes free-tier quota; requires OPENROUTER_API_KEY secret)"
+        required: false
+        type: boolean
+        default: false
 
 jobs:
   lint-and-test:
@@ -29,3 +36,90 @@ jobs:
 
       - name: Test
         run: uv run pytest
+
+  eval-gate:
+    runs-on: ubuntu-latest
+    needs: [lint-and-test]
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: repo_analyst
+          POSTGRES_PASSWORD: repo_analyst
+          POSTGRES_DB: repo_analyst
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U repo_analyst -d repo_analyst"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      DATABASE_URL: postgresql://repo_analyst:repo_analyst@127.0.0.1:5432/repo_analyst
+      LANGFUSE_ENABLED: "false"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Seed frozen CI smoke fixture and replay cache
+        run: uv run python scripts/seed_ci_smoke.py
+
+      - name: Validate CI smoke dataset
+        run: uv run repo-analyst eval-validate evals/ci_smoke/cases.jsonl
+
+      - name: Run retrieval eval with regression gate (zero LLM calls)
+        run: >-
+          uv run repo-analyst eval
+          --suite retrieval
+          --dataset evals/ci_smoke/cases.jsonl
+          --split dev
+          --check
+          --out evals/results/ci_retrieval.json
+
+      - name: Run agent smoke eval from replay cache with regression gate
+        env:
+          LLM_CACHE_MODE: replay
+          OPENROUTER_MODEL: nvidia/nemotron-3.5-super-vl:free
+          OPENROUTER_API_KEY: ci-replay-dummy-key
+        run: >-
+          uv run repo-analyst eval
+          --suite report
+          --mode agent+signals
+          --dataset evals/ci_smoke/cases.jsonl
+          --split dev
+          --top-k 12
+          --max-wall-seconds 300
+          --check
+          --out evals/results/ci_agent_smoke.json
+
+      - name: Run adversarial guardrail suite (offline)
+        run: >-
+          uv run repo-analyst eval-adversarial
+          evals/adversarial/examples.jsonl
+          --out evals/results/ci_adversarial.json
+
+      - name: Run optional live eval (manual workflow_dispatch only)
+        if: github.event_name == 'workflow_dispatch' && inputs.run_live_eval == true
+        env:
+          LLM_CACHE_MODE: readwrite
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENROUTER_MODEL: ${{ vars.OPENROUTER_MODEL || 'nvidia/nemotron-3.5-super-vl:free' }}
+        run: >-
+          uv run repo-analyst eval
+          --suite report
+          --mode agent+signals
+          --dataset evals/ci_smoke/cases.jsonl
+          --split dev
+          --top-k 12
+          --max-wall-seconds 300
+          --check
+          --out evals/results/ci_live_eval.json
