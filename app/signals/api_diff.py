@@ -21,11 +21,82 @@ from app.report.schema import (
 )
 from app.retrieval.urls import normalize_url
 from app.signals.models import SignalBatch
-from app.signals.symbol_map import build_public_symbol_map, normalize_module_path
+from app.signals.symbol_map import (
+    ExportedSymbol,
+    build_public_symbol_map,
+    module_qualname,
+    normalize_module_path,
+    resolve_relative_import_candidates,
+)
 
 OUT_OF_SCOPE_NOTE = (
     "Out of scope for AST public API diff: class attributes, module-level constants, "
     "type annotations, and runtime behavior changes."
+)
+
+_BUILTIN_NON_PACKAGE_BASES: frozenset[str] = frozenset(
+    {
+        "object",
+        "BaseException",
+        "Exception",
+        "ArithmeticError",
+        "AssertionError",
+        "AttributeError",
+        "BufferError",
+        "EOFError",
+        "ImportError",
+        "LookupError",
+        "IndexError",
+        "KeyError",
+        "MemoryError",
+        "NameError",
+        "OSError",
+        "ReferenceError",
+        "RuntimeError",
+        "NotImplementedError",
+        "StopIteration",
+        "StopAsyncIteration",
+        "SyntaxError",
+        "SystemError",
+        "TypeError",
+        "ValueError",
+        "UnicodeError",
+        "UnicodeDecodeError",
+        "UnicodeEncodeError",
+        "Warning",
+        "UserWarning",
+        "DeprecationWarning",
+        "PendingDeprecationWarning",
+        "RuntimeWarning",
+        "FutureWarning",
+        "dict",
+        "list",
+        "set",
+        "frozenset",
+        "tuple",
+        "str",
+        "bytes",
+        "bytearray",
+        "int",
+        "float",
+        "bool",
+        "type",
+    }
+)
+
+_MARKER_IMPORT_BASES: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("typing", "Generic"),
+        ("typing_extensions", "Generic"),
+        ("typing", "Protocol"),
+        ("typing_extensions", "Protocol"),
+        ("typing", "NamedTuple"),
+        ("typing_extensions", "NamedTuple"),
+        ("typing", "TypedDict"),
+        ("typing_extensions", "TypedDict"),
+        ("abc", "ABC"),
+        *(("builtins", name) for name in _BUILTIN_NON_PACKAGE_BASES),
+    }
 )
 
 ParamKind = Literal["posonly", "positional_or_keyword", "vararg", "kwonly", "varkw"]
@@ -60,12 +131,18 @@ class ClassSpec:
     name: str
     methods: dict[str, FuncSpec] = field(default_factory=dict)
     bases: list[str] = field(default_factory=list)
+    has_dynamic_base: bool = False
 
 
 @dataclass(slots=True)
 class ModuleAPI:
     functions: dict[str, FuncSpec] = field(default_factory=dict)
     classes: dict[str, ClassSpec] = field(default_factory=dict)
+    relative_imports: dict[str, tuple[str | None, str, int]] = field(default_factory=dict)
+    absolute_imports: dict[str, tuple[str, str]] = field(default_factory=dict)
+    module_imports: dict[str, str] = field(default_factory=dict)
+    local_aliases: dict[str, str] = field(default_factory=dict)
+    star_imports: list[tuple[str | None, int]] = field(default_factory=list)
 
 
 def _extract_dunder_all(tree: ast.Module) -> set[str] | None:
@@ -167,8 +244,23 @@ def _extract_func_spec(
     )
 
 
+def _extract_dotted_name(node: ast.expr) -> str | None:
+    """Return dotted name for Name / Attribute / Subscript[Name|Attribute], else None."""
+    target: ast.expr = node
+    while isinstance(target, ast.Subscript):
+        target = target.value
+    parts: list[str] = []
+    while isinstance(target, ast.Attribute):
+        parts.append(target.attr)
+        target = target.value
+    if isinstance(target, ast.Name):
+        parts.append(target.id)
+        return ".".join(reversed(parts))
+    return None
+
+
 def extract_all_module_defs(source: str) -> ModuleAPI:
-    """Parse Python source with ast and extract all top-level defs and public class methods."""
+    """Parse Python source with ast and extract top-level defs, imports, and class bases."""
     tree = ast.parse(source)
     api = ModuleAPI()
     for node in tree.body:
@@ -182,12 +274,48 @@ def extract_all_module_defs(source: str) -> ModuleAPI:
                 ):
                     methods[item.name] = _extract_func_spec(item, drop_self=True)
             bases: list[str] = []
+            has_dynamic_base = False
             for base in node.bases:
-                if isinstance(base, ast.Name):
-                    bases.append(base.id)
-                elif isinstance(base, ast.Attribute):
-                    bases.append(base.attr)
-            api.classes[node.name] = ClassSpec(name=node.name, methods=methods, bases=bases)
+                dotted = _extract_dotted_name(base)
+                if dotted is not None:
+                    bases.append(dotted)
+                else:
+                    has_dynamic_base = True
+            api.classes[node.name] = ClassSpec(
+                name=node.name,
+                methods=methods,
+                bases=bases,
+                has_dynamic_base=has_dynamic_base,
+            )
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name == "*":
+                    api.star_imports.append((node.module, node.level))
+                    continue
+                bound = alias.asname or alias.name
+                if node.level >= 1:
+                    api.relative_imports[bound] = (node.module, alias.name, node.level)
+                elif node.module:
+                    api.absolute_imports[bound] = (node.module, alias.name)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.asname:
+                    api.module_imports[alias.asname] = alias.name
+                else:
+                    top = alias.name.split(".", 1)[0]
+                    api.module_imports[top] = top
+        elif isinstance(node, ast.Assign):
+            if isinstance(node.value, ast.Name):
+                for target in node.targets:
+                    if isinstance(target, ast.Name) and target.id != "__all__":
+                        api.local_aliases[target.id] = node.value.id
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id != "__all__"
+            and isinstance(node.value, ast.Name)
+        ):
+            api.local_aliases[node.target.id] = node.value.id
     return api
 
 
@@ -564,6 +692,10 @@ def diff_public_api(
 
     # Cache parsed definitions per (side, path) so each defining module is parsed at most once.
     defs_cache: dict[tuple[str, str], ModuleAPI | None] = {}
+    qual_to_path: dict[str, dict[str, str]] = {
+        "from": {module_qualname(p): p for p in sorted(from_files)},
+        "to": {module_qualname(p): p for p in sorted(to_files)},
+    }
 
     def _get_defs(side: str, path: str) -> ModuleAPI | None:
         cache_key = (side, path)
@@ -586,6 +718,175 @@ def diff_public_api(
         defs_cache[cache_key] = parsed
         return parsed
 
+    def _follow_symbol_to_class(
+        side: str,
+        module_path: str,
+        sym_name: str,
+        *,
+        depth: int = 0,
+        visited: set[tuple[str, str]] | None = None,
+    ) -> tuple[tuple[str, str] | None, bool]:
+        """Resolve a symbol reference to ((defining_path, cls_name), is_known_non_package)."""
+        if depth > 8:
+            return None, False
+        seen = visited if visited is not None else set()
+        state = (module_path, sym_name)
+        if state in seen:
+            return None, False
+        seen.add(state)
+
+        defs = _get_defs(side, module_path)
+        if defs is None:
+            return None, False
+
+        if sym_name in defs.classes:
+            return (module_path, sym_name), False
+
+        if sym_name in defs.local_aliases:
+            return _follow_symbol_to_class(
+                side, module_path, defs.local_aliases[sym_name], depth=depth + 1, visited=seen
+            )
+
+        side_files = from_files if side == "from" else to_files
+        if sym_name in defs.relative_imports:
+            mod, imp_name, level = defs.relative_imports[sym_name]
+            for cand_path, cand_sym in resolve_relative_import_candidates(
+                module_path, mod, imp_name, level
+            ):
+                if cand_path in side_files and cand_sym:
+                    return _follow_symbol_to_class(
+                        side, cand_path, cand_sym, depth=depth + 1, visited=seen
+                    )
+            return None, False
+
+        if sym_name in defs.absolute_imports:
+            mod, imp_name = defs.absolute_imports[sym_name]
+            if (mod, imp_name) in _MARKER_IMPORT_BASES:
+                return None, True
+            target_path = qual_to_path[side].get(mod)
+            if target_path is not None:
+                return _follow_symbol_to_class(
+                    side, target_path, imp_name, depth=depth + 1, visited=seen
+                )
+            return None, False
+
+        for star_mod, star_level in defs.star_imports:
+            target_path = None
+            if star_level >= 1:
+                cands = resolve_relative_import_candidates(
+                    module_path, star_mod, "__init__", star_level
+                )[:2]
+                target_path = next((p for p, _ in cands if p in side_files), None)
+            elif star_mod:
+                target_path = qual_to_path[side].get(star_mod)
+            if target_path is not None:
+                res = _follow_symbol_to_class(
+                    side, target_path, sym_name, depth=depth + 1, visited=seen
+                )
+                if res[0] is not None or res[1]:
+                    return res
+
+        if sym_name in _BUILTIN_NON_PACKAGE_BASES:
+            return None, True
+        return None, False
+
+    def _resolve_base_expr(
+        side: str,
+        module_path: str,
+        base_expr: str,
+    ) -> tuple[tuple[str, str] | None, bool]:
+        defs = _get_defs(side, module_path)
+        if defs is None:
+            return None, False
+
+        if "." not in base_expr:
+            return _follow_symbol_to_class(side, module_path, base_expr)
+
+        head, tail = base_expr.split(".", 1)
+        side_files = from_files if side == "from" else to_files
+        full_dotted: str | None = None
+
+        if head in defs.module_imports:
+            full_dotted = f"{defs.module_imports[head]}.{tail}"
+        elif head in defs.absolute_imports:
+            mod, imp_name = defs.absolute_imports[head]
+            full_dotted = f"{mod}.{imp_name}.{tail}"
+        elif head in defs.relative_imports:
+            mod, imp_name, level = defs.relative_imports[head]
+            cands = resolve_relative_import_candidates(module_path, mod, imp_name, level)
+            # First check if head is a submodule (cand_sym == "").
+            for cand_path, cand_sym in cands:
+                if not cand_sym and cand_path in side_files:
+                    sub_qual = module_qualname(cand_path)
+                    full_dotted = f"{sub_qual}.{tail}"
+                    break
+            if full_dotted is None and cands:
+                # Even if subpackage __init__.py is absent, compute its dotted qualname.
+                sub_cand = next((p for p, s in cands if not s), cands[0][0])
+                full_dotted = f"{module_qualname(sub_cand)}.{tail}"
+        else:
+            full_dotted = base_expr
+
+        mod_part, _, cls_part = full_dotted.rpartition(".")
+        if (mod_part, cls_part) in _MARKER_IMPORT_BASES:
+            return None, True
+        target_path = qual_to_path[side].get(mod_part)
+        if target_path is not None:
+            return _follow_symbol_to_class(side, target_path, cls_part)
+        return None, False
+
+    def _collect_class_methods(
+        side: str,
+        module_path: str,
+        cls_name: str,
+        *,
+        depth: int = 0,
+        visited: set[tuple[str, str]] | None = None,
+    ) -> tuple[dict[str, tuple[FuncSpec, str]], list[str]]:
+        """Collect class and inherited methods as {meth: (spec, path)} plus unresolved bases."""
+        if depth > 8:
+            return {}, [f"{cls_name} (max inheritance depth)"]
+        seen = visited if visited is not None else set()
+        key = (module_path, cls_name)
+        if key in seen:
+            return {}, []
+        seen = seen | {key}
+
+        defs = _get_defs(side, module_path)
+        if defs is None:
+            return {}, [cls_name]
+        cls_spec = defs.classes.get(cls_name)
+        if cls_spec is None:
+            return {}, [cls_name]
+
+        collected: dict[str, tuple[FuncSpec, str]] = {}
+        unresolved_bases: list[str] = []
+        if cls_spec.has_dynamic_base:
+            unresolved_bases.append("<dynamic base>")
+
+        # Walk bases right-to-left so earlier bases take precedence over later ones.
+        for base_expr in reversed(cls_spec.bases):
+            resolved, is_known_non_pkg = _resolve_base_expr(side, module_path, base_expr)
+            if is_known_non_pkg:
+                continue
+            if resolved is None:
+                if base_expr not in unresolved_bases:
+                    unresolved_bases.append(base_expr)
+                continue
+            base_path, base_cls = resolved
+            base_methods, base_unresolved = _collect_class_methods(
+                side, base_path, base_cls, depth=depth + 1, visited=seen
+            )
+            collected.update(base_methods)
+            for ub in base_unresolved:
+                if ub not in unresolved_bases:
+                    unresolved_bases.append(ub)
+
+        # Subclass methods override inherited ones.
+        for meth_name, meth_spec in cls_spec.methods.items():
+            collected[meth_name] = (meth_spec, module_path)
+        return collected, unresolved_bases
+
     findings: list[Finding] = []
     evidence: list[StoredEvidence] = []
     symbols_checked = 0
@@ -594,8 +895,14 @@ def diff_public_api(
     # are grouped into one finding with a symbol list and one evidence URL per symbol.
     param_removed_groups: dict[
         str,
-        list[tuple[str, str, int | None, Sequence[str | None]]],
+        list[tuple[list[str], str, int | None, Sequence[str | None]]],
     ] = {}
+
+    def _alias_suffix(aliases: Sequence[str]) -> str:
+        if len(aliases) <= 1:
+            return ""
+        extras = ", ".join(f"`{a}`" for a in aliases[1:])
+        return f" (also exported as {extras})"
 
     def _add_finding(
         *,
@@ -665,19 +972,21 @@ def diff_public_api(
     def _record_signature_changes(
         *,
         qual_symbol: str,
+        aliases: Sequence[str],
         old_spec: FuncSpec,
         new_spec: FuncSpec,
         from_url: str | None,
         to_url: str | None,
         ev_urls: Sequence[str | None],
     ) -> None:
+        alias_list = list(aliases) if aliases else [qual_symbol]
         for cat, sev, conf, key, desc in _diff_func_signatures(qual_symbol, old_spec, new_spec):
             if key.startswith("param_removed:"):
                 param_name = key.rsplit(":", 1)[-1]
                 primary_base = normalize_url(to_url or from_url or compare_url or "")
                 line = new_spec.lineno if to_url else old_spec.lineno
                 param_removed_groups.setdefault(param_name, []).append(
-                    (qual_symbol, primary_base, line, ev_urls)
+                    (alias_list, primary_base, line, ev_urls)
                 )
                 continue
             _add_finding(
@@ -688,114 +997,108 @@ def diff_public_api(
                 symbol=qual_symbol,
                 description=desc,
                 evidence_urls=ev_urls,
+                affected_symbols=alias_list,
                 change_kind=key.split(":", 1)[0],
                 parameter_name=_extract_param_from_signal_key(key),
             )
 
-    for pub_name in sorted(from_map.symbols):
-        from_sym = from_map.symbols[pub_name]
-        to_sym = to_map.symbols.get(pub_name)
+    def _canonical_sort_key(sym: ExportedSymbol) -> tuple[int, str]:
+        return (sym.public_name.count("."), sym.public_name)
 
-        # When compare_result is available, skip untouched symbols whose files did not change.
-        if changed_pkg_paths is not None and to_sym is not None:
-            touched = (
-                from_sym.export_path in changed_pkg_paths
-                or from_sym.defining_path in changed_pkg_paths
-                or to_sym.export_path in changed_pkg_paths
-                or to_sym.defining_path in changed_pkg_paths
-                or from_sym.defining_path != to_sym.defining_path
-                or from_sym.defining_symbol != to_sym.defining_symbol
-            )
-            if not touched:
-                continue
+    to_by_def: dict[tuple[str, str], list[ExportedSymbol]] = {}
+    for sym in to_map.symbols.values():
+        to_by_def.setdefault((sym.defining_path, sym.defining_symbol), []).append(sym)
+    for syms in to_by_def.values():
+        syms.sort(key=_canonical_sort_key)
 
-        if symbols_checked >= resolved_limits.max_symbols:
-            truncated = True
-            complete = False
-            coverage_notes.append(
-                f"API diff truncated at max_symbols={resolved_limits.max_symbols}."
-            )
-            break
-        symbols_checked += 1
+    from_by_def: dict[tuple[str, str], list[ExportedSymbol]] = {}
+    for sym in from_map.symbols.values():
+        from_by_def.setdefault((sym.defining_path, sym.defining_symbol), []).append(sym)
+    for syms in from_by_def.values():
+        syms.sort(key=_canonical_sort_key)
 
-        from_def_url = from_urls.get(from_sym.defining_path) or from_urls.get(from_sym.export_path)
-        to_def_url = (
-            (to_urls.get(to_sym.defining_path) or to_urls.get(to_sym.export_path))
-            if to_sym is not None
-            else to_urls.get(from_sym.export_path)
-        )
-        ev_urls = [from_def_url, to_def_url]
+    ordered_groups = sorted(
+        from_by_def.items(),
+        key=lambda item: (_canonical_sort_key(item[1][0]), item[0]),
+    )
 
-        old_defs = _get_defs("from", from_sym.defining_path)
+    for (from_def_path, from_def_sym), group in ordered_groups:
+        old_defs = _get_defs("from", from_def_path)
         if old_defs is None:
             continue
+        old_fn = old_defs.functions.get(from_def_sym)
+        old_cls = old_defs.classes.get(from_def_sym)
 
-        old_fn = old_defs.functions.get(from_sym.defining_symbol)
-        old_cls = old_defs.classes.get(from_sym.defining_symbol)
-
-        if to_sym is None:
-            if (
-                pub_name in to_unresolved_names
-                or from_sym.defining_path in skipped_missing_to_paths
-                or from_sym.defining_path in to_syntax_errors
-                or from_sym.export_path in to_syntax_errors
+        surviving: list[ExportedSymbol] = []
+        unresolved_missing: list[ExportedSymbol] = []
+        dropped: list[ExportedSymbol] = []
+        for sym in group:
+            if sym.public_name in to_map.symbols:
+                surviving.append(sym)
+            elif (
+                sym.public_name in to_unresolved_names
+                or sym.defining_path in skipped_missing_to_paths
+                or sym.defining_path in to_syntax_errors
+                or sym.export_path in to_syntax_errors
             ):
-                complete = False
-                continue
-            if old_fn is not None:
-                desc = f"Removed public function `{pub_name}`."
-                key = f"func_removed:{pub_name}"
-            elif old_cls is not None:
-                desc = f"Removed public class `{pub_name}`."
-                key = f"class_removed:{pub_name}"
+                unresolved_missing.append(sym)
             else:
-                desc = f"Removed public symbol `{pub_name}` from package exports."
-                key = f"symbol_removed:{pub_name}"
+                dropped.append(sym)
+
+        if unresolved_missing:
+            complete = False
+
+        still_public_targets = to_by_def.get((from_def_path, from_def_sym), [])
+
+        # Case 1: symbol disappeared from all public exports (and is not public elsewhere).
+        if not surviving and not unresolved_missing and not still_public_targets and dropped:
+            if symbols_checked >= resolved_limits.max_symbols:
+                truncated = True
+                complete = False
+                coverage_notes.append(
+                    f"API diff truncated at max_symbols={resolved_limits.max_symbols}."
+                )
+                break
+            symbols_checked += 1
+
+            aliases = [s.public_name for s in dropped]
+            primary = aliases[0]
+            suffix = _alias_suffix(aliases)
+            if old_fn is not None:
+                desc = f"Removed public function `{primary}`{suffix}."
+                key = f"func_removed:{primary}"
+            elif old_cls is not None:
+                desc = f"Removed public class `{primary}`{suffix}."
+                key = f"class_removed:{primary}"
+            else:
+                desc = f"Removed public symbol `{primary}`{suffix} from package exports."
+                key = f"symbol_removed:{primary}"
+            ev_urls = [
+                from_urls.get(from_def_path) or from_urls.get(dropped[0].export_path),
+                *(to_urls.get(s.export_path) for s in dropped),
+            ]
             _add_finding(
                 category="api_removed",
                 severity="high",
                 confidence="high",
                 key=key,
-                symbol=pub_name,
+                symbol=primary,
                 description=desc,
                 evidence_urls=ev_urls,
+                affected_symbols=aliases,
             )
             continue
 
-        # Alias target changed (e.g. `from ._a import Foo as Bar` -> `from ._a import Baz as Bar`).
-        # Note: moving the same symbol between private modules is NOT a finding.
-        if from_sym.defining_symbol != to_sym.defining_symbol:
-            _add_finding(
-                category="signature_changed",
-                severity="medium",
-                confidence="medium",
-                key=f"alias_changed:{pub_name}",
-                symbol=pub_name,
-                description=(
-                    f"Public alias `{pub_name}` changed target from "
-                    f"`{from_sym.defining_symbol}` to `{to_sym.defining_symbol}`."
-                ),
-                evidence_urls=ev_urls,
+        # Case 2: dropped re-import(s) where the symbol remains public at its defining module.
+        if dropped and (still_public_targets or surviving):
+            target_candidates = still_public_targets or [
+                to_map.symbols[s.public_name] for s in surviving
+            ]
+            defining_target = next(
+                (t for t in target_candidates if t.export_path == t.defining_path),
+                target_candidates[0],
             )
-
-        new_defs = _get_defs("to", to_sym.defining_path)
-        if new_defs is None:
-            continue
-
-        new_fn = new_defs.functions.get(to_sym.defining_symbol)
-        new_cls = new_defs.classes.get(to_sym.defining_symbol)
-
-        if old_fn is not None and new_fn is not None:
-            _record_signature_changes(
-                qual_symbol=pub_name,
-                old_spec=old_fn,
-                new_spec=new_fn,
-                from_url=from_def_url,
-                to_url=to_def_url,
-                ev_urls=ev_urls,
-            )
-        elif old_cls is not None and new_cls is not None:
-            for meth_name in sorted(old_cls.methods):
+            for dropped_sym in dropped:
                 if symbols_checked >= resolved_limits.max_symbols:
                     truncated = True
                     complete = False
@@ -804,64 +1107,240 @@ def diff_public_api(
                     )
                     break
                 symbols_checked += 1
-                meth_qual = f"{pub_name}.{meth_name}"
-                if meth_name not in new_cls.methods:
-                    _add_finding(
-                        category="api_removed",
-                        severity="high",
-                        confidence="high",
-                        key=f"method_removed:{meth_qual}",
-                        symbol=meth_qual,
-                        description=f"Removed public method `{meth_qual}`.",
-                        evidence_urls=ev_urls,
+
+                export_mod = module_qualname(dropped_sym.export_path)
+                ev_urls = [
+                    from_urls.get(dropped_sym.export_path),
+                    to_urls.get(dropped_sym.export_path),
+                    to_urls.get(defining_target.defining_path),
+                ]
+                _add_finding(
+                    category="other",
+                    severity="medium",
+                    confidence="high",
+                    key=f"import_path_changed:{dropped_sym.public_name}",
+                    symbol=dropped_sym.public_name,
+                    description=(
+                        f"Import path changed: `{dropped_sym.public_name}` is no longer "
+                        f"re-exported from `{export_mod}`; still public at "
+                        f"`{defining_target.public_name}`."
+                    ),
+                    evidence_urls=ev_urls,
+                    affected_symbols=[dropped_sym.public_name],
+                    change_kind="import_path_changed",
+                )
+
+        if not surviving:
+            continue
+
+        # Case 3: diff surviving exports once per canonical (to_defining_path, to_defining_symbol).
+        by_to_def: dict[tuple[str, str], list[ExportedSymbol]] = {}
+        for from_sym in surviving:
+            to_sym = to_map.symbols[from_sym.public_name]
+            by_to_def.setdefault((to_sym.defining_path, to_sym.defining_symbol), []).append(
+                from_sym
+            )
+
+        for (to_def_path, to_def_sym), sub_group in sorted(
+            by_to_def.items(),
+            key=lambda item: (_canonical_sort_key(item[1][0]), item[0]),
+        ):
+            aliases = [s.public_name for s in sub_group]
+            primary = aliases[0]
+            primary_from = sub_group[0]
+            primary_to = to_map.symbols[primary]
+
+            # Alias target changed (e.g. `from ._a import Foo as Bar` -> `Baz as Bar`).
+            # Note: moving the same symbol between private modules is NOT a finding.
+            if from_def_sym != to_def_sym:
+                if symbols_checked >= resolved_limits.max_symbols:
+                    truncated = True
+                    complete = False
+                    coverage_notes.append(
+                        f"API diff truncated at max_symbols={resolved_limits.max_symbols}."
                     )
+                    break
+                symbols_checked += 1
+                ev_urls = [
+                    from_urls.get(from_def_path) or from_urls.get(primary_from.export_path),
+                    to_urls.get(to_def_path) or to_urls.get(primary_to.export_path),
+                ]
+                _add_finding(
+                    category="signature_changed",
+                    severity="medium",
+                    confidence="medium",
+                    key=f"alias_changed:{primary}",
+                    symbol=primary,
+                    description=(
+                        f"Public alias `{primary}`{_alias_suffix(aliases)} changed target from "
+                        f"`{from_def_sym}` to `{to_def_sym}`."
+                    ),
+                    evidence_urls=ev_urls,
+                    affected_symbols=aliases,
+                )
+
+            new_defs = _get_defs("to", to_def_path)
+            if new_defs is None:
+                continue
+
+            new_fn = new_defs.functions.get(to_def_sym)
+            new_cls = new_defs.classes.get(to_def_sym)
+
+            new_cls_methods: dict[str, tuple[FuncSpec, str]] = {}
+            new_unresolved_bases: list[str] = []
+            if old_cls is not None and new_cls is not None:
+                new_cls_methods, new_unresolved_bases = _collect_class_methods(
+                    "to", to_def_path, to_def_sym
+                )
+
+            # Skip untouched symbols whose defining, export, and base files did not change.
+            if changed_pkg_paths is not None:
+                base_paths = {p for _, p in new_cls_methods.values()}
+                touched = (
+                    from_def_path in changed_pkg_paths
+                    or to_def_path in changed_pkg_paths
+                    or from_def_path != to_def_path
+                    or from_def_sym != to_def_sym
+                    or any(s.export_path in changed_pkg_paths for s in sub_group)
+                    or any(
+                        to_map.symbols[s.public_name].export_path in changed_pkg_paths
+                        for s in sub_group
+                    )
+                    or bool(base_paths & changed_pkg_paths)
+                )
+                if not touched:
                     continue
+
+            if symbols_checked >= resolved_limits.max_symbols:
+                truncated = True
+                complete = False
+                coverage_notes.append(
+                    f"API diff truncated at max_symbols={resolved_limits.max_symbols}."
+                )
+                break
+            symbols_checked += 1
+
+            from_def_url = from_urls.get(from_def_path) or from_urls.get(primary_from.export_path)
+            to_def_url = to_urls.get(to_def_path) or to_urls.get(primary_to.export_path)
+            ev_urls = [from_def_url, to_def_url]
+
+            if old_fn is not None and new_fn is not None:
                 _record_signature_changes(
-                    qual_symbol=meth_qual,
-                    old_spec=old_cls.methods[meth_name],
-                    new_spec=new_cls.methods[meth_name],
+                    qual_symbol=primary,
+                    aliases=aliases,
+                    old_spec=old_fn,
+                    new_spec=new_fn,
                     from_url=from_def_url,
                     to_url=to_def_url,
                     ev_urls=ev_urls,
                 )
-        elif (old_fn is not None and new_cls is not None) or (
-            old_cls is not None and new_fn is not None
-        ):
-            _add_finding(
-                category="signature_changed",
-                severity="high",
-                confidence="high",
-                key=f"kind_changed:{pub_name}",
-                symbol=pub_name,
-                description=f"Public symbol `{pub_name}` changed between function and class.",
-                evidence_urls=ev_urls,
-            )
+            elif old_cls is not None and new_cls is not None:
+                unverified_removed_methods: list[str] = []
+                for meth_name in sorted(old_cls.methods):
+                    if symbols_checked >= resolved_limits.max_symbols:
+                        truncated = True
+                        complete = False
+                        coverage_notes.append(
+                            f"API diff truncated at max_symbols={resolved_limits.max_symbols}."
+                        )
+                        break
+                    symbols_checked += 1
+                    meth_aliases = [f"{a}.{meth_name}" for a in aliases]
+                    meth_primary = meth_aliases[0]
+                    if meth_name not in new_cls_methods:
+                        if new_unresolved_bases:
+                            unverified_removed_methods.append(meth_name)
+                            continue
+                        _add_finding(
+                            category="api_removed",
+                            severity="high",
+                            confidence="high",
+                            key=f"method_removed:{meth_primary}",
+                            symbol=meth_primary,
+                            description=(
+                                f"Removed public method `{meth_primary}`"
+                                f"{_alias_suffix(meth_aliases)}."
+                            ),
+                            evidence_urls=ev_urls,
+                            affected_symbols=meth_aliases,
+                        )
+                        continue
+                    new_meth_spec, new_meth_path = new_cls_methods[meth_name]
+                    meth_to_url = to_urls.get(new_meth_path) or to_def_url
+                    _record_signature_changes(
+                        qual_symbol=meth_primary,
+                        aliases=meth_aliases,
+                        old_spec=old_cls.methods[meth_name],
+                        new_spec=new_meth_spec,
+                        from_url=from_def_url,
+                        to_url=meth_to_url,
+                        ev_urls=[from_def_url, meth_to_url],
+                    )
+                if unverified_removed_methods:
+                    complete = False
+                    bases_str = ", ".join(new_unresolved_bases)
+                    preview = ", ".join(unverified_removed_methods[:6])
+                    extra = (
+                        f" (+{len(unverified_removed_methods) - 6} more)"
+                        if len(unverified_removed_methods) > 6
+                        else ""
+                    )
+                    coverage_notes.append(
+                        f"Unverified method removal(s) on `{primary}`: unresolved base "
+                        f"class(es) [{bases_str}] ({len(unverified_removed_methods)} method(s): "
+                        f"{preview}{extra})."
+                    )
+            elif (old_fn is not None and new_cls is not None) or (
+                old_cls is not None and new_fn is not None
+            ):
+                _add_finding(
+                    category="signature_changed",
+                    severity="high",
+                    confidence="high",
+                    key=f"kind_changed:{primary}",
+                    symbol=primary,
+                    description=(
+                        f"Public symbol `{primary}`{_alias_suffix(aliases)} changed between "
+                        "function and class."
+                    ),
+                    evidence_urls=ev_urls,
+                    affected_symbols=aliases,
+                )
 
     for param_name in sorted(param_removed_groups):
-        entries = sorted(param_removed_groups[param_name], key=lambda item: item[0])
+        entries = sorted(param_removed_groups[param_name], key=lambda item: item[0][0])
         if len(entries) == 1:
-            sym, _, _, ev_urls = entries[0]
+            aliases, _, _, ev_urls = entries[0]
+            primary = aliases[0]
             _add_finding(
                 category="signature_changed",
                 severity="high",
                 confidence="high",
-                key=f"param_removed:{sym}:{param_name}",
-                symbol=sym,
-                description=f"Removed parameter `{param_name}` from `{sym}`.",
+                key=f"param_removed:{primary}:{param_name}",
+                symbol=primary,
+                description=(
+                    f"Removed parameter `{param_name}` from `{primary}`{_alias_suffix(aliases)}."
+                ),
                 evidence_urls=ev_urls,
+                affected_symbols=aliases,
                 change_kind="param_removed",
                 parameter_name=param_name,
             )
             continue
 
-        symbols = [item[0] for item in entries]
+        symbols: list[str] = []
         base_url_counts: dict[str, int] = {}
-        for _, base_url, _, _ in entries:
-            if base_url:
-                base_url_counts[base_url] = base_url_counts.get(base_url, 0) + 1
+        expanded_entries: list[tuple[str, str, int | None]] = []
+        for aliases, base_url, lineno, _ in entries:
+            for sym in aliases:
+                if sym not in symbols:
+                    symbols.append(sym)
+                    expanded_entries.append((sym, base_url, lineno))
+                    if base_url:
+                        base_url_counts[base_url] = base_url_counts.get(base_url, 0) + 1
 
         per_symbol_urls: list[str] = []
-        for _, base_url, lineno, _ in entries:
+        for _, base_url, lineno in expanded_entries:
             if not base_url:
                 url = compare_url or "https://github.com"
             elif base_url_counts.get(base_url, 0) > 1 and lineno is not None:
@@ -893,54 +1372,6 @@ def diff_public_api(
     uncaptured_symbols: set[str] = set(from_map.unresolved_names) | set(to_map.unresolved_names)
     symbol_params_sets: dict[str, set[str]] = {}
 
-    def _collect_inherited_methods(
-        side: str,
-        module_path: str,
-        cls_name: str,
-        *,
-        depth: int = 0,
-        visited: set[tuple[str, str]] | None = None,
-    ) -> dict[str, FuncSpec]:
-        if depth > 5:
-            return {}
-        seen = visited if visited is not None else set()
-        key = (module_path, cls_name)
-        if key in seen:
-            return {}
-        seen.add(key)
-
-        defs = _get_defs(side, module_path)
-        if defs is None:
-            return {}
-        cls_spec = defs.classes.get(cls_name)
-        if cls_spec is None:
-            return {}
-
-        collected: dict[str, FuncSpec] = {}
-        side_files = from_files if side == "from" else to_files
-        for base_name in cls_spec.bases:
-            if base_name in defs.classes:
-                base_methods = _collect_inherited_methods(
-                    side, module_path, base_name, depth=depth + 1, visited=seen
-                )
-                collected.update(base_methods)
-            else:
-                # Look up base class in other captured modules if defined elsewhere.
-                for other_path in sorted(side_files):
-                    if other_path == module_path:
-                        continue
-                    other_defs = _get_defs(side, other_path)
-                    if other_defs is not None and base_name in other_defs.classes:
-                        base_methods = _collect_inherited_methods(
-                            side, other_path, base_name, depth=depth + 1, visited=seen
-                        )
-                        collected.update(base_methods)
-                        break
-
-        # Subclass methods override inherited ones.
-        collected.update(cls_spec.methods)
-        return collected
-
     for side, sym_map in (("from", from_map), ("to", to_map)):
         for pub_name, sym_info in sym_map.symbols.items():
             defs = _get_defs(side, sym_info.defining_path)
@@ -955,10 +1386,10 @@ def diff_public_api(
                 )
             cls_spec = defs.classes.get(sym_info.defining_symbol)
             if cls_spec is not None:
-                all_methods = _collect_inherited_methods(
+                all_methods, _ = _collect_class_methods(
                     side, sym_info.defining_path, sym_info.defining_symbol
                 )
-                for meth_name, meth_spec in all_methods.items():
+                for meth_name, (meth_spec, _) in all_methods.items():
                     meth_qual = f"{pub_name}.{meth_name}"
                     known_public_symbols.add(meth_qual)
                     pnames = [p.name for p in meth_spec.params if p.name]

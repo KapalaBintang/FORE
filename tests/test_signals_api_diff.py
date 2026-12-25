@@ -312,3 +312,224 @@ def test_group_removed_parameter_across_functions_and_report_source_counts() -> 
     )
     payload = json.loads(report.model_dump_json())
     assert payload["finding_counts"] == {"deterministic": 3, "llm": 1, "total": 4}
+
+
+def test_method_moved_to_base_class_in_new_or_aliased_module_is_not_removed() -> None:
+    files = [
+        SnapshotFileContent(
+            path="src/demo/__init__.py",
+            from_ref="1.0",
+            to_ref="2.0",
+            from_content=(
+                'from .app import App\nfrom .bp import Blueprint\n__all__ = ["App", "Blueprint"]\n'
+            ),
+            to_content=(
+                'from .app import App\nfrom .bp import Blueprint\n__all__ = ["App", "Blueprint"]\n'
+            ),
+            from_url="https://github.com/org/demo/blob/1.0/src/demo/__init__.py",
+            to_url="https://github.com/org/demo/blob/2.0/src/demo/__init__.py",
+        ),
+        SnapshotFileContent(
+            path="src/demo/app.py",
+            from_ref="1.0",
+            to_ref="2.0",
+            from_content=(
+                "class App:\n"
+                "    def route(self, rule: str) -> None:\n        pass\n"
+                "    def run(self, host: str = 'localhost') -> None:\n        pass\n"
+                "    def removed_only(self) -> None:\n        pass\n"
+            ),
+            to_content=(
+                "from .sansio.app import SansioApp\n\n"
+                "class App(SansioApp):\n"
+                "    def run(self, host: str = 'localhost') -> None:\n        pass\n"
+            ),
+            from_url="https://github.com/org/demo/blob/1.0/src/demo/app.py",
+            to_url="https://github.com/org/demo/blob/2.0/src/demo/app.py",
+        ),
+        SnapshotFileContent(
+            path="src/demo/bp.py",
+            from_ref="1.0",
+            to_ref="2.0",
+            from_content=(
+                "class Blueprint:\n"
+                "    def register(self, name: str) -> None:\n        pass\n"
+                "    def route(self, rule: str) -> None:\n        pass\n"
+            ),
+            to_content=(
+                "from .sansio.bp import Blueprint as BaseBlueprint\n\n"
+                "class Blueprint(BaseBlueprint):\n"
+                "    pass\n"
+            ),
+            from_url="https://github.com/org/demo/blob/1.0/src/demo/bp.py",
+            to_url="https://github.com/org/demo/blob/2.0/src/demo/bp.py",
+        ),
+        SnapshotFileContent(
+            path="src/demo/sansio/app.py",
+            from_ref="1.0",
+            to_ref="2.0",
+            from_content=None,
+            to_content="from .scaffold import Scaffold\n\nclass SansioApp(Scaffold):\n    pass\n",
+            from_url=None,
+            to_url="https://github.com/org/demo/blob/2.0/src/demo/sansio/app.py",
+        ),
+        SnapshotFileContent(
+            path="src/demo/sansio/bp.py",
+            from_ref="1.0",
+            to_ref="2.0",
+            from_content=None,
+            to_content=(
+                "from .scaffold import Scaffold\n\n"
+                "class Blueprint(Scaffold):\n"
+                "    def register(self, name: str) -> None:\n        pass\n"
+            ),
+            from_url=None,
+            to_url="https://github.com/org/demo/blob/2.0/src/demo/sansio/bp.py",
+        ),
+        SnapshotFileContent(
+            path="src/demo/sansio/scaffold.py",
+            from_ref="1.0",
+            to_ref="2.0",
+            from_content=None,
+            to_content="class Scaffold:\n    def route(self, rule: str) -> None:\n        pass\n",
+            from_url=None,
+            to_url="https://github.com/org/demo/blob/2.0/src/demo/sansio/scaffold.py",
+        ),
+    ]
+    comp = _compare(
+        [
+            "src/demo/app.py",
+            "src/demo/bp.py",
+            "src/demo/sansio/app.py",
+            "src/demo/sansio/bp.py",
+            "src/demo/sansio/scaffold.py",
+        ]
+    )
+    batch = diff_public_api(files, version_window="1.0..2.0", compare_result=comp)
+
+    # route moved to Scaffold and register moved to sansio.bp.Blueprint -> NOT removed.
+    # Only removed_only is truly removed, and reported ONCE with both aliases.
+    assert len(batch.findings) == 1
+    f = batch.findings[0]
+    assert f.category == "api_removed"
+    assert f.change_kind == "method_removed"
+    assert f.affected_symbols == ["demo.App.removed_only", "demo.app.App.removed_only"]
+    assert "demo.App.removed_only" in f.description
+    assert batch.complete is True
+
+
+def test_unresolved_base_class_does_not_claim_method_removal_and_records_unverified() -> None:
+    files = [
+        SnapshotFileContent(
+            path="demo/client.py",
+            from_ref="1.0",
+            to_ref="2.0",
+            from_content="class Client:\n    def send(self) -> None:\n        pass\n",
+            to_content=(
+                "from external_lib import BaseClient\n\nclass Client(BaseClient):\n    pass\n"
+            ),
+            from_url="https://github.com/org/demo/blob/1.0/demo/client.py",
+            to_url="https://github.com/org/demo/blob/2.0/demo/client.py",
+        )
+    ]
+    batch = diff_public_api(
+        files,
+        version_window="1.0..2.0",
+        compare_result=_compare(["demo/client.py"]),
+    )
+
+    assert batch.findings == []
+    assert batch.complete is False
+    assert any(
+        "unverified" in note.lower() and "BaseClient" in note for note in batch.coverage_notes
+    )
+
+
+def test_symbol_and_reexports_reported_once_with_all_aliases() -> None:
+    files = [
+        SnapshotFileContent(
+            path="demo/__init__.py",
+            from_ref="1.0",
+            to_ref="2.0",
+            from_content='from .client import Client, helper\n__all__ = ["Client", "helper"]\n',
+            to_content='from .client import Client\n__all__ = ["Client"]\n',
+            from_url="https://github.com/org/demo/blob/1.0/demo/__init__.py",
+            to_url="https://github.com/org/demo/blob/2.0/demo/__init__.py",
+        ),
+        SnapshotFileContent(
+            path="demo/client.py",
+            from_ref="1.0",
+            to_ref="2.0",
+            from_content=(
+                "class Client:\n"
+                "    def old_method(self) -> None:\n        pass\n"
+                "    def fetch(self, timeout: int = 5) -> None:\n        pass\n\n"
+                "def helper() -> None:\n    pass\n"
+            ),
+            to_content=(
+                "class Client:\n    def fetch(self, timeout: int = 10) -> None:\n        pass\n"
+            ),
+            from_url="https://github.com/org/demo/blob/1.0/demo/client.py",
+            to_url="https://github.com/org/demo/blob/2.0/demo/client.py",
+        ),
+    ]
+    batch = diff_public_api(
+        files,
+        version_window="1.0..2.0",
+        compare_result=_compare(["demo/__init__.py", "demo/client.py"]),
+    )
+
+    # Expect exactly 3 findings (each reported ONCE with both aliases, not 6 duplicates):
+    # 1) helper removed, 2) Client.old_method removed, 3) Client.fetch default changed.
+    assert len(batch.findings) == 3
+
+    helper_f = next(f for f in batch.findings if f.change_kind == "func_removed")
+    assert helper_f.affected_symbols == ["demo.helper", "demo.client.helper"]
+
+    meth_f = next(f for f in batch.findings if f.change_kind == "method_removed")
+    assert meth_f.affected_symbols == ["demo.Client.old_method", "demo.client.Client.old_method"]
+
+    default_f = next(f for f in batch.findings if f.change_kind == "param_default")
+    assert default_f.affected_symbols == ["demo.Client.fetch", "demo.client.Client.fetch"]
+
+
+def test_dropped_reimport_still_public_at_defining_module_is_import_path_change() -> None:
+    files = [
+        SnapshotFileContent(
+            path="demo/app.py",
+            from_ref="1.0",
+            to_ref="2.0",
+            from_content="from .provider import DefaultProvider\n\nclass App:\n    pass\n",
+            to_content="class App:\n    pass\n",
+            from_url="https://github.com/org/demo/blob/1.0/demo/app.py",
+            to_url="https://github.com/org/demo/blob/2.0/demo/app.py",
+        ),
+        SnapshotFileContent(
+            path="demo/provider.py",
+            from_ref="1.0",
+            to_ref="2.0",
+            from_content="class DefaultProvider:\n    pass\n",
+            to_content="class DefaultProvider:\n    pass\n",
+            from_url="https://github.com/org/demo/blob/1.0/demo/provider.py",
+            to_url="https://github.com/org/demo/blob/2.0/demo/provider.py",
+        ),
+    ]
+    batch = diff_public_api(
+        files,
+        version_window="1.0..2.0",
+        compare_result=_compare(["demo/app.py"]),
+    )
+
+    assert len(batch.findings) == 1
+    f = batch.findings[0]
+    assert f.change_kind == "import_path_changed"
+    assert f.category != "api_removed"
+    assert "import path" in f.description.lower()
+    assert "removed public class" not in f.description.lower()
+    assert "demo.app.DefaultProvider" in f.description
+    assert "demo.provider.DefaultProvider" in f.description
+    assert f.affected_symbols == ["demo.app.DefaultProvider"]
+    # Evidence includes where it used to be re-exported (from/to) and where it remains public.
+    assert "https://github.com/org/demo/blob/1.0/demo/app.py" in f.evidence
+    assert "https://github.com/org/demo/blob/2.0/demo/app.py" in f.evidence
+    assert "https://github.com/org/demo/blob/2.0/demo/provider.py" in f.evidence
