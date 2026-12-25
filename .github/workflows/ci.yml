@@ -123,3 +123,12 @@ jobs:
           --max-wall-seconds 300
           --check
           --out evals/results/ci_live_eval.json
+
+      - name: Upload eval results as build artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-gate-results
+          path: evals/results/ci_*.json
+          retention-days: 30
+          if-no-files-found: warn

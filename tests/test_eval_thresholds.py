@@ -151,3 +151,10 @@ def test_ci_workflow_enforces_replay_cache_and_regression_gate() -> None:
         if isinstance(step.get("env"), dict) and step["env"].get("LLM_CACHE_MODE") == "replay"
     ]
     assert replay_steps, "CI agent smoke eval must run in LLM_CACHE_MODE=replay"
+
+    upload_steps = [
+        step for step in steps if str(step.get("uses", "")).startswith("actions/upload-artifact@")
+    ]
+    assert upload_steps, "CI eval-gate job must upload result JSON artifacts"
+    assert upload_steps[0].get("if") == "always()"
+    assert "evals/results/ci_*.json" in str(upload_steps[0].get("with", {}).get("path", ""))
