@@ -82,6 +82,12 @@ In `evals/report_metrics.py`:
 - Citation verification (`prepare_citation_judge_batches` / `extract_relevant_evidence`) extracts claim-relevant passages strictly from each finding's cited URLs (AST symbol definitions/signatures or factual file-level absence notes for `.py` blobs across cited versions; matching headings/bullets/sections for changelogs, release notes, PRs, issues, and diffs) instead of clipping the first N characters.
 - Per-finding evidence budgets no longer shrink to 120 tokens when a report has many findings; instead, items keep a healthy per-finding budget (450–900 tokens) and are packed across multiple token-bounded judge calls under `context_token_budget`. The same rule applies identically to every evaluation mode (`baseline-a`, `baseline-b`, `agent`, `agent+signals`), and uncited sources are never passed to the judge.
 
+### 20. Raised agent evaluation budgets (`60,000` tokens, `600 s` wall-time)
+To avoid skipping the `verify` node or truncating reasoning-heavy free-model runs on large major upgrades, agent evaluation runs now use `AGENT_MAX_TOKENS=60000` and a `600 s` per-case wall-time budget (`--max-tokens 60000 --max-wall-seconds 600`). In the dev-split `agent+signals` re-run under these budgets, `verify` ran on all 6/6 dev cases (`Verify skipped: 0`).
+
+### 21. Limitation: dynamic `__getattr__` third-party re-exports (`flask.escape`, `flask.Markup`) are not detected by the AST API diff
+Confirmed against the frozen `flask-2.3.3-3.0.0` snapshot (`src/flask/__init__.py` lines 67–89 in `2.3.3` vs. `3.0.0`): Flask 2.3.3 exposed `flask.escape` and `flask.Markup` dynamically inside module-level `def __getattr__(name)` via lazy imports from third-party `markupsafe` (with `DeprecationWarning`), rather than as static top-level definitions, imports, or `__all__` entries. Because `build_public_symbol_map` and `diff_public_api` perform static AST inspection only and do not evaluate module `__getattr__` branches or external third-party packages, `flask.escape` and `flask.Markup` removals are not detected by the deterministic API diff and rely on changelog/release extraction.
+
 ---
 
 ## Core Architecture Decisions (Skeleton)
