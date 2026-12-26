@@ -24,6 +24,8 @@ ALLOWED_READ_ONLY_TOOLS: frozenset[str] = frozenset(
         "search_code_context",
         "get_file_at_tag",
         "get_upgrade_signals",
+        "get_evidence_bundle",
+        "scan_impact",
     }
 )
 _WRITE_TOOL_PREFIXES: tuple[str, ...] = (

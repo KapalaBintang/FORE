@@ -1,6 +1,6 @@
 # Upgrade Risk Analyst MCP Server Tools
 
-The `repo-analyst` MCP server exposes **9 read-only tools** over `stdio` transport for inspecting Python package upgrade evidence from PyPI, GitHub, and the local retrieval index. No LLM runs inside any MCP tool, and no mutation operations exist.
+The `repo-analyst` MCP server exposes **11 read-only tools** over `stdio` transport for inspecting Python package upgrade evidence from PyPI, GitHub, and the local retrieval index. No LLM runs inside any MCP tool, and no mutation operations exist.
 
 ## Running the Server
 
@@ -248,6 +248,49 @@ uv run repo-analyst mcp --data-source live
     "package": "httpx",
     "from_version": "0.27.0",
     "to_version": "0.28.0"
+  }
+}
+```
+
+### 10. `get_evidence_bundle`
+
+- **When to use:** Retrieve a single size-bounded, cited overview across compare summary, changelog sections, GitHub releases, merged PRs, and post-release issues, together with deterministic `coverage` (`sources_found`, `sources_missing`, `is_low_coverage`, `truncation_notes`).
+- **When NOT to use:** Do not use for full file diffs (`compare_versions` with `view="file_diff"`), full source files (`get_file_at_tag`), or targeted keyword filtering (`search_prs` / `search_issues`).
+- **Inputs:** `package`, `from_version`, `to_version`, `include_sources` (optional subset of `["releases", "changelog", "compare", "prs", "issues"]`), `repo_override`, `limit` (1–50, default 15), `cursor`.
+- **Size cap:** Per-item snippet capped and total response hard-bounded to `MCP_MAX_RESPONSE_TOKENS`. Every upstream item carries `evidence_id`, normalized `url`, and `untrusted: true`.
+- **Example call:**
+
+```json
+{
+  "name": "get_evidence_bundle",
+  "arguments": {
+    "package": "httpx",
+    "from_version": "0.27.0",
+    "to_version": "0.28.0",
+    "limit": 12
+  }
+}
+```
+
+### 11. `scan_impact`
+
+- **When to use:** Run a deterministic local Python AST and requirements impact scan against deterministic upgrade signals for a package upgrade window, splitting matches into `affects_you` and `no_usage_found` without echoing user source code.
+- **When NOT to use:** Do not use to read upstream changelogs or issues (`get_evidence_bundle`); never pass remote git/HTTP URLs as `target_path` (rejected with `not_allowed`).
+- **Inputs:** `package`, `from_version`, `to_version`, plus at least one of `requirements_text` (max 64 KiB), `source_files` (max 20 `.py` files / 128 KiB total), or `target_path` (local file or directory; symlinks and remote URLs rejected), `repo_override`, `limit` (1–100, default 25), `cursor`.
+- **Size cap:** Output returns only file paths, line numbers, matched symbols, finding IDs, and scan coverage (`files_scanned`, `files_skipped`, `skipped_reasons`, `limits_note`), bounded to `MCP_MAX_RESPONSE_TOKENS`.
+- **Example call:**
+
+```json
+{
+  "name": "scan_impact",
+  "arguments": {
+    "package": "httpx",
+    "from_version": "0.27.0",
+    "to_version": "0.28.0",
+    "requirements_text": "httpx>=0.27,<0.28\n",
+    "source_files": {
+      "app/client.py": "import httpx\nc = httpx.Client(proxies='http://127.0.0.1:8080')\n"
+    }
   }
 }
 ```
