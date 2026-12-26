@@ -32,3 +32,9 @@ docs/*
 !docs/observability.md
 !docs/api.md
 /prompts/
+
+# Web frontend build & test artifacts
+web/node_modules/
+web/dist/
+web/playwright-report/
+web/test-results/
