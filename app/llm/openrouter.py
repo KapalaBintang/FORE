@@ -17,11 +17,11 @@ from app.db.llm_store import InMemoryLLMStore, LLMStore, LLMUsageRecord
 from app.llm.base import ChatMessage, LLMResponse, LLMUsage, ToolCall, normalize_messages
 from app.llm.cache import CacheMode, LLMResponseCache, build_cache_key
 from app.llm.exceptions import LLMConfigError, LLMUnavailable, StructuredOutputError
+from app.llm.providers import OPENROUTER_BASE_URL, resolve_provider_endpoint
 from app.llm.quota import DailyQuotaGuard, RPMLimiter
 from app.obs.redact import ephemeral_secrets, redact_text
 from app.obs.tracing import get_current_tracer
 
-OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 AUTO_ROUTER_MODEL_ID = "openrouter/free"
 _CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*(.*?)\s*```$", re.DOTALL | re.IGNORECASE)
 
@@ -181,6 +181,10 @@ class OpenRouterClient:
         model: str | None,
         fallback_models: Sequence[str] = (),
         allow_paid_models: bool = False,
+        base_url: str = OPENROUTER_BASE_URL,
+        provider: str = "openrouter",
+        byok_mode: bool = False,
+        extra_redacted_secrets: Sequence[str] = (),
         store: LLMStore | None = None,
         daily_quota: int = 50,
         rpm_limit: int = 20,
@@ -196,15 +200,28 @@ class OpenRouterClient:
         sleep_fn: Callable[[float], None] = time.sleep,
         jitter_fn: Callable[[float, float], float] = random.uniform,
     ) -> None:
-        self.model = validate_model_id(model, allow_paid_models=allow_paid_models)
+        effective_allow_paid = allow_paid_models or byok_mode or provider != "openrouter"
+        self.model = validate_model_id(model, allow_paid_models=effective_allow_paid)
         self.fallback_models = [
-            validate_model_id(fb, allow_paid_models=allow_paid_models) for fb in fallback_models
+            validate_model_id(fb, allow_paid_models=effective_allow_paid) for fb in fallback_models
         ]
+        self.provider = provider
+        self.base_url = base_url
+        self.byok_mode = byok_mode
         self._api_key = SecretStr(api_key) if api_key else None
-        self._store: LLMStore = store if store is not None else InMemoryLLMStore()
+        self._extra_redacted_secrets = tuple(
+            s for s in extra_redacted_secrets if isinstance(s, str) and len(s.strip()) >= 4
+        )
+        # BYOK requests must never touch shared DB stores or shared caches.
+        self._store: LLMStore = (
+            InMemoryLLMStore()
+            if byok_mode
+            else (store if store is not None else InMemoryLLMStore())
+        )
+        effective_cache_mode: CacheMode = "off" if byok_mode else cache_mode
         self.quota_guard = quota_guard or DailyQuotaGuard(self._store, daily_limit=daily_quota)
         self.rpm_limiter = rpm_limiter or RPMLimiter(rpm_limit=rpm_limit)
-        self.cache = LLMResponseCache(self._store, mode=cache_mode)
+        self.cache = LLMResponseCache(self._store, mode=effective_cache_mode)
         self._timeout = timeout
         self._max_retries = max_retries
         self._backoff_base = backoff_base
@@ -213,6 +230,59 @@ class OpenRouterClient:
         self._clock = clock_fn
         self._sleep = sleep_fn
         self._jitter = jitter_fn
+
+    @classmethod
+    def for_byok(
+        cls,
+        *,
+        api_key: str,
+        provider: str | None = None,
+        model: str | None = None,
+        custom_base_url: str | None = None,
+        self_host: bool = False,
+        default_openrouter_model: str | None = None,
+        extra_redacted_secrets: Sequence[str] = (),
+        daily_quota: int = 20,
+        rpm_limit: int = 20,
+        timeout: float = 60.0,
+        http_client: httpx.Client | None = None,
+    ) -> "OpenRouterClient":
+        """Create an ephemeral in-memory client for a single BYOK job (no DB/cache persistence)."""
+        cleaned_key = (api_key or "").strip()
+        if not cleaned_key:
+            raise LLMConfigError("BYOK X-LLM-Api-Key header must not be empty.")
+        resolved = resolve_provider_endpoint(
+            provider,
+            custom_base_url=custom_base_url,
+            self_host=self_host,
+        )
+        chosen_model = (model or "").strip() or (
+            default_openrouter_model if resolved.provider == "openrouter" else None
+        )
+        if not chosen_model:
+            raise LLMConfigError(
+                f"X-LLM-Model header is required for provider {resolved.provider!r}."
+            )
+        return cls(
+            api_key=cleaned_key,
+            model=chosen_model,
+            base_url=resolved.base_url,
+            provider=resolved.provider,
+            byok_mode=True,
+            extra_redacted_secrets=extra_redacted_secrets,
+            store=InMemoryLLMStore(),
+            daily_quota=daily_quota,
+            rpm_limit=rpm_limit,
+            cache_mode="off",
+            timeout=timeout,
+            http_client=http_client,
+        )
+
+    def __repr__(self) -> str:
+        return (
+            f"OpenRouterClient(provider={self.provider!r}, model={self.model!r}, "
+            f"byok_mode={self.byok_mode!r})"
+        )
 
     @classmethod
     def from_settings(
@@ -245,11 +315,11 @@ class OpenRouterClient:
 
     def _build_chat_model(self, model_id: str, *, temperature: float) -> ChatOpenAI:
         if self._api_key is None or not self._api_key.get_secret_value().strip():
-            raise LLMConfigError("OPENROUTER_API_KEY is not set.")
+            raise LLMConfigError("LLM API key is not set.")
         return ChatOpenAI(
             model=model_id,
             api_key=self._api_key,
-            base_url=OPENROUTER_BASE_URL,
+            base_url=self.base_url,
             temperature=temperature,
             timeout=self._timeout,
             max_retries=0,
@@ -265,9 +335,14 @@ class OpenRouterClient:
         jitter = max(0.0, self._jitter(0.0, self._backoff_base * 0.5))
         return min(base + jitter, self._max_backoff)
 
+    def _secret_literals(self) -> list[str]:
+        literals = list(self._extra_redacted_secrets)
+        if self._api_key is not None:
+            literals.append(self._api_key.get_secret_value())
+        return literals
+
     def _sanitize_error_text(self, text: str) -> str:
-        literals = [self._api_key.get_secret_value()] if self._api_key is not None else []
-        return redact_text(text, secrets=literals)
+        return redact_text(text, secrets=self._secret_literals())
 
     def _invoke_with_resilience(
         self,
@@ -313,11 +388,15 @@ class OpenRouterClient:
                             success=False,
                             error_type=type(exc).__name__,
                         )
+                        auth_hint = (
+                            "Check X-LLM-Api-Key."
+                            if self.byok_mode
+                            else "Check OPENROUTER_API_KEY."
+                        )
                         raise LLMUnavailable(
-                            "OpenRouter authentication or permission error "
-                            f"(HTTP {getattr(exc, 'status_code', 'unknown')}). "
-                            "Check OPENROUTER_API_KEY."
-                        ) from exc
+                            f"LLM provider ({self.provider}) authentication or permission error "
+                            f"(HTTP {getattr(exc, 'status_code', 'unknown')}). {auth_hint}"
+                        ) from (None if self.byok_mode else exc)
 
                     if _is_retryable_exception(exc) and attempt < self._max_retries:
                         delay = self._compute_backoff(exc, attempt)
@@ -347,14 +426,13 @@ class OpenRouterClient:
                         break
 
                     raise LLMUnavailable(
-                        f"OpenRouter request failed for {model_id}: "
-                        f"{self._sanitize_error_text(str(exc))}"
-                    ) from exc
+                        f"LLM request failed for {model_id}: {self._sanitize_error_text(str(exc))}"
+                    ) from (None if self.byok_mode else exc)
 
         detail = self._sanitize_error_text(str(last_exc)) if last_exc else "unknown error"
         raise LLMUnavailable(
             f"All configured models failed ({', '.join(models_to_try)}): {detail}"
-        ) from last_exc
+        ) from (None if self.byok_mode else last_exc)
 
     def _record_usage(
         self,
@@ -388,8 +466,7 @@ class OpenRouterClient:
         temperature: float = 0.0,
     ) -> LLMResponse:
         normalized = normalize_messages(messages)
-        key_secrets = [self._api_key.get_secret_value()] if self._api_key is not None else []
-        with ephemeral_secrets(key_secrets):
+        with ephemeral_secrets(self._secret_literals()):
             return self._chat_traced(
                 normalized,
                 tools=tools,
@@ -492,9 +569,10 @@ class OpenRouterClient:
                         error_type="StructuredOutputError",
                     )
                     raise StructuredOutputError(
-                        f"Structured output validation failed after retry: {second_err}",
+                        "Structured output validation failed after retry: "
+                        f"{self._sanitize_error_text(str(second_err))}",
                         requests_made=requests_made,
-                    ) from second_err
+                    ) from None
 
         response = LLMResponse(
             text=text,

@@ -1,80 +1,24 @@
 from collections.abc import Sequence
-from dataclasses import dataclass
-from typing import Any
 
-import httpx
+from app.llm.models import (
+    AUTO_ROUTER_ID,
+    OPENROUTER_MODELS_URL,
+    FreeModelInfo,
+    extract_free_models,
+    fetch_free_models,
+    is_free_model,
+)
 
-OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
-AUTO_ROUTER_ID = "openrouter/free"
-
-
-@dataclass(slots=True)
-class FreeModelInfo:
-    id: str
-    context_length: int
-    supports_tools: bool
-    supports_structured_output: bool
-
-
-def _is_zero_price(raw: object) -> bool:
-    if raw is None:
-        return False
-    try:
-        return float(str(raw)) == 0.0
-    except ValueError:
-        return False
-
-
-def is_free_model(entry: dict[str, Any]) -> bool:
-    model_id = str(entry.get("id") or "").strip()
-    if not model_id or model_id == AUTO_ROUTER_ID:
-        return False
-    pricing = entry.get("pricing")
-    if not isinstance(pricing, dict):
-        return False
-    return _is_zero_price(pricing.get("prompt")) and _is_zero_price(pricing.get("completion"))
-
-
-def extract_free_models(raw_models: Sequence[dict[str, Any]]) -> list[FreeModelInfo]:
-    rows: list[FreeModelInfo] = []
-    for entry in raw_models:
-        if not is_free_model(entry):
-            continue
-        params = {str(p) for p in (entry.get("supported_parameters") or [])}
-        context_length = int(entry.get("context_length") or 0)
-        rows.append(
-            FreeModelInfo(
-                id=str(entry["id"]),
-                context_length=context_length,
-                supports_tools="tools" in params,
-                supports_structured_output=(
-                    "structured_outputs" in params or "response_format" in params
-                ),
-            )
-        )
-    rows.sort(
-        key=lambda m: (
-            not m.supports_tools,
-            not m.supports_structured_output,
-            -m.context_length,
-            m.id,
-        )
-    )
-    return rows
-
-
-def fetch_free_models(http_client: httpx.Client | None = None) -> list[FreeModelInfo]:
-    owns_client = http_client is None
-    client = http_client or httpx.Client(timeout=20.0)
-    try:
-        response = client.get(OPENROUTER_MODELS_URL)
-        response.raise_for_status()
-        payload = response.json()
-        raw_models = payload.get("data") or []
-        return extract_free_models(raw_models)
-    finally:
-        if owns_client:
-            client.close()
+__all__ = [
+    "AUTO_ROUTER_ID",
+    "OPENROUTER_MODELS_URL",
+    "FreeModelInfo",
+    "extract_free_models",
+    "fetch_free_models",
+    "format_models_table",
+    "is_free_model",
+    "main",
+]
 
 
 def format_models_table(models: Sequence[FreeModelInfo]) -> str:
