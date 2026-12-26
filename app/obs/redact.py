@@ -289,16 +289,39 @@ class SecretRedactionFilter(logging.Filter):
         return True
 
 
+_RECORD_FACTORY_INSTALLED = False
+
+
 def install_secret_redaction_filter(
     logger_name: str | None = None,
     *,
     extra_secrets: Sequence[str] = (),
 ) -> SecretRedactionFilter:
-    """Attach a SecretRedactionFilter to the target logger (root by default) idempotently."""
+    """Attach secret redaction to the target logger, handlers, and LogRecord factory."""
+    global _RECORD_FACTORY_INSTALLED
     target = logging.getLogger(logger_name)
-    for existing in target.filters:
-        if isinstance(existing, SecretRedactionFilter):
-            return existing
-    flt = SecretRedactionFilter(extra_secrets=extra_secrets)
-    target.addFilter(flt)
+    flt: SecretRedactionFilter | None = next(
+        (f for f in target.filters if isinstance(f, SecretRedactionFilter)), None
+    )
+    if flt is None:
+        flt = SecretRedactionFilter(extra_secrets=extra_secrets)
+        target.addFilter(flt)
+    for handler in target.handlers:
+        if not any(isinstance(f, SecretRedactionFilter) for f in handler.filters):
+            handler.addFilter(flt)
+
+    # Child loggers propagate directly to parent handlers without invoking parent logger filters.
+    # Wrapping the LogRecord factory guarantees every logger (and handler) in the process redacts.
+    if logger_name is None and not _RECORD_FACTORY_INSTALLED:
+        orig_factory = logging.getLogRecordFactory()
+        root_filter = flt
+
+        def _redacting_factory(*args: Any, **kwargs: Any) -> logging.LogRecord:
+            record = orig_factory(*args, **kwargs)
+            root_filter.filter(record)
+            return record
+
+        logging.setLogRecordFactory(_redacting_factory)
+        _RECORD_FACTORY_INSTALLED = True
+
     return flt
