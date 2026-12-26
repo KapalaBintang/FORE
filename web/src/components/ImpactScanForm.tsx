@@ -44,11 +44,11 @@ export function ImpactScanForm({
   };
 
   return (
-    <div className="space-y-4 rounded-xl border border-slate-200 bg-slate-50/80 p-4 dark:border-slate-800 dark:bg-slate-950/60">
-      <div className="rounded-lg border border-sky-200 bg-sky-50 px-3 py-2 text-xs text-sky-950 dark:border-sky-900 dark:bg-sky-950/50 dark:text-sky-100">
-        <strong>Privacy note:</strong> Pasted requirements and Python code are analyzed
-        deterministically via local AST parsing <em>after</em> the agent finishes. Your code is{" "}
-        <strong>never</strong> sent to any LLM, cache, or trace, and{" "}
+    <div className="space-y-4 rounded-2xl border border-black/10 bg-[#FAF9F6] p-4 dark:border-white/12 dark:bg-[#0D0D0D]">
+      <div className="rounded-xl border border-black/10 bg-white px-3.5 py-2.5 text-xs text-black/80 dark:border-white/12 dark:bg-[#141414] dark:text-white/80">
+        <strong className="text-[#E8651A]">Privacy note:</strong> Pasted requirements and Python
+        code are analyzed deterministically via local AST parsing <em>after</em> the agent finishes.
+        Your code is <strong>never</strong> sent to any LLM, cache, or trace, and{" "}
         <strong>nothing is stored</strong> on the report permalink unless you explicitly opt in
         below.
       </div>
@@ -56,7 +56,7 @@ export function ImpactScanForm({
       <div>
         <label
           htmlFor="impact-requirements"
-          className="block text-sm font-medium text-slate-900 dark:text-slate-100"
+          className="block text-sm font-medium text-[#0A0A0A] dark:text-white"
         >
           Paste requirements.txt (optional)
         </label>
@@ -66,26 +66,26 @@ export function ImpactScanForm({
           value={requirementsText}
           onChange={(e) => onRequirementsChange(e.target.value)}
           placeholder={"httpx>=0.27,<0.29\nfastapi==0.115.0"}
-          className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 placeholder:text-slate-400 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+          className="mt-1 block w-full rounded-xl border border-black/15 bg-white px-3 py-2 font-mono text-xs text-[#0A0A0A] placeholder:text-black/35 dark:border-white/15 dark:bg-[#141414] dark:text-white dark:placeholder:text-white/35"
         />
       </div>
 
       <div className="space-y-3">
         <div className="flex items-center justify-between gap-2">
-          <span className="text-sm font-medium text-slate-900 dark:text-slate-100">
+          <span className="text-sm font-medium text-[#0A0A0A] dark:text-white">
             Paste Python source files (optional)
           </span>
           <button
             type="button"
             onClick={addSnippet}
-            className="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-800 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+            className="rounded-full border border-black/15 bg-white px-3 py-1 text-xs font-medium text-[#0A0A0A] hover:border-[#E8651A] hover:text-[#E8651A] dark:border-white/15 dark:bg-[#141414] dark:text-white"
           >
             + Add Python file
           </button>
         </div>
 
         {sourceSnippets.length === 0 ? (
-          <p className="text-xs text-slate-600 dark:text-slate-400">
+          <p className="text-xs text-black/60 dark:text-white/60">
             Optional: add one or more Python files to see which breaking symbols your code imports
             or calls.
           </p>
@@ -94,7 +94,7 @@ export function ImpactScanForm({
             {sourceSnippets.map((snippet, index) => (
               <div
                 key={snippet.id}
-                className="space-y-2 rounded-lg border border-slate-200 bg-white p-3 dark:border-slate-800 dark:bg-slate-900"
+                className="space-y-2 rounded-xl border border-black/10 bg-white p-3 dark:border-white/12 dark:bg-[#141414]"
               >
                 <div className="flex items-center gap-2">
                   <label htmlFor={`source-name-${snippet.id}`} className="sr-only">
@@ -106,13 +106,13 @@ export function ImpactScanForm({
                     value={snippet.filename}
                     onChange={(e) => updateSnippet(snippet.id, { filename: e.target.value })}
                     placeholder="app/client.py"
-                    className="min-w-0 flex-1 rounded-md border border-slate-300 bg-slate-50 px-2.5 py-1 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    className="min-w-0 flex-1 rounded-lg border border-black/15 bg-[#FAF9F6] px-2.5 py-1 font-mono text-xs text-[#0A0A0A] dark:border-white/15 dark:bg-[#0A0A0A] dark:text-white"
                   />
                   <button
                     type="button"
                     onClick={() => removeSnippet(snippet.id)}
                     aria-label={`Remove ${snippet.filename}`}
-                    className="rounded-md border border-slate-300 px-2 py-1 text-xs text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                    className="rounded-full border border-black/15 px-2.5 py-1 text-xs text-black/75 hover:border-[#E8651A] hover:text-[#E8651A] dark:border-white/15 dark:text-white/75"
                   >
                     Remove
                   </button>
@@ -126,7 +126,7 @@ export function ImpactScanForm({
                   value={snippet.content}
                   onChange={(e) => updateSnippet(snippet.id, { content: e.target.value })}
                   placeholder="import httpx&#10;client = httpx.Client(proxies='http://proxy.local')"
-                  className="block w-full rounded-md border border-slate-300 bg-slate-50 px-2.5 py-2 font-mono text-xs text-slate-900 placeholder:text-slate-400 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  className="block w-full rounded-lg border border-black/15 bg-[#FAF9F6] px-2.5 py-2 font-mono text-xs text-[#0A0A0A] placeholder:text-black/35 dark:border-white/15 dark:bg-[#0A0A0A] dark:text-white dark:placeholder:text-white/35"
                 />
               </div>
             ))}
@@ -134,17 +134,19 @@ export function ImpactScanForm({
         )}
       </div>
 
-      <label className="flex cursor-pointer items-start gap-2.5 text-xs text-slate-700 dark:text-slate-300">
+      <label className="flex cursor-pointer items-start gap-2.5 text-xs text-black/75 dark:text-white/75">
         <input
           type="checkbox"
           checked={storeImpact}
           onChange={(e) => onStoreImpactChange(e.target.checked)}
-          className="mt-0.5 rounded border-slate-300"
+          className="mt-0.5 rounded border-black/30 accent-[#E8651A]"
         />
         <span>
-          <strong>Opt in to keep impact match locations on the report permalink</strong> (stores
-          only finding IDs, filenames, line numbers, and matched symbol names — never raw source
-          code). Leave unchecked to keep impact results ephemeral.
+          <strong className="text-[#0A0A0A] dark:text-white">
+            Opt in to keep impact match locations on the report permalink
+          </strong>{" "}
+          (stores only finding IDs, filenames, line numbers, and matched symbol names — never raw
+          source code). Leave unchecked to keep impact results ephemeral.
         </span>
       </label>
     </div>

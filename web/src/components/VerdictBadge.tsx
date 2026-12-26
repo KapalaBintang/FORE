@@ -7,16 +7,16 @@ interface VerdictBadgeProps {
 }
 
 const STYLES: Record<Verdict, string> = {
-  high: "border-red-300 bg-red-100 text-red-900 dark:border-red-800 dark:bg-red-950/80 dark:text-red-200",
+  high: "border-[#E8651A] bg-[#E8651A] text-white",
   medium:
-    "border-amber-300 bg-amber-100 text-amber-950 dark:border-amber-800 dark:bg-amber-950/80 dark:text-amber-200",
-  low: "border-emerald-300 bg-emerald-100 text-emerald-900 dark:border-emerald-800 dark:bg-emerald-950/80 dark:text-emerald-200",
+    "border-[#E8651A] bg-[#E8651A]/12 text-[#0A0A0A] dark:bg-[#E8651A]/20 dark:text-white",
+  low: "border-black/20 bg-white text-[#0A0A0A] dark:border-white/25 dark:bg-[#161616] dark:text-white",
   unknown:
-    "border-slate-300 bg-slate-100 text-slate-800 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200",
+    "border-black/15 bg-black/5 text-black/80 dark:border-white/20 dark:bg-white/10 dark:text-white/85",
 };
 
 export function VerdictBadge({ verdict, mode, size = "sm" }: VerdictBadgeProps) {
-  const padding = size === "md" ? "px-3 py-1 text-sm" : "px-2 py-0.5 text-xs";
+  const padding = size === "md" ? "px-3.5 py-1 text-sm" : "px-2.5 py-0.5 text-xs";
   const isSignalsOnly = mode === "signals-only";
   return (
     <span

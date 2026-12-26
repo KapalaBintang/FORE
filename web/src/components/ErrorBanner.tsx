@@ -40,20 +40,20 @@ export function ErrorBanner({ error, title, onRetry }: ErrorBannerProps) {
   return (
     <div
       role="alert"
-      className="rounded-xl border border-red-300 bg-red-50 p-4 text-sm text-red-950 dark:border-red-900 dark:bg-red-950/50 dark:text-red-100"
+      className="rounded-2xl border border-[#E8651A] bg-[#E8651A]/8 p-4 text-sm text-[#0A0A0A] dark:border-[#E8651A] dark:bg-[#E8651A]/15 dark:text-white"
     >
-      <h2 className="font-semibold">{resolvedTitle}</h2>
-      <p className="mt-1">{message}</p>
-      {hint && <p className="mt-1 text-xs opacity-90">{hint}</p>}
+      <h2 className="font-semibold text-[#0A0A0A] dark:text-white">{resolvedTitle}</h2>
+      <p className="mt-1 text-black/80 dark:text-white/85">{message}</p>
+      {hint && <p className="mt-1 text-xs text-black/70 dark:text-white/70">{hint}</p>}
       {kind === "quota_exhausted" && (
-        <p className="mt-2 text-xs">
+        <p className="mt-2 text-xs text-black/75 dark:text-white/75">
           {retryAfterSeconds
             ? `Try again in about ${retryAfterSeconds} seconds, switch to another free model in Settings, or browse precomputed reports in the Gallery.`
             : "Wait for your quota window to reset, pick another model in Settings, or browse the precomputed Gallery."}
         </p>
       )}
       {kind === "key_rejected" && (
-        <p className="mt-2 text-xs">
+        <p className="mt-2 text-xs text-black/75 dark:text-white/75">
           Verify your provider, model ID, and API key in Settings — or clear your key to run
           deterministic signals only.
         </p>
@@ -64,7 +64,7 @@ export function ErrorBanner({ error, title, onRetry }: ErrorBannerProps) {
           <button
             type="button"
             onClick={onRetry}
-            className="rounded-lg bg-red-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-red-800 dark:bg-red-600 dark:hover:bg-red-500"
+            className="rounded-full bg-[#E8651A] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[#C85210]"
           >
             Retry
           </button>
@@ -72,14 +72,14 @@ export function ErrorBanner({ error, title, onRetry }: ErrorBannerProps) {
         {(kind === "key_rejected" || kind === "quota_exhausted") && (
           <Link
             to="/settings"
-            className="rounded-lg border border-red-400 bg-white px-3 py-1.5 text-xs font-medium text-red-900 hover:bg-red-100 dark:border-red-700 dark:bg-slate-900 dark:text-red-100 dark:hover:bg-red-950"
+            className="rounded-full border border-black/20 bg-white px-3.5 py-1.5 text-xs font-medium text-[#0A0A0A] hover:border-[#E8651A] hover:text-[#E8651A] dark:border-white/20 dark:bg-[#141414] dark:text-white"
           >
             Open Settings
           </Link>
         )}
         <Link
           to="/gallery"
-          className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+          className="rounded-full border border-black/15 bg-white px-3.5 py-1.5 text-xs font-medium text-[#0A0A0A] hover:border-[#E8651A] dark:border-white/15 dark:bg-[#141414] dark:text-white"
         >
           Browse Gallery
         </Link>

@@ -23,10 +23,10 @@ interface ReportViewProps {
 }
 
 const SEVERITY_BADGE: Record<Finding["severity"], string> = {
-  high: "bg-red-100 text-red-900 border-red-300 dark:bg-red-950 dark:text-red-200 dark:border-red-800",
+  high: "bg-[#E8651A] text-white border-[#E8651A]",
   medium:
-    "bg-amber-100 text-amber-950 border-amber-300 dark:bg-amber-950 dark:text-amber-200 dark:border-amber-800",
-  low: "bg-sky-100 text-sky-900 border-sky-300 dark:bg-sky-950 dark:text-sky-200 dark:border-sky-800",
+    "bg-[#E8651A]/15 text-[#0A0A0A] border-[#E8651A] dark:bg-[#E8651A]/25 dark:text-white",
+  low: "bg-black/6 text-[#0A0A0A] border-black/15 dark:bg-white/10 dark:text-white dark:border-white/20",
 };
 
 async function copyToClipboard(text: string): Promise<boolean> {
@@ -97,15 +97,15 @@ export function ReportView({
       {isSignalsOnly && (
         <div
           role="note"
-          className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-950 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-100"
+          className="rounded-2xl border border-[#E8651A]/50 bg-[#E8651A]/8 p-4 text-sm text-[#0A0A0A] dark:border-[#E8651A]/60 dark:bg-[#E8651A]/15 dark:text-white"
         >
           <p className="font-semibold">
             Signals-only report: changelog, PR, and issue text were NOT analyzed.
           </p>
-          <p className="mt-1 text-xs">
+          <p className="mt-1 text-xs text-black/75 dark:text-white/80">
             {notice ||
               "This report used deterministic PyPI metadata and AST public API diffs only (zero LLM calls). Behavioral changes, deprecations, and regressions documented only in prose may be missed."}{" "}
-            <Link to="/settings" className="font-semibold underline">
+            <Link to="/settings" className="font-semibold text-[#E8651A] underline">
               Add your own API key in Settings
             </Link>{" "}
             for full agentic analysis.
@@ -116,10 +116,10 @@ export function ReportView({
       {report.verdict === "unknown" && (
         <div
           role="status"
-          className="rounded-xl border border-slate-300 bg-slate-100 p-4 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+          className="rounded-2xl border border-black/15 bg-white p-4 text-sm text-[#0A0A0A] dark:border-white/15 dark:bg-[#141414] dark:text-white"
         >
           <p className="font-semibold">Verdict is unknown (not an error)</p>
-          <p className="mt-1 text-xs text-slate-700 dark:text-slate-300">
+          <p className="mt-1 text-xs text-black/70 dark:text-white/70">
             {report.coverage.low_coverage_reason
               ? `Source coverage was insufficient (${report.coverage.low_coverage_reason}), so the verdict is honestly reported as unknown instead of guessing low risk.`
               : isSignalsOnly
@@ -129,16 +129,16 @@ export function ReportView({
         </div>
       )}
 
-      <header className="space-y-4 rounded-xl border border-slate-200 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900">
+      <header className="space-y-4 rounded-2xl border border-black/10 bg-white p-6 shadow-xs dark:border-white/12 dark:bg-[#141414]">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
-            <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
-              <code>{report.package}</code>{" "}
-              <span className="font-mono text-lg font-normal text-slate-600 dark:text-slate-400">
+            <h1 className="font-editorial text-3xl font-normal text-[#0A0A0A] dark:text-white">
+              <code className="font-mono text-2xl font-semibold">{report.package}</code>{" "}
+              <span className="font-mono text-lg font-normal text-black/60 dark:text-white/60">
                 {report.from_version} -&gt; {report.to_version}
               </span>
             </h1>
-            <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">
+            <p className="mt-1 text-xs text-black/60 dark:text-white/60">
               Mode: <code>{report.mode}</code> · Verification: <code>{report.verification}</code> ·
               Signals: <code>{report.signals_status}</code>
               {generatedAt ? ` · Generated: ${generatedAt.slice(0, 10)}` : ""}
@@ -149,18 +149,18 @@ export function ReportView({
 
         <SafeMarkdown content={report.summary} />
 
-        <div className="flex flex-wrap items-center gap-2 border-t border-slate-200 pt-4 dark:border-slate-800">
+        <div className="flex flex-wrap items-center gap-2 border-t border-black/8 pt-4 dark:border-white/10">
           <button
             type="button"
             onClick={() => void handleCopyMarkdown()}
-            className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200 dark:hover:bg-slate-800"
+            className="rounded-full border border-black/15 bg-white px-3.5 py-1.5 text-xs font-medium text-[#0A0A0A] transition hover:border-[#E8651A] hover:text-[#E8651A] dark:border-white/15 dark:bg-[#0D0D0D] dark:text-white dark:hover:border-[#E8651A] dark:hover:text-[#E8651A]"
           >
             Copy as Markdown
           </button>
           <button
             type="button"
             onClick={() => void handleCopyPermalink()}
-            className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200 dark:hover:bg-slate-800"
+            className="rounded-full border border-black/15 bg-white px-3.5 py-1.5 text-xs font-medium text-[#0A0A0A] transition hover:border-[#E8651A] hover:text-[#E8651A] dark:border-white/15 dark:bg-[#0D0D0D] dark:text-white dark:hover:border-[#E8651A] dark:hover:text-[#E8651A]"
           >
             Copy Permalink
           </button>
@@ -168,7 +168,7 @@ export function ReportView({
             href={resolveApiUrl(resolvedPermalink)}
             target="_blank"
             rel="noopener noreferrer"
-            className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200 dark:hover:bg-slate-800"
+            className="rounded-full border border-black/15 bg-white px-3.5 py-1.5 text-xs font-medium text-[#0A0A0A] transition hover:border-[#E8651A] hover:text-[#E8651A] dark:border-white/15 dark:bg-[#0D0D0D] dark:text-white dark:hover:border-[#E8651A] dark:hover:text-[#E8651A]"
           >
             Open HTML Permalink
           </a>
@@ -176,39 +176,35 @@ export function ReportView({
             type="button"
             onClick={() => setShowBadgePanel((v) => !v)}
             aria-expanded={showBadgePanel}
-            className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200 dark:hover:bg-slate-800"
+            className="rounded-full border border-black/15 bg-white px-3.5 py-1.5 text-xs font-medium text-[#0A0A0A] transition hover:border-[#E8651A] hover:text-[#E8651A] dark:border-white/15 dark:bg-[#0D0D0D] dark:text-white dark:hover:border-[#E8651A] dark:hover:text-[#E8651A]"
           >
             {showBadgePanel ? "Hide Badge Snippet" : "Badge Snippet"}
           </button>
           {copyMessage && (
-            <span
-              role="status"
-              aria-live="polite"
-              className="text-xs font-medium text-emerald-700 dark:text-emerald-300"
-            >
+            <span role="status" aria-live="polite" className="text-xs font-medium text-[#E8651A]">
               {copyMessage}
             </span>
           )}
         </div>
 
         {showBadgePanel && (
-          <div className="space-y-2 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs dark:border-slate-800 dark:bg-slate-950">
+          <div className="space-y-2 rounded-xl border border-black/10 bg-[#FAF9F6] p-3.5 text-xs dark:border-white/12 dark:bg-[#0D0D0D]">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="font-semibold text-slate-800 dark:text-slate-200">
+              <span className="font-semibold text-[#0A0A0A] dark:text-white">
                 README Badge Snippet (Markdown)
               </span>
               <button
                 type="button"
                 onClick={() => void handleCopyBadge()}
-                className="rounded border border-slate-300 bg-white px-2 py-0.5 font-medium text-slate-800 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                className="rounded-full border border-black/15 bg-white px-2.5 py-0.5 font-medium text-[#0A0A0A] hover:border-[#E8651A] hover:text-[#E8651A] dark:border-white/15 dark:bg-[#141414] dark:text-white"
               >
                 Copy snippet
               </button>
             </div>
-            <pre className="overflow-x-auto rounded bg-white p-2 font-mono text-[11px] text-slate-900 dark:bg-slate-900 dark:text-slate-100">
+            <pre className="overflow-x-auto rounded-lg bg-white p-2.5 font-mono text-[11px] text-[#0A0A0A] dark:bg-[#141414] dark:text-white">
               {markdownBadgeSnippet}
             </pre>
-            <p className="text-[11px] text-slate-600 dark:text-slate-400">
+            <p className="text-[11px] text-black/60 dark:text-white/60">
               Badge endpoint: <code>{resolvedBadgePath}</code>
             </p>
           </div>
@@ -219,22 +215,19 @@ export function ReportView({
 
       <section
         aria-labelledby="findings-heading"
-        className="space-y-3 rounded-xl border border-slate-200 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900"
+        className="space-y-3 rounded-2xl border border-black/10 bg-white p-6 shadow-xs dark:border-white/12 dark:bg-[#141414]"
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2
-            id="findings-heading"
-            className="text-lg font-semibold text-slate-900 dark:text-slate-100"
-          >
+          <h2 id="findings-heading" className="text-lg font-semibold text-[#0A0A0A] dark:text-white">
             Findings ({orderedFindings.length})
           </h2>
-          <span className="text-xs text-slate-600 dark:text-slate-400">
+          <span className="text-xs text-black/60 dark:text-white/60">
             {report.finding_counts.deterministic} deterministic · {report.finding_counts.llm} LLM
           </span>
         </div>
 
         {orderedFindings.length === 0 ? (
-          <p className="text-sm text-slate-600 dark:text-slate-400">No findings reported.</p>
+          <p className="text-sm text-black/60 dark:text-white/60">No findings reported.</p>
         ) : (
           <ul className="space-y-3">
             {orderedFindings.map((finding) => {
@@ -242,33 +235,33 @@ export function ReportView({
               return (
                 <li
                   key={finding.id}
-                  className="space-y-2 rounded-lg border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-800 dark:bg-slate-950/60"
+                  className="space-y-2 rounded-xl border border-black/10 bg-[#FAF9F6] p-4 dark:border-white/12 dark:bg-[#0D0D0D]"
                 >
                   <div className="flex flex-wrap items-center gap-2 text-xs">
                     <span
-                      className={`rounded border px-2 py-0.5 font-semibold uppercase ${
+                      className={`rounded-full border px-2.5 py-0.5 font-semibold uppercase ${
                         SEVERITY_BADGE[finding.severity]
                       }`}
                     >
                       {finding.severity}
                     </span>
-                    <span className="rounded bg-slate-200 px-2 py-0.5 font-mono text-slate-800 dark:bg-slate-800 dark:text-slate-200">
+                    <span className="rounded-full bg-black/8 px-2.5 py-0.5 font-mono text-[#0A0A0A] dark:bg-white/12 dark:text-white">
                       {finding.category}
                     </span>
-                    <span className="font-mono text-slate-500">{finding.id}</span>
-                    <span className="rounded bg-slate-100 px-2 py-0.5 text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                    <span className="font-mono text-black/50 dark:text-white/50">{finding.id}</span>
+                    <span className="rounded-full border border-black/12 bg-white px-2 py-0.5 text-black/75 dark:border-white/15 dark:bg-[#141414] dark:text-white/75">
                       {finding.deterministic ? "Deterministic" : "LLM"}
                     </span>
-                    <span className="text-slate-600 dark:text-slate-400">
+                    <span className="text-black/60 dark:text-white/60">
                       confidence: {finding.confidence}
                     </span>
                     {isUnsupported && (
-                      <span className="rounded border border-amber-400 bg-amber-100 px-2 py-0.5 font-semibold text-amber-950 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-200">
+                      <span className="rounded-full border border-[#E8651A] bg-[#E8651A]/15 px-2.5 py-0.5 font-semibold text-[#E8651A]">
                         verification=&quot;unsupported&quot;
                       </span>
                     )}
                     {finding.grounding && finding.grounding !== "grounded" && (
-                      <span className="rounded border border-slate-300 bg-white px-2 py-0.5 text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300">
+                      <span className="rounded-full border border-black/15 bg-white px-2.5 py-0.5 text-black/75 dark:border-white/15 dark:bg-[#141414] dark:text-white/75">
                         grounding: {finding.grounding}
                       </span>
                     )}
@@ -278,13 +271,11 @@ export function ReportView({
 
                   {finding.affected_symbols.length > 0 && (
                     <div className="flex flex-wrap items-center gap-1.5 text-xs">
-                      <span className="font-medium text-slate-600 dark:text-slate-400">
-                        Symbols:
-                      </span>
+                      <span className="font-medium text-black/60 dark:text-white/60">Symbols:</span>
                       {finding.affected_symbols.map((sym) => (
                         <code
                           key={sym}
-                          className="rounded bg-slate-200/80 px-1.5 py-0.5 text-slate-900 dark:bg-slate-800 dark:text-slate-100"
+                          className="rounded bg-black/8 px-1.5 py-0.5 text-[#0A0A0A] dark:bg-white/12 dark:text-white"
                         >
                           {sym}
                         </code>
@@ -294,7 +285,7 @@ export function ReportView({
 
                   {finding.evidence.length > 0 && (
                     <div className="space-y-1 text-xs">
-                      <span className="font-medium text-slate-600 dark:text-slate-400">
+                      <span className="font-medium text-black/60 dark:text-white/60">
                         Citations:
                       </span>
                       <ul className="list-disc space-y-0.5 pl-5">
@@ -307,12 +298,12 @@ export function ReportView({
                                   href={safeUrl}
                                   target="_blank"
                                   rel="noopener noreferrer"
-                                  className="text-sky-700 underline hover:text-sky-900 dark:text-sky-400 dark:hover:text-sky-200"
+                                  className="text-[#E8651A] underline hover:text-[#C85210] dark:hover:text-[#FF8B42]"
                                 >
                                   {safeUrl}
                                 </a>
                               ) : (
-                                <span className="text-slate-500">{rawUrl}</span>
+                                <span className="text-black/50 dark:text-white/50">{rawUrl}</span>
                               )}
                             </li>
                           );
@@ -323,7 +314,7 @@ export function ReportView({
 
                   {finding.supporting_evidence.length > 0 && (
                     <div className="space-y-1 text-xs">
-                      <span className="font-medium text-slate-600 dark:text-slate-400">
+                      <span className="font-medium text-black/60 dark:text-white/60">
                         Also cited:
                       </span>
                       <ul className="list-disc space-y-0.5 pl-5">
@@ -336,12 +327,12 @@ export function ReportView({
                                   href={safeUrl}
                                   target="_blank"
                                   rel="noopener noreferrer"
-                                  className="text-sky-700 underline hover:text-sky-900 dark:text-sky-400 dark:hover:text-sky-200"
+                                  className="text-[#E8651A] underline hover:text-[#C85210] dark:hover:text-[#FF8B42]"
                                 >
                                   {safeUrl}
                                 </a>
                               ) : (
-                                <span className="text-slate-500">{rawUrl}</span>
+                                <span className="text-black/50 dark:text-white/50">{rawUrl}</span>
                               )}
                             </li>
                           );
@@ -359,11 +350,11 @@ export function ReportView({
       {report.large_file_changes.length > 0 && (
         <section
           aria-labelledby="large-files-heading"
-          className="space-y-2 rounded-xl border border-slate-200 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900"
+          className="space-y-2 rounded-2xl border border-black/10 bg-white p-5 shadow-xs dark:border-white/12 dark:bg-[#141414]"
         >
           <h2
             id="large-files-heading"
-            className="text-lg font-semibold text-slate-900 dark:text-slate-100"
+            className="text-lg font-semibold text-[#0A0A0A] dark:text-white"
           >
             Files with Large Changes ({report.large_file_changes.length})
           </h2>
@@ -380,22 +371,22 @@ export function ReportView({
       <div className="grid gap-6 lg:grid-cols-2">
         <section
           aria-labelledby="regressions-heading"
-          className="space-y-3 rounded-xl border border-slate-200 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900"
+          className="space-y-3 rounded-2xl border border-black/10 bg-white p-5 shadow-xs dark:border-white/12 dark:bg-[#141414]"
         >
           <h2
             id="regressions-heading"
-            className="text-lg font-semibold text-slate-900 dark:text-slate-100"
+            className="text-lg font-semibold text-[#0A0A0A] dark:text-white"
           >
             {isSignalsOnly && report.regressions.length === 0
               ? "Post-Release Regressions"
               : `Post-Release Regressions (${report.regressions.length})`}
           </h2>
           {isSignalsOnly && report.regressions.length === 0 ? (
-            <p className="text-sm text-slate-600 dark:text-slate-400">
+            <p className="text-sm text-black/65 dark:text-white/65">
               {SIGNALS_ONLY_REGRESSIONS_NOTE}
             </p>
           ) : report.regressions.length === 0 ? (
-            <p className="text-sm text-slate-600 dark:text-slate-400">
+            <p className="text-sm text-black/65 dark:text-white/65">
               No post-release regressions reported.
             </p>
           ) : (
@@ -405,10 +396,10 @@ export function ReportView({
                 return (
                   <li
                     key={`${reg.url}-${idx}`}
-                    className="rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950"
+                    className="rounded-xl border border-black/10 bg-[#FAF9F6] p-3 dark:border-white/12 dark:bg-[#0D0D0D]"
                   >
                     <div className="flex flex-wrap items-center gap-2 text-xs">
-                      <span className="rounded bg-slate-200 px-1.5 py-0.5 font-mono uppercase text-slate-800 dark:bg-slate-800 dark:text-slate-200">
+                      <span className="rounded-full bg-[#0A0A0A] px-2 py-0.5 font-mono uppercase text-white dark:bg-white dark:text-[#0A0A0A]">
                         {reg.status}
                       </span>
                       {safeUrl && (
@@ -416,13 +407,13 @@ export function ReportView({
                           href={safeUrl}
                           target="_blank"
                           rel="noopener noreferrer"
-                          className="break-all text-sky-700 underline dark:text-sky-400"
+                          className="break-all text-[#E8651A] underline"
                         >
                           {safeUrl}
                         </a>
                       )}
                     </div>
-                    <p className="mt-1 text-xs text-slate-800 dark:text-slate-200">{reg.summary}</p>
+                    <p className="mt-1 text-xs text-black/80 dark:text-white/80">{reg.summary}</p>
                   </li>
                 );
               })}
@@ -432,29 +423,26 @@ export function ReportView({
 
         <section
           aria-labelledby="steps-heading"
-          className="space-y-3 rounded-xl border border-slate-200 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900"
+          className="space-y-3 rounded-2xl border border-black/10 bg-white p-5 shadow-xs dark:border-white/12 dark:bg-[#141414]"
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2
-              id="steps-heading"
-              className="text-lg font-semibold text-slate-900 dark:text-slate-100"
-            >
+            <h2 id="steps-heading" className="text-lg font-semibold text-[#0A0A0A] dark:text-white">
               Recommended Steps
             </h2>
             <button
               type="button"
               onClick={() => void handleCopyChecklist()}
-              className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-800 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200 dark:hover:bg-slate-800"
+              className="rounded-full border border-black/15 bg-white px-3 py-1 text-xs font-medium text-[#0A0A0A] transition hover:border-[#E8651A] hover:text-[#E8651A] dark:border-white/15 dark:bg-[#0D0D0D] dark:text-white"
             >
               Copy as checklist
             </button>
           </div>
           {report.recommended_steps.length === 0 ? (
-            <p className="text-sm text-slate-600 dark:text-slate-400">
+            <p className="text-sm text-black/65 dark:text-white/65">
               Review cited upstream sources before upgrading.
             </p>
           ) : (
-            <ol className="list-decimal space-y-2 pl-5 text-sm text-slate-800 dark:text-slate-200">
+            <ol className="list-decimal space-y-2 pl-5 text-sm text-black/80 dark:text-white/80">
               {report.recommended_steps.map((step, idx) => (
                 <li key={`${idx}-${step.slice(0, 24)}`}>{step}</li>
               ))}
@@ -466,15 +454,12 @@ export function ReportView({
       <div className="grid gap-6 lg:grid-cols-2">
         <section
           aria-labelledby="coverage-heading"
-          className="space-y-3 rounded-xl border border-slate-200 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900"
+          className="space-y-3 rounded-2xl border border-black/10 bg-white p-5 shadow-xs dark:border-white/12 dark:bg-[#141414]"
         >
-          <h2
-            id="coverage-heading"
-            className="text-lg font-semibold text-slate-900 dark:text-slate-100"
-          >
+          <h2 id="coverage-heading" className="text-lg font-semibold text-[#0A0A0A] dark:text-white">
             Source Coverage
           </h2>
-          <div className="space-y-2 text-xs">
+          <div className="space-y-2.5 text-xs">
             {isSignalsOnly ? (
               (() => {
                 const { analyzed, collectedUnread, notCollected } = splitSignalsOnlySources(
@@ -483,14 +468,14 @@ export function ReportView({
                 return (
                   <>
                     <div>
-                      <span className="font-semibold text-slate-700 dark:text-slate-300">
+                      <span className="font-semibold text-black/75 dark:text-white/75">
                         Sources analyzed (deterministic):
                       </span>
                       <div className="mt-1 flex flex-wrap gap-1.5">
                         {analyzed.map((src) => (
                           <span
                             key={src}
-                            className="rounded-full border border-emerald-300 bg-emerald-50 px-2.5 py-0.5 font-mono text-emerald-900 dark:border-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-200"
+                            className="rounded-full bg-[#0A0A0A] px-2.5 py-0.5 font-mono text-white dark:bg-white dark:text-[#0A0A0A]"
                           >
                             {src}
                           </span>
@@ -500,14 +485,14 @@ export function ReportView({
 
                     {collectedUnread.length > 0 && (
                       <div>
-                        <span className="font-semibold text-slate-700 dark:text-slate-300">
+                        <span className="font-semibold text-black/75 dark:text-white/75">
                           Collected, not analyzed (unread):
                         </span>
                         <div className="mt-1 flex flex-wrap gap-1.5">
                           {collectedUnread.map((src) => (
                             <span
                               key={src}
-                              className="rounded-full border border-amber-300 bg-amber-50 px-2.5 py-0.5 font-mono text-amber-950 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-200"
+                              className="rounded-full border border-[#E8651A]/60 bg-[#E8651A]/10 px-2.5 py-0.5 font-mono text-[#0A0A0A] dark:text-white"
                             >
                               {src}
                             </span>
@@ -518,14 +503,14 @@ export function ReportView({
 
                     {notCollected.length > 0 && (
                       <div>
-                        <span className="font-semibold text-slate-700 dark:text-slate-300">
+                        <span className="font-semibold text-black/75 dark:text-white/75">
                           Sources not collected:
                         </span>
                         <div className="mt-1 flex flex-wrap gap-1.5">
                           {notCollected.map((src) => (
                             <span
                               key={src}
-                              className="rounded-full border border-slate-300 bg-slate-100 px-2.5 py-0.5 font-mono text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                              className="rounded-full border border-black/15 bg-black/5 px-2.5 py-0.5 font-mono text-black/70 dark:border-white/15 dark:bg-white/10 dark:text-white/70"
                             >
                               {src}
                             </span>
@@ -539,17 +524,17 @@ export function ReportView({
             ) : (
               <>
                 <div>
-                  <span className="font-semibold text-slate-700 dark:text-slate-300">
+                  <span className="font-semibold text-black/75 dark:text-white/75">
                     Sources found:
                   </span>
                   <div className="mt-1 flex flex-wrap gap-1.5">
                     {report.coverage.sources_found.length === 0 ? (
-                      <span className="text-slate-500">none</span>
+                      <span className="text-black/50 dark:text-white/50">none</span>
                     ) : (
                       report.coverage.sources_found.map((src) => (
                         <span
                           key={src}
-                          className="rounded-full border border-emerald-300 bg-emerald-50 px-2.5 py-0.5 font-mono text-emerald-900 dark:border-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-200"
+                          className="rounded-full bg-[#0A0A0A] px-2.5 py-0.5 font-mono text-white dark:bg-white dark:text-[#0A0A0A]"
                         >
                           {src}
                         </span>
@@ -559,17 +544,17 @@ export function ReportView({
                 </div>
 
                 <div>
-                  <span className="font-semibold text-slate-700 dark:text-slate-300">
+                  <span className="font-semibold text-black/75 dark:text-white/75">
                     Sources missing:
                   </span>
                   <div className="mt-1 flex flex-wrap gap-1.5">
                     {report.coverage.sources_missing.length === 0 ? (
-                      <span className="text-slate-500">none</span>
+                      <span className="text-black/50 dark:text-white/50">none</span>
                     ) : (
                       report.coverage.sources_missing.map((src) => (
                         <span
                           key={src}
-                          className="rounded-full border border-slate-300 bg-slate-100 px-2.5 py-0.5 font-mono text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                          className="rounded-full border border-black/15 bg-black/5 px-2.5 py-0.5 font-mono text-black/70 dark:border-white/15 dark:bg-white/10 dark:text-white/70"
                         >
                           {src}
                         </span>
@@ -581,17 +566,17 @@ export function ReportView({
             )}
 
             {report.coverage.is_low_coverage && report.coverage.low_coverage_reason && (
-              <p className="rounded-md bg-slate-100 p-2 text-slate-800 dark:bg-slate-800 dark:text-slate-200">
+              <p className="rounded-xl bg-black/5 p-2.5 text-[#0A0A0A] dark:bg-white/8 dark:text-white">
                 <strong>Low coverage reason:</strong> {report.coverage.low_coverage_reason}
               </p>
             )}
 
             {report.coverage.truncation_notes.length > 0 && (
               <div>
-                <span className="font-semibold text-slate-700 dark:text-slate-300">
+                <span className="font-semibold text-black/75 dark:text-white/75">
                   Truncation notes:
                 </span>
-                <ul className="mt-1 list-disc space-y-0.5 pl-5 text-slate-600 dark:text-slate-400">
+                <ul className="mt-1 list-disc space-y-0.5 pl-5 text-black/65 dark:text-white/65">
                   {report.coverage.truncation_notes.map((note) => (
                     <li key={note}>{note}</li>
                   ))}
@@ -603,18 +588,15 @@ export function ReportView({
 
         <section
           aria-labelledby="not-found-heading"
-          className="space-y-3 rounded-xl border border-slate-200 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900"
+          className="space-y-3 rounded-2xl border border-black/10 bg-white p-5 shadow-xs dark:border-white/12 dark:bg-[#141414]"
         >
-          <h2
-            id="not-found-heading"
-            className="text-lg font-semibold text-slate-900 dark:text-slate-100"
-          >
+          <h2 id="not-found-heading" className="text-lg font-semibold text-[#0A0A0A] dark:text-white">
             Not Found / Not Analyzed
           </h2>
           {report.not_found.length === 0 ? (
-            <p className="text-sm text-slate-600 dark:text-slate-400">None noted.</p>
+            <p className="text-sm text-black/60 dark:text-white/60">None noted.</p>
           ) : (
-            <ul className="list-disc space-y-1.5 pl-5 text-sm text-slate-800 dark:text-slate-200">
+            <ul className="list-disc space-y-1.5 pl-5 text-sm text-black/80 dark:text-white/80">
               {report.not_found.map((item) => (
                 <li key={item}>{item}</li>
               ))}
@@ -623,11 +605,11 @@ export function ReportView({
         </section>
       </div>
 
-      <footer className="rounded-xl border border-slate-200 bg-slate-100/80 p-4 text-xs text-slate-700 dark:border-slate-800 dark:bg-slate-900/70 dark:text-slate-300">
-        <strong>Disclaimer:</strong> Automated upgrade risk analysis is an aid, not a guarantee.
-        Static AST inspection cannot detect dynamic imports, runtime monkey-patching, or
-        undocumented behavioral regressions. Always verify cited upstream links and run your test
-        suite before upgrading in production.
+      <footer className="rounded-2xl border border-black/10 bg-white p-4 text-xs text-black/70 dark:border-white/12 dark:bg-[#141414] dark:text-white/70">
+        <strong className="text-[#0A0A0A] dark:text-white">Disclaimer:</strong> Automated upgrade
+        risk analysis is an aid, not a guarantee. Static AST inspection cannot detect dynamic
+        imports, runtime monkey-patching, or undocumented behavioral regressions. Always verify
+        cited upstream links and run your test suite before upgrading in production.
       </footer>
     </article>
   );
