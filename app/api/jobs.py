@@ -156,7 +156,11 @@ def _scan_in_memory_impact(
                 content, rel_path=rel_path, targets=targets
             )
         except SyntaxError:
-            coverage.skipped["syntax_error"] = coverage.skipped.get("syntax_error", 0) + 1
+            # Never log SyntaxError.text (contains user source line).
+            coverage.files_skipped += 1
+            coverage.skipped_reasons["syntax_error"] = (
+                coverage.skipped_reasons.get("syntax_error", 0) + 1
+            )
             continue
         coverage.files_scanned += 1
         coverage.bytes_scanned += len(content.encode("utf-8"))

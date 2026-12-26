@@ -692,3 +692,50 @@ def test_signals_only_html_and_markdown_separate_unread_sources_and_regressions(
     assert "no post-release regressions reported" not in html_doc.lower()
     assert "collected, not analyzed" in html_doc.lower()
     assert "sources missing:</strong> none" not in html_doc.lower()
+
+
+def test_impact_scan_syntax_error_succeeds_records_skip_without_echoing_source() -> None:
+    broken_sentinel = "BROKEN_USER_SOURCE_SENTINEL_98765"
+
+    async def _stub_runner(
+        _req: CreateReportRequest,
+        _creds: BYOKCredentials,
+        emit: Callable[[NodeStreamEvent], None],
+    ) -> UpgradeReport:
+        emit(NodeStreamEvent(node="finalize", status="ran", requests_used=0, elapsed_s=0.01))
+        return _sample_report()
+
+    app = create_app(
+        settings=Settings(langfuse_enabled=False),
+        gallery=StaticGallery({}),
+        job_runner=_stub_runner,
+    )
+    with TestClient(app) as client:
+        created = client.post(
+            "/v1/reports",
+            json={
+                "package": "httpx",
+                "from_version": "0.27.0",
+                "to_version": "0.28.0",
+                "store_impact": True,
+                "source_files": {
+                    "app/broken.py": f"def {broken_sentinel}(:\n    pass\n",
+                    "app/ok.py": "import httpx\nclient = httpx.Client()\n",
+                },
+            },
+        )
+        assert created.status_code == 202
+        job_id = created.json()["id"]
+        done = _wait_for_terminal(client, job_id)
+
+        assert done["status"] == "completed", done.get("error")
+        assert done["error"] is None
+        impact = done["report"]["impact"]
+        assert impact is not None
+        cov = impact["coverage"]
+        assert cov["files_scanned"] == 1
+        assert cov["files_skipped"] == 1
+        assert cov["skipped_reasons"] == {"syntax_error": 1}
+        assert cov["incomplete"] is True
+        assert any("syntaxerror" in r.lower() for r in cov["incomplete_reasons"])
+        assert broken_sentinel not in json.dumps(done)
