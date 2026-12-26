@@ -31,6 +31,8 @@ docs/*
 !docs/decisions.md
 !docs/observability.md
 !docs/api.md
+!docs/install.md
+!docs/launch.md
 /prompts/
 
 # Web frontend build & test artifacts
