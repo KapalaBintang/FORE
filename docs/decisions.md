@@ -65,6 +65,23 @@ In `evals/report_metrics.py`, `groundedness_rate` counts a reported finding as g
 ### 17. Gold dataset adjustments from ingest coverage before any FORE run
 Before any formal evaluation (FORE) run on those cases, gold labels in `evals/datasets/cases.jsonl` for `rich-13.7.0-13.7.1`, `click-8.1.6-8.1.7`, `idna-3.6-3.7`, `certifi-2023.5.7-2023.7.22`, `iniconfig-1.1.1-2.0.0`, and `flask-2.3.3-3.0.0` were adjusted based on deterministic ingest coverage and dataset schema rules (`eval-validate`), without inspecting any model output on those cases.
 
+## 2026-12-26
+
+### 18. API diff base-class resolution, re-export deduplication, and import-path classification (post-test fix)
+**Note on evaluation hygiene:** This change was made **after seeing test results** (following the initial 10-case `all`-split evaluation run), with root-cause diagnosis and offline verification restricted to `dev` cases only (`flask-2.3.3-3.0.0` and `httpx-0.27.0-0.28.0`).
+In `app/signals/api_diff.py`:
+- Methods moved from a class to an inherited base class (including base classes in new, other, or aliased modules such as `flask.sansio.app.App` and `flask.sansio.scaffold.Scaffold`) are resolved recursively via module imports and are not reported as removed.
+- If a base class cannot be resolved from the available snapshot files (for example, an external library base or an uncaptured module), missing methods are not reported as `api_removed`; they are recorded as unverified in `coverage_notes` with `complete=False`.
+- A symbol and all of its public re-export paths are grouped by canonical defining identity `(defining_path, defining_symbol)` and reported once, retaining every alias in `affected_symbols`.
+- A name no longer re-imported into a module while still public at its defining module (for example, `flask.app.DefaultJSONProvider`, still public at `flask.json.provider.DefaultJSONProvider`) is reported as an import-path change (`change_kind="import_path_changed"`, `category="other"`) rather than a removed class or function.
+
+### 19. Eval citation judge evidence indexing, relevant passage extraction, and batching (post-test fix)
+**Note on evaluation hygiene:** This change was made **after seeing test results** (following the initial 10-case `all`-split evaluation run), with diagnosis and offline verification restricted to `dev` cases only.
+In `evals/report_metrics.py`:
+- `build_evidence_map` now indexes `changed_file_contents` GitHub blob URLs (`from_url` and `to_url`), PyPI JSON URLs (`/pypi/<pkg>/<ver>/json`), and compare file patches alongside existing sources.
+- Citation verification (`prepare_citation_judge_batches` / `extract_relevant_evidence`) extracts claim-relevant passages strictly from each finding's cited URLs (AST symbol definitions/signatures or factual file-level absence notes for `.py` blobs across cited versions; matching headings/bullets/sections for changelogs, release notes, PRs, issues, and diffs) instead of clipping the first N characters.
+- Per-finding evidence budgets no longer shrink to 120 tokens when a report has many findings; instead, items keep a healthy per-finding budget (450–900 tokens) and are packed across multiple token-bounded judge calls under `context_token_budget`. The same rule applies identically to every evaluation mode (`baseline-a`, `baseline-b`, `agent`, `agent+signals`), and uncited sources are never passed to the judge.
+
 ---
 
 ## Core Architecture Decisions (Skeleton)
