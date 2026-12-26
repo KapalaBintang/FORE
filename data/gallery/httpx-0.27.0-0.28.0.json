@@ -7,7 +7,7 @@
     "to_version": "0.28.0",
     "mode": "signals-only",
     "verdict": "high",
-    "summary": "Precomputed deterministic metadata and AST API diff for httpx 0.27.0 -> 0.28.0: 8 finding(s) detected from frozen snapshot.",
+    "summary": "Precomputed gallery entry (frozen snapshot metadata + AST API diff). Deterministic signals found 8 finding(s) for httpx 0.27.0 -> 0.28.0. Changelog, PR, and issue text were NOT analyzed (deterministic signals-only mode; no LLM synthesis ran).",
     "verification": "skipped",
     "verification_reason": null,
     "signals_status": "ok",
@@ -342,7 +342,8 @@
       "truncation_notes": []
     },
     "not_found": [
-      "Precomputed gallery entry (deterministic signals only; supply BYOK key for full LLM analysis)."
+      "Changelog, PR, and issue text were NOT analyzed (deterministic signals-only mode; no LLM synthesis ran).",
+      "Supply a BYOK API key for full LLM changelog, PR, and issue synthesis."
     ],
     "impact": null,
     "run_trace": null

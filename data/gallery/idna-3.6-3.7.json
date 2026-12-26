@@ -6,8 +6,8 @@
     "from_version": "3.6",
     "to_version": "3.7",
     "mode": "signals-only",
-    "verdict": "low",
-    "summary": "Precomputed deterministic metadata and AST API diff for idna 3.6 -> 3.7: 0 finding(s) detected from frozen snapshot.",
+    "verdict": "unknown",
+    "summary": "Precomputed gallery entry (frozen snapshot metadata + AST API diff). Deterministic signals found 0 finding(s) for idna 3.6 -> 3.7. Changelog, PR, and issue text were NOT analyzed (deterministic signals-only mode; no LLM synthesis ran).",
     "verification": "skipped",
     "verification_reason": null,
     "signals_status": "ok",
@@ -38,7 +38,8 @@
       "truncation_notes": []
     },
     "not_found": [
-      "Precomputed gallery entry (deterministic signals only; supply BYOK key for full LLM analysis)."
+      "Changelog, PR, and issue text were NOT analyzed (deterministic signals-only mode; no LLM synthesis ran).",
+      "Supply a BYOK API key for full LLM changelog, PR, and issue synthesis."
     ],
     "impact": null,
     "run_trace": null

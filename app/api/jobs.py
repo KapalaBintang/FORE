@@ -40,6 +40,7 @@ from app.mcp_server.data_source import EvidenceDataSource
 from app.mcp_server.server import MCPServerContext
 from app.obs.redact import ephemeral_secrets, redact_text
 from app.report.schema import Coverage, UpgradeReport, compute_coverage_from_sources
+from app.report.signals_only import build_signals_only_report
 from app.signals.api_diff import diff_public_api
 from app.signals.metadata_diff import diff_package_metadata
 
@@ -232,30 +233,15 @@ async def _run_signals_only_job(
         },
         tags_mapped=tags_mapped,
     )
-    if any(f.severity == "high" for f in findings):
-        verdict = "high"
-    elif any(f.severity == "medium" for f in findings):
-        verdict = "medium"
-    elif coverage.is_low_coverage:
-        verdict = "unknown"
-    else:
-        verdict = "unknown" if not findings else "low"
-
-    summary = (
-        f"{NO_KEY_NOTICE} Deterministic signals found {len(findings)} finding(s) for "
-        f"{request.package} {request.from_version} -> {request.to_version}."
-    )
     emit(NodeStreamEvent(node="finalize", status="ran", requests_used=0, elapsed_s=0.0))
-    return UpgradeReport(
+    return build_signals_only_report(
         package=request.package,
         from_version=request.from_version,
         to_version=request.to_version,
-        mode="signals-only",
-        verdict=verdict,
-        summary=summary,
         findings=findings,
         coverage=coverage,
-        not_found=["LLM changelog/PR/issue synthesis skipped (no X-LLM-Api-Key provided)."],
+        summary_prefix=NO_KEY_NOTICE,
+        extra_not_found=["No X-LLM-Api-Key header provided; supply a BYOK key for full analysis."],
     )
 
 

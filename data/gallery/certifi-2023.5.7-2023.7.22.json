@@ -7,7 +7,7 @@
     "to_version": "2023.7.22",
     "mode": "signals-only",
     "verdict": "unknown",
-    "summary": "Precomputed deterministic metadata and AST API diff for certifi 2023.5.7 -> 2023.7.22: 0 finding(s) detected from frozen snapshot.",
+    "summary": "Coverage is low (missing core sources: releases, changelog); verdict forced to unknown. Precomputed gallery entry (frozen snapshot metadata + AST API diff). Deterministic signals found 0 finding(s) for certifi 2023.5.7 -> 2023.7.22. Changelog, PR, and issue text were NOT analyzed (deterministic signals-only mode; no LLM synthesis ran).",
     "verification": "skipped",
     "verification_reason": null,
     "signals_status": "ok",
@@ -39,7 +39,8 @@
       "truncation_notes": []
     },
     "not_found": [
-      "Precomputed gallery entry (deterministic signals only; supply BYOK key for full LLM analysis)."
+      "Changelog, PR, and issue text were NOT analyzed (deterministic signals-only mode; no LLM synthesis ran).",
+      "Supply a BYOK API key for full LLM changelog, PR, and issue synthesis."
     ],
     "impact": null,
     "run_trace": null

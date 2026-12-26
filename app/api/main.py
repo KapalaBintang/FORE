@@ -246,7 +246,11 @@ def create_app(
         if resolved is None:
             return _error_response(404, "not_found", f"Completed report {report_id!r} not found.")
         report, generated_at = resolved
-        svg = render_verdict_badge_svg(verdict=report.verdict, date_label=generated_at)
+        svg = render_verdict_badge_svg(
+            verdict=report.verdict,
+            date_label=generated_at,
+            mode=report.mode,
+        )
         return Response(
             content=svg,
             media_type="image/svg+xml",

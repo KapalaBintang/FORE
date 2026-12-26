@@ -7,7 +7,7 @@
     "to_version": "3.0.0",
     "mode": "signals-only",
     "verdict": "high",
-    "summary": "Precomputed deterministic metadata and AST API diff for flask 2.3.3 -> 3.0.0: 9 finding(s) detected from frozen snapshot.",
+    "summary": "Precomputed gallery entry (frozen snapshot metadata + AST API diff). Deterministic signals found 9 finding(s) for flask 2.3.3 -> 3.0.0. Changelog, PR, and issue text were NOT analyzed (deterministic signals-only mode; no LLM synthesis ran).",
     "verification": "skipped",
     "verification_reason": null,
     "signals_status": "ok",
@@ -322,7 +322,8 @@
       "truncation_notes": []
     },
     "not_found": [
-      "Precomputed gallery entry (deterministic signals only; supply BYOK key for full LLM analysis)."
+      "Changelog, PR, and issue text were NOT analyzed (deterministic signals-only mode; no LLM synthesis ran).",
+      "Supply a BYOK API key for full LLM changelog, PR, and issue synthesis."
     ],
     "impact": null,
     "run_trace": null

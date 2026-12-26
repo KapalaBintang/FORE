@@ -459,3 +459,136 @@ def test_html_permalink_escapes_xss_and_gallery_ignores_injection_text() -> None
         assert "javascript:alert(1)" not in resp.text
         assert "https://github.com/org/demo/releases/tag/2.0.0" in resp.text
         assert "HIGH" in resp.text
+
+
+def test_signals_only_never_emits_low_enforces_coverage_and_renders_not_found_and_disclaimer() -> (
+    None
+):
+    from app.api.render_html import render_report_html, render_verdict_badge_svg
+    from app.report.schema import Coverage, Finding
+    from app.report.signals_only import build_signals_only_report
+
+    # 1. Zero findings with full coverage -> MUST be "unknown", NEVER "low".
+    full_cov = Coverage(
+        sources_found=["mapped_tags", "releases", "changelog", "compare", "prs", "issues"],
+        sources_missing=[],
+        is_low_coverage=False,
+    )
+    rep_empty = build_signals_only_report(
+        package="demo",
+        from_version="1.0.0",
+        to_version="1.0.1",
+        findings=[],
+        coverage=full_cov,
+    )
+    assert rep_empty.mode == "signals-only"
+    assert rep_empty.verdict == "unknown"
+    assert "changelog, pr, and issue text were not analyzed" in rep_empty.summary.lower()
+    assert any(
+        "changelog, pr, and issue text were not analyzed" in item.lower()
+        for item in rep_empty.not_found
+    )
+
+    # 2. Only low-severity findings with full coverage -> MUST still be "unknown", NEVER "low".
+    low_finding = Finding(
+        id="SIG-DEP-001",
+        category="dependency_changed",
+        severity="low",
+        description="Dependency `foo` version bound loosened.",
+        affected_symbols=["foo"],
+        evidence=["https://pypi.org/pypi/demo/1.0.1/json"],
+        deterministic=True,
+    )
+    rep_low = build_signals_only_report(
+        package="demo",
+        from_version="1.0.0",
+        to_version="1.0.1",
+        findings=[low_finding],
+        coverage=full_cov,
+    )
+    assert rep_low.verdict == "unknown"
+
+    # 3. PyPI-metadata-only (low coverage) with HIGH finding -> enforce_coverage_rule -> unknown.
+    low_cov = Coverage(
+        sources_found=[],
+        sources_missing=["mapped_tags", "releases", "changelog", "compare", "prs", "issues"],
+        is_low_coverage=True,
+        low_coverage_reason=(
+            "version tags could not be mapped; "
+            "missing core sources: mapped_tags, releases, changelog, compare"
+        ),
+    )
+    high_finding = Finding(
+        id="SIG-PY-001",
+        category="python_support_dropped",
+        severity="high",
+        description="Dropped Python 3.7 support.",
+        affected_symbols=["python:3.7"],
+        evidence=["https://pypi.org/pypi/demo/2.0.0/json"],
+        deterministic=True,
+    )
+    rep_meta_only = build_signals_only_report(
+        package="demo",
+        from_version="1.0.0",
+        to_version="2.0.0",
+        findings=[high_finding],
+        coverage=low_cov,
+    )
+    assert rep_meta_only.verdict == "unknown"
+    assert len(rep_meta_only.findings) == 1
+    assert "coverage is low" in rep_meta_only.summary.lower()
+    assert "changelog, pr, and issue text were not analyzed" in rep_meta_only.summary.lower()
+
+    # 4. HTML permalink renders not_found and states changelog/PR/issue text were NOT analyzed.
+    html_doc = render_report_html(
+        rep_meta_only, report_id="demo-1.0.0-2.0.0", generated_at="2026-12-26"
+    )
+    assert "not analyzed" in html_doc.lower()
+    assert "changelog, pr, and issue text were not analyzed" in html_doc.lower()
+    assert "not found" in html_doc.lower()
+
+    # 5. SVG badge for signals-only explicitly indicates signals-only & not-analyzed text.
+    svg = render_verdict_badge_svg(
+        verdict=rep_meta_only.verdict,
+        date_label="2026-12-26",
+        mode=rep_meta_only.mode,
+    )
+    assert "signals-only" in svg.lower()
+    assert "changelog, pr, and issue text were not analyzed" in svg.lower()
+
+
+def test_static_gallery_has_no_low_verdicts_and_discloses_signals_only_on_html_json_and_badge() -> (
+    None
+):
+    settings = Settings(api_gallery_dir=Path("data/gallery"), langfuse_enabled=False)
+    app = create_app(settings=settings)
+    with TestClient(app) as client:
+        listing = client.get("/v1/gallery").json()
+        assert listing["total"] == 16
+        for item in listing["items"]:
+            assert item["mode"] == "signals-only"
+            assert item["verdict"] != "low", f"{item['slug']} must not emit 'low' in signals-only"
+            assert "changelog, pr, and issue text were not analyzed" in item["summary"].lower()
+
+            detail = client.get(f"/v1/gallery/{item['slug']}").json()
+            rep = detail["report"]
+            if rep["coverage"]["is_low_coverage"]:
+                assert rep["verdict"] == "unknown", (
+                    f"{item['slug']} has low coverage, must be unknown"
+                )
+            assert any(
+                "changelog, pr, and issue text were not analyzed" in n.lower()
+                for n in rep["not_found"]
+            )
+
+        # Verify HTML permalink and SVG badge on both a snapshot entry and a PyPI-only entry.
+        for slug in ("httpx-0.27.0-0.28.0", "pydantic-1.10.13-2.0.0"):
+            html_resp = client.get(f"/r/{slug}")
+            assert html_resp.status_code == 200
+            assert "changelog, pr, and issue text were not analyzed" in html_resp.text.lower()
+            assert "not found" in html_resp.text.lower()
+
+            badge_resp = client.get(f"/badge/{slug}.svg")
+            assert badge_resp.status_code == 200
+            assert "signals-only" in badge_resp.text.lower()
+            assert "changelog, pr, and issue text were not analyzed" in badge_resp.text.lower()

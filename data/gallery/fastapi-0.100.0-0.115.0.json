@@ -6,8 +6,8 @@
     "from_version": "0.100.0",
     "to_version": "0.115.0",
     "mode": "signals-only",
-    "verdict": "high",
-    "summary": "Precomputed PyPI metadata diff for fastapi 0.100.0 -> 0.115.0: 4 deterministic Python/dependency finding(s). Supply a BYOK API key for full GitHub changelog, PR, issue, and AST analysis.",
+    "verdict": "unknown",
+    "summary": "Coverage is low (version tags could not be mapped; missing core sources: mapped_tags, releases, changelog, compare); verdict forced to unknown. Precomputed gallery entry (PyPI metadata diff only). Deterministic signals found 4 finding(s) for fastapi 0.100.0 -> 0.115.0. Changelog, PR, and issue text were NOT analyzed (deterministic signals-only mode; no LLM synthesis ran).",
     "verification": "skipped",
     "verification_reason": null,
     "signals_status": "ok",
@@ -155,7 +155,8 @@
       "truncation_notes": []
     },
     "not_found": [
-      "GitHub releases, changelog, compare, PRs, and issues require a live/BYOK run."
+      "Changelog, PR, and issue text were NOT analyzed (deterministic signals-only mode; no LLM synthesis ran).",
+      "GitHub releases, changelog, compare, PRs, issues, and AST API diff require a live/BYOK run."
     ],
     "impact": null,
     "run_trace": null

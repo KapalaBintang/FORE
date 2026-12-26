@@ -4,6 +4,7 @@ import html
 from urllib.parse import urlparse
 
 from app.report.schema import UpgradeReport, Verdict
+from app.report.signals_only import SIGNALS_ONLY_NOT_ANALYZED_NOTE
 
 _VERDICT_COLORS: dict[Verdict, str] = {
     "low": "#2e7d32",
@@ -28,11 +29,21 @@ def render_verdict_badge_svg(
     verdict: Verdict,
     date_label: str,
     label: str = "upgrade risk",
+    mode: str = "agent",
 ) -> str:
-    """Render a shields-style static SVG badge with verdict and YYYY-MM-DD date."""
+    """Render a shields-style static SVG badge with verdict, mode note, and YYYY-MM-DD date."""
     safe_label = html.escape(label, quote=True)
-    right_text = f"{verdict} ({date_label[:10]})"
+    is_signals_only = mode == "signals-only"
+    if is_signals_only:
+        right_text = f"{verdict} · signals-only ({date_label[:10]})"
+        accessible_title = (
+            f"{label}: {verdict} ({date_label[:10]}) - {SIGNALS_ONLY_NOT_ANALYZED_NOTE}"
+        )
+    else:
+        right_text = f"{verdict} ({date_label[:10]})"
+        accessible_title = f"{label}: {right_text}"
     safe_right = html.escape(right_text, quote=True)
+    safe_title = html.escape(accessible_title, quote=True)
     color = _VERDICT_COLORS.get(verdict, "#546e7a")
 
     left_width = max(78, len(label) * 7 + 16)
@@ -43,8 +54,8 @@ def render_verdict_badge_svg(
 
     return (
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{total_width}" height="20" '
-        f'role="img" aria-label="{safe_label}: {safe_right}">'
-        f"<title>{safe_label}: {safe_right}</title>"
+        f'role="img" aria-label="{safe_title}">'
+        f"<title>{safe_title}</title>"
         f'<linearGradient id="s" x2="0" y2="100%">'
         f'<stop offset="0" stop-color="#bbb" stop-opacity=".1"/>'
         f'<stop offset="1" stop-opacity=".1"/>'
@@ -111,6 +122,24 @@ def render_report_html(
     found_src = html.escape(", ".join(report.coverage.sources_found) or "none")
     missing_src = html.escape(", ".join(report.coverage.sources_missing) or "none")
 
+    signals_banner = ""
+    if report.mode == "signals-only":
+        signals_banner = (
+            '<div class="notice"><strong>Signals-only report:</strong> '
+            f"{html.escape(SIGNALS_ONLY_NOT_ANALYZED_NOTE)}</div>"
+        )
+
+    not_found_items = list(report.not_found)
+    if report.mode == "signals-only" and not any(
+        "not analyzed" in item.lower() for item in not_found_items
+    ):
+        not_found_items.insert(0, SIGNALS_ONLY_NOT_ANALYZED_NOTE)
+    not_found_html = (
+        "<ul>" + "".join(f"<li>{html.escape(n)}</li>" for n in not_found_items) + "</ul>"
+        if not_found_items
+        else "<p>None.</p>"
+    )
+
     return (
         "<!DOCTYPE html>"
         '<html lang="en"><head><meta charset="utf-8">'
@@ -120,6 +149,8 @@ def render_report_html(
         "padding:0 1rem;line-height:1.5;color:#1f2937;}"
         f".badge{{display:inline-block;padding:.2rem .6rem;border-radius:4px;color:#fff;"
         f"background:{verdict_color};font-weight:600;}}"
+        ".notice{background:#fff7ed;border-left:4px solid #b26a00;padding:.75rem 1rem;"
+        "margin:1rem 0;border-radius:4px;}"
         "code{background:#f3f4f6;padding:.1rem .3rem;border-radius:3px;}"
         "li{margin-bottom:.75rem;}"
         "</style></head><body>"
@@ -127,11 +158,13 @@ def render_report_html(
         f'<p><span class="badge">{verdict}</span> '
         f"<span>Mode: <code>{mode_str}</code> &middot; Date: {safe_date} &middot; "
         f'<a href="/badge/{safe_id}.svg">Badge SVG</a></span></p>'
+        f"{signals_banner}"
         f"<h2>Summary</h2><p>{summary}</p>"
         f"<h2>Findings ({len(report.findings)})</h2>{findings_html}"
         f"<h2>Recommended Steps</h2>{steps_html}"
         f"<h2>Coverage</h2>"
         f"<p><strong>Sources found:</strong> {found_src}<br>"
         f"<strong>Sources missing:</strong> {missing_src}</p>"
+        f"<h2>Not Found / Not Analyzed</h2>{not_found_html}"
         "</body></html>"
     )

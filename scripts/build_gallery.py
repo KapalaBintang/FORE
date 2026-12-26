@@ -13,7 +13,6 @@ import json
 from datetime import UTC, datetime
 from pathlib import Path
 
-from app.guardrails.redaction import redact_report
 from app.ingestion.pypi_client import PyPIClient
 from app.report.schema import (
     Coverage,
@@ -21,6 +20,7 @@ from app.report.schema import (
     compute_coverage,
     compute_coverage_from_sources,
 )
+from app.report.signals_only import build_signals_only_report
 from app.retrieval.indexer import load_case_from_snapshot
 from app.signals.api_diff import diff_public_api
 from app.signals.metadata_diff import diff_package_metadata
@@ -99,36 +99,14 @@ def _build_snapshot_signals_report(
     )
     findings = [*meta.findings, *api.findings]
     coverage = compute_coverage(ing)
-    if any(f.severity == "high" for f in findings):
-        verdict = "high"
-    elif any(f.severity == "medium" for f in findings):
-        verdict = "medium"
-    elif coverage.is_low_coverage:
-        verdict = "unknown"
-    else:
-        verdict = "low"
-
-    summary = (
-        f"Precomputed deterministic metadata and AST API diff for {package} "
-        f"{from_v} -> {to_v}: {len(findings)} finding(s) detected from frozen snapshot."
-    )
-    if coverage.is_low_coverage and verdict != "unknown" and not findings:
-        verdict = "unknown"
-    return redact_report(
-        UpgradeReport(
-            package=package,
-            from_version=from_v,
-            to_version=to_v,
-            mode="signals-only",
-            verdict=verdict,
-            summary=summary,
-            findings=findings,
-            coverage=coverage,
-            not_found=[
-                "Precomputed gallery entry (deterministic signals only; supply a BYOK key "
-                "for full LLM synthesis)."
-            ],
-        )
+    return build_signals_only_report(
+        package=package,
+        from_version=from_v,
+        to_version=to_v,
+        findings=findings,
+        coverage=coverage,
+        summary_prefix="Precomputed gallery entry (frozen snapshot metadata + AST API diff).",
+        extra_not_found=["Supply a BYOK API key for full LLM changelog, PR, and issue synthesis."],
     )
 
 
@@ -154,31 +132,17 @@ async def _build_pypi_signals_report(
         },
         tags_mapped=False,
     )
-    if any(f.severity == "high" for f in findings):
-        verdict = "high"
-    elif any(f.severity == "medium" for f in findings):
-        verdict = "medium"
-    else:
-        verdict = "unknown"
-    summary = (
-        f"Precomputed PyPI metadata diff for {package} {from_v} -> {to_v}: "
-        f"{len(findings)} deterministic Python/dependency finding(s). "
-        "Supply a BYOK API key for full GitHub changelog, PR, issue, and AST analysis."
-    )
-    return redact_report(
-        UpgradeReport(
-            package=package,
-            from_version=from_v,
-            to_version=to_v,
-            mode="signals-only",
-            verdict=verdict,
-            summary=summary,
-            findings=findings,
-            coverage=coverage,
-            not_found=[
-                "GitHub releases, changelog, compare, PRs, and issues require a live/BYOK run."
-            ],
-        )
+    return build_signals_only_report(
+        package=package,
+        from_version=from_v,
+        to_version=to_v,
+        findings=findings,
+        coverage=coverage,
+        summary_prefix="Precomputed gallery entry (PyPI metadata diff only).",
+        extra_not_found=[
+            "GitHub releases, changelog, compare, PRs, issues, and AST API diff require "
+            "a live/BYOK run."
+        ],
     )
 
 
