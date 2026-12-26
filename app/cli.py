@@ -902,7 +902,8 @@ def eval_cmd(
     mode: Annotated[
         ReportMode,
         typer.Option(
-            "--mode", help="Report mode: baseline-a, baseline-b, agent, or agent+signals."
+            "--mode",
+            help="Report mode: baseline-a, baseline-b, agent, agent+signals, or skill.",
         ),
     ] = "baseline-b",
     split: Annotated[
