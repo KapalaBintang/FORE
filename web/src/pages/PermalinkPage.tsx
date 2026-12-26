@@ -17,7 +17,7 @@ export function PermalinkPage() {
 
   if (permalinkQuery.isLoading) {
     return (
-      <p role="status" className="text-sm text-slate-600 dark:text-slate-400">
+      <p role="status" className="text-sm text-black/60 dark:text-white/60">
         Loading permalink report...
       </p>
     );
@@ -30,7 +30,7 @@ export function PermalinkPage() {
           error={permalinkQuery.error ?? `Report "${id}" not found.`}
           onRetry={() => void permalinkQuery.refetch()}
         />
-        <Link to="/gallery" className="text-sm font-medium text-sky-700 underline dark:text-sky-400">
+        <Link to="/gallery" className="text-sm font-medium text-[#E8651A] underline">
           Browse Gallery
         </Link>
       </div>
