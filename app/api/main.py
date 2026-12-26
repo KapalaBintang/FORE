@@ -4,7 +4,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Header, Request, Response
-from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 
 from app import __version__
 from app.api.gallery import StaticGallery
@@ -256,6 +256,34 @@ def create_app(
             media_type="image/svg+xml",
             headers={"Cache-Control": "public, max-age=300"},
         )
+
+    web_dist = cfg.api_web_dist_dir.resolve()
+    web_index = web_dist / "index.html"
+    if cfg.self_host and web_index.is_file():
+        reserved_exact = frozenset({"v1", "healthz", "docs", "redoc", "openapi.json"})
+        reserved_prefixes = ("v1/", "badge/", "r/")
+
+        @app.get("/{full_path:path}", include_in_schema=False)
+        async def serve_spa(full_path: str) -> Response:
+            cleaned = full_path.lstrip("/")
+            if cleaned in reserved_exact or cleaned.startswith(reserved_prefixes):
+                return _error_response(404, "not_found", f"Endpoint '/{cleaned}' not found.")
+
+            if cleaned:
+                candidate = (web_dist / cleaned).resolve()
+                if candidate.is_relative_to(web_dist) and candidate.is_file():
+                    cache_control = (
+                        "public, max-age=31536000, immutable"
+                        if cleaned.startswith("assets/")
+                        else "public, max-age=300"
+                    )
+                    return FileResponse(candidate, headers={"Cache-Control": cache_control})
+
+            return FileResponse(
+                web_index,
+                media_type="text/html",
+                headers={"Cache-Control": "no-cache"},
+            )
 
     return app
 

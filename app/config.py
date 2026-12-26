@@ -79,6 +79,7 @@ class Settings(BaseSettings):
     api_max_source_files: int = Field(default=20, ge=1)
     api_models_cache_ttl_seconds: int = Field(default=900, ge=10)
     api_gallery_dir: Path = Path("data/gallery")
+    api_web_dist_dir: Path = Path("web/dist")
 
     @field_validator(
         "github_token",

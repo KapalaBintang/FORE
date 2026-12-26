@@ -29,6 +29,11 @@ _HTML_CSP = (
     "default-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
     "frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
 )
+_SPA_CSP = (
+    "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+    "connect-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; "
+    "form-action 'none'"
+)
 _SVG_CSP = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
 
 _BYOK_SECRET_HEADERS: tuple[str, ...] = (
@@ -65,8 +70,10 @@ def apply_security_headers(response: Response, *, path: str) -> None:
     content_type = (response.headers.get("content-type") or "").lower()
     if "image/svg+xml" in content_type or path.startswith("/badge/"):
         csp = _SVG_CSP
-    elif "text/html" in content_type or path.startswith("/r/"):
+    elif path.startswith("/r/"):
         csp = _HTML_CSP
+    elif "text/html" in content_type:
+        csp = _SPA_CSP
     else:
         csp = _API_CSP
 
