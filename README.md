@@ -4,7 +4,7 @@ Before you upgrade a Python library, find out what can break, with sources.
 
 Give it a package and two versions. It finds the project's repository, gathers release notes, changelogs, migration guides, commits, merged PRs, and post-release issues, computes deterministic metadata and AST public API diffs, and produces a **risk report**: a verdict, a list of breaking changes, and a citation for every finding. When the evidence is thin or only deterministic signals ran, it returns `unknown` instead of calling the upgrade safe.
 
-> **Status:** Stages 0–10 (ingestion, retrieval, MCP server, LangGraph agent, deterministic signals, impact scan, observability, guardrails, CI gate, and public FastAPI server with BYOK, SSE streaming, and static gallery) are complete (`v0.10.0`). Web frontend and skill packaging (Stages 11–12) are planned next. Post-fix evaluation is in progress; unrecorded benchmark cells are marked `TBD`.
+> **Status:** Stages 0–11 (ingestion, retrieval, MCP server, LangGraph agent, deterministic signals, impact scan, observability, guardrails, CI gate, public FastAPI server with BYOK/SSE/gallery, and React + Vite + TypeScript web frontend) are complete (`v0.11.0`). Self-host packaging & agent skill mode (Stage 12) are planned next. Post-fix evaluation is in progress; unrecorded benchmark cells are marked `TBD`.
 
 ---
 
@@ -35,7 +35,7 @@ Low-coverage cases and deterministic `signals-only` reports (where changelog, PR
 |---|---|---|
 | Self-host CLI & MCP (available now) | You install the repo and put your key in `.env` | Keeping your key and code off someone else's server |
 | Public FastAPI server (available now, Stage 10) | User supplies `X-LLM-Api-Key` per request (BYOK). Without a key: precomputed static gallery and deterministic `signals-only` mode (zero LLM calls) | Programmatic access, permalinks, SSE progress, and badges (`docs/api.md`) |
-| Web frontend (planned, Stage 11) | Browser UI over the Stage 10 BYOK API | Trying it quickly in a browser |
+| Web frontend (available now, Stage 11) | Browser UI (`web/`) over the Stage 10 BYOK API (memory-only keys by default; signals-only without a key; zero analytics) | Trying it quickly in a browser or self-hosting via `SELF_HOST=true` |
 | Agent skill + MCP (planned, Stage 12) | Your own agent and model (for example Claude Code, Claude Desktop, or Cursor) | People who already work in an agent; no key is given to this app |
 
 **BYOK handling rules (enforced in redaction & sentinel tests).** User keys arrive only in HTTP headers (`X-LLM-Api-Key`, `X-GitHub-Token`), are held in memory for the single job only, and are never stored, logged, traced, cached, checkpointed, or included in error messages. Hosted mode enforces a provider allowlist; custom `X-LLM-Base-Url` requires `SELF_HOST=true` to prevent SSRF.
@@ -174,15 +174,31 @@ uv run repo-analyst mcp
 
 # 10. Start the read-only public FastAPI server (gallery, signals-only, BYOK, SSE)
 uv run repo-analyst serve --host 127.0.0.1 --port 8000
+
+# 11. Build and run the React + Vite + TypeScript web frontend (web/)
+cd web
+npm install
+npm run build
+# Dev mode with Vite proxy to http://127.0.0.1:8000:
+npm run dev
+# Or serve the built web/dist directly from FastAPI in self-host mode:
+# SELF_HOST=true uv run repo-analyst serve --host 127.0.0.1 --port 8000
 ```
 
 **Run tests, validation, and evaluation suites**
 
 ```bash
-# Lint, format, and unit/integration tests
+# Lint, format, and Python unit/integration tests
 uv run ruff check .
 uv run ruff format --check .
 uv run pytest -q
+
+# Frontend typecheck, Vitest unit/integration tests, and Playwright E2E smoke test
+cd web
+npm run typecheck
+npm test
+npm run test:e2e
+cd ..
 
 # Validate gold dataset (zero LLM calls)
 uv run repo-analyst eval-validate evals/datasets/cases.jsonl
@@ -244,7 +260,8 @@ FORE/
 │   ├── list_free_models.py
 │   ├── metrics_report.py
 │   └── seed_ci_smoke.py
-├── tests/                # Unit and integration tests
+├── tests/                # Python unit and integration tests
+├── web/                  # React + Vite + TypeScript + Tailwind frontend (Vitest + Playwright)
 ├── .github/workflows/ci.yml
 ├── docker-compose.yml
 └── pyproject.toml
@@ -311,6 +328,10 @@ Run `uv run repo-analyst experiments --dataset evals/datasets/cases.jsonl --spli
 
 - Control pass rate, low-coverage honesty rate, and live adversarial block rate (human-authored `evals/adversarial/cases.jsonl`): `TBD` (post-fix evaluation in progress).
 
+### Frontend quality (Stage 11)
+
+- Lighthouse accessibility score (`web/`): `TBD` (human to run Lighthouse against `npm run preview` or `SELF_HOST=true uv run repo-analyst serve` and record the measured score here).
+
 ---
 
 ## Failure handling & known limitations
@@ -356,7 +377,7 @@ Full write-up and decision template in [`docs/decisions.md`](docs/decisions.md).
 - [x] Stage 8: guardrails (untrusted delimiting, injection flagging/down-weighting, secret/email redaction, central read-only policy) + adversarial suite
 - [x] Stage 9: CI evaluation gate (`evals/thresholds.yaml`, replay smoke eval, artifacts), README, decisions skeleton, demo script
 - [x] Stage 10: Public FastAPI server (BYOK, SSE streaming, gallery, permalinks, SVG badges, rate limits)
-- [ ] Stage 11: React + Vite + TypeScript web frontend
+- [x] Stage 11: React + Vite + TypeScript web frontend (`web/`, BYOK key storage rules, SSE progress, sanitized Markdown, Vitest + Playwright smoke test, self-host SPA serving)
 - [ ] Stage 12: Self-host packaging, agent skill (`SKILL.md`) + MCP distribution
 
 ---
