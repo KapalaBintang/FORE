@@ -5,6 +5,7 @@ description = "Agentic RAG assistant that produces cited upgrade risk reports fo
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "fastapi>=0.115",
     "httpx>=0.28",
     "langchain-openai>=0.3",
     "langfuse>=5.3.0",
@@ -19,6 +20,7 @@ dependencies = [
     "sentence-transformers>=3.0",
     "torch>=2.5",
     "typer>=0.15",
+    "uvicorn>=0.34",
 ]
 
 [dependency-groups]

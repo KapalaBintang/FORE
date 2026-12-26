@@ -30,4 +30,5 @@ docs/*
 !docs/memory.md
 !docs/decisions.md
 !docs/observability.md
+!docs/api.md
 /prompts/

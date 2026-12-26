@@ -63,6 +63,23 @@ class Settings(BaseSettings):
     langfuse_encryption_key: SecretStr | None = None
     langfuse_nextauth_secret: SecretStr | None = None
 
+    # Public API & BYOK (stage 10)
+    self_host: bool = False
+    api_cors_origins: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: ["http://localhost:5173", "http://127.0.0.1:5173"]
+    )
+    api_require_https: bool = False
+    api_rate_limit_rpm: int = Field(default=10, ge=1)
+    api_max_concurrent_jobs_per_ip: int = Field(default=2, ge=1)
+    api_max_concurrent_jobs_global: int = Field(default=8, ge=1)
+    api_max_queue_size: int = Field(default=32, ge=1)
+    api_job_timeout_seconds: float = Field(default=180.0, gt=0.0)
+    api_max_requirements_bytes: int = Field(default=65_536, ge=1024)
+    api_max_source_bytes: int = Field(default=131_072, ge=1024)
+    api_max_source_files: int = Field(default=20, ge=1)
+    api_models_cache_ttl_seconds: int = Field(default=900, ge=10)
+    api_gallery_dir: Path = Path("data/gallery")
+
     @field_validator(
         "github_token",
         "openrouter_api_key",
@@ -84,7 +101,9 @@ class Settings(BaseSettings):
             return stripped or None
         return value
 
-    @field_validator("openrouter_fallback_models", "python_versions", mode="before")
+    @field_validator(
+        "openrouter_fallback_models", "python_versions", "api_cors_origins", mode="before"
+    )
     @classmethod
     def _parse_fallback_models(cls, value: object) -> object:
         if value is None:
