@@ -1,0 +1,350 @@
+{
+  "slug": "httpx-0.27.0-0.28.0",
+  "generated_at": "2026-12-26",
+  "report": {
+    "package": "httpx",
+    "from_version": "0.27.0",
+    "to_version": "0.28.0",
+    "mode": "signals-only",
+    "verdict": "high",
+    "summary": "Precomputed deterministic metadata and AST API diff for httpx 0.27.0 -> 0.28.0: 8 finding(s) detected from frozen snapshot.",
+    "verification": "skipped",
+    "verification_reason": null,
+    "signals_status": "ok",
+    "signals_unavailable_reason": null,
+    "finding_counts": {
+      "deterministic": 8,
+      "llm": 0,
+      "total": 8
+    },
+    "findings": [
+      {
+        "id": "SIG-DEP-001",
+        "category": "dependency_changed",
+        "severity": "medium",
+        "description": "Removed base dependency `sniffio` (previously `sniffio*`).",
+        "affected_symbols": [
+          "sniffio"
+        ],
+        "evidence": [
+          "https://pypi.org/pypi/httpx/0.28.0/json"
+        ],
+        "evidence_ids": [
+          "ev_fe09a60c1d924fcf"
+        ],
+        "supporting_evidence": [],
+        "supporting_evidence_ids": [],
+        "confidence": "high",
+        "deterministic": true,
+        "change_kind": "dep_removed",
+        "parameter_name": null,
+        "recorded_symbols": [],
+        "unsupported": false,
+        "verification": null,
+        "verification_note": null,
+        "grounding": null,
+        "grounding_note": null,
+        "consistency_error": null,
+        "merged_from": []
+      },
+      {
+        "id": "SIG-API-001",
+        "category": "signature_changed",
+        "severity": "high",
+        "description": "Reordered positional parameters of `httpx.AsyncHTTPTransport.__init__`: ['verify', 'cert', 'http1', 'http2', 'limits', 'trust_env', 'proxy', 'uds', 'local_address', 'retries', 'socket_options'] -> ['verify', 'cert', 'trust_env', 'http1', 'http2', 'limits', 'proxy', 'uds', 'local_address', 'retries', 'socket_options'].",
+        "affected_symbols": [
+          "httpx.AsyncHTTPTransport.__init__"
+        ],
+        "evidence": [
+          "https://github.com/encode/httpx/blob/0.27.0/httpx/_transports/default.py",
+          "https://github.com/encode/httpx/blob/0.28.0/httpx/_transports/default.py",
+          "https://github.com/encode/httpx/compare/0.27.0...0.28.0"
+        ],
+        "evidence_ids": [
+          "ev_ebba390c53dcdb83"
+        ],
+        "supporting_evidence": [],
+        "supporting_evidence_ids": [],
+        "confidence": "high",
+        "deterministic": true,
+        "change_kind": "param_reordered",
+        "parameter_name": null,
+        "recorded_symbols": [],
+        "unsupported": false,
+        "verification": null,
+        "verification_note": null,
+        "grounding": null,
+        "grounding_note": null,
+        "consistency_error": null,
+        "merged_from": []
+      },
+      {
+        "id": "SIG-API-002",
+        "category": "signature_changed",
+        "severity": "high",
+        "description": "Reordered positional parameters of `httpx.HTTPTransport.__init__`: ['verify', 'cert', 'http1', 'http2', 'limits', 'trust_env', 'proxy', 'uds', 'local_address', 'retries', 'socket_options'] -> ['verify', 'cert', 'trust_env', 'http1', 'http2', 'limits', 'proxy', 'uds', 'local_address', 'retries', 'socket_options'].",
+        "affected_symbols": [
+          "httpx.HTTPTransport.__init__"
+        ],
+        "evidence": [
+          "https://github.com/encode/httpx/blob/0.27.0/httpx/_transports/default.py",
+          "https://github.com/encode/httpx/blob/0.28.0/httpx/_transports/default.py",
+          "https://github.com/encode/httpx/compare/0.27.0...0.28.0"
+        ],
+        "evidence_ids": [
+          "ev_e9346c237d7f1520"
+        ],
+        "supporting_evidence": [],
+        "supporting_evidence_ids": [],
+        "confidence": "high",
+        "deterministic": true,
+        "change_kind": "param_reordered",
+        "parameter_name": null,
+        "recorded_symbols": [],
+        "unsupported": false,
+        "verification": null,
+        "verification_note": null,
+        "grounding": null,
+        "grounding_note": null,
+        "consistency_error": null,
+        "merged_from": []
+      },
+      {
+        "id": "SIG-API-003",
+        "category": "signature_changed",
+        "severity": "high",
+        "description": "Reordered positional parameters of `httpx.create_ssl_context`: ['cert', 'verify', 'trust_env'] -> ['verify', 'cert', 'trust_env'].",
+        "affected_symbols": [
+          "httpx.create_ssl_context"
+        ],
+        "evidence": [
+          "https://github.com/encode/httpx/blob/0.27.0/httpx/_config.py",
+          "https://github.com/encode/httpx/blob/0.28.0/httpx/_config.py",
+          "https://github.com/encode/httpx/compare/0.27.0...0.28.0"
+        ],
+        "evidence_ids": [
+          "ev_ccaf990d4cc90020"
+        ],
+        "supporting_evidence": [],
+        "supporting_evidence_ids": [],
+        "confidence": "high",
+        "deterministic": true,
+        "change_kind": "param_reordered",
+        "parameter_name": null,
+        "recorded_symbols": [],
+        "unsupported": false,
+        "verification": null,
+        "verification_note": null,
+        "grounding": null,
+        "grounding_note": null,
+        "consistency_error": null,
+        "merged_from": []
+      },
+      {
+        "id": "SIG-API-004",
+        "category": "signature_changed",
+        "severity": "high",
+        "description": "Removed parameter `app` from 2 public symbols: `httpx.AsyncClient.__init__`, `httpx.Client.__init__`.",
+        "affected_symbols": [
+          "httpx.AsyncClient.__init__",
+          "httpx.Client.__init__"
+        ],
+        "evidence": [
+          "https://github.com/encode/httpx/blob/0.28.0/httpx/_client.py#L1355",
+          "https://github.com/encode/httpx/blob/0.28.0/httpx/_client.py#L641"
+        ],
+        "evidence_ids": [
+          "ev_044d453c782d8c98"
+        ],
+        "supporting_evidence": [],
+        "supporting_evidence_ids": [],
+        "confidence": "high",
+        "deterministic": true,
+        "change_kind": "param_removed",
+        "parameter_name": "app",
+        "recorded_symbols": [
+          "httpx.AsyncClient.__init__",
+          "httpx.Client.__init__"
+        ],
+        "unsupported": false,
+        "verification": null,
+        "verification_note": null,
+        "grounding": null,
+        "grounding_note": null,
+        "consistency_error": null,
+        "merged_from": []
+      },
+      {
+        "id": "SIG-API-005",
+        "category": "signature_changed",
+        "severity": "high",
+        "description": "Removed parameter `cert` from 9 public symbols: `httpx.delete`, `httpx.get`, `httpx.head`, `httpx.options`, `httpx.patch`, `httpx.post`, `httpx.put`, `httpx.request`, `httpx.stream`.",
+        "affected_symbols": [
+          "httpx.delete",
+          "httpx.get",
+          "httpx.head",
+          "httpx.options",
+          "httpx.patch",
+          "httpx.post",
+          "httpx.put",
+          "httpx.request",
+          "httpx.stream"
+        ],
+        "evidence": [
+          "https://github.com/encode/httpx/blob/0.28.0/httpx/_api.py#L405",
+          "https://github.com/encode/httpx/blob/0.28.0/httpx/_api.py#L174",
+          "https://github.com/encode/httpx/blob/0.28.0/httpx/_api.py#L246",
+          "https://github.com/encode/httpx/blob/0.28.0/httpx/_api.py#L210",
+          "https://github.com/encode/httpx/blob/0.28.0/httpx/_api.py#L364",
+          "https://github.com/encode/httpx/blob/0.28.0/httpx/_api.py#L282",
+          "https://github.com/encode/httpx/blob/0.28.0/httpx/_api.py#L323",
+          "https://github.com/encode/httpx/blob/0.28.0/httpx/_api.py#L39",
+          "https://github.com/encode/httpx/blob/0.28.0/httpx/_api.py#L124"
+        ],
+        "evidence_ids": [
+          "ev_68fb11569e8c86f5"
+        ],
+        "supporting_evidence": [],
+        "supporting_evidence_ids": [],
+        "confidence": "high",
+        "deterministic": true,
+        "change_kind": "param_removed",
+        "parameter_name": "cert",
+        "recorded_symbols": [
+          "httpx.delete",
+          "httpx.get",
+          "httpx.head",
+          "httpx.options",
+          "httpx.patch",
+          "httpx.post",
+          "httpx.put",
+          "httpx.request",
+          "httpx.stream"
+        ],
+        "unsupported": false,
+        "verification": null,
+        "verification_note": null,
+        "grounding": null,
+        "grounding_note": null,
+        "consistency_error": null,
+        "merged_from": []
+      },
+      {
+        "id": "SIG-API-006",
+        "category": "signature_changed",
+        "severity": "high",
+        "description": "Removed parameter `http2` from `httpx.create_ssl_context`.",
+        "affected_symbols": [
+          "httpx.create_ssl_context"
+        ],
+        "evidence": [
+          "https://github.com/encode/httpx/blob/0.27.0/httpx/_config.py",
+          "https://github.com/encode/httpx/blob/0.28.0/httpx/_config.py",
+          "https://github.com/encode/httpx/compare/0.27.0...0.28.0"
+        ],
+        "evidence_ids": [
+          "ev_120328a00da7766d"
+        ],
+        "supporting_evidence": [],
+        "supporting_evidence_ids": [],
+        "confidence": "high",
+        "deterministic": true,
+        "change_kind": "param_removed",
+        "parameter_name": "http2",
+        "recorded_symbols": [],
+        "unsupported": false,
+        "verification": null,
+        "verification_note": null,
+        "grounding": null,
+        "grounding_note": null,
+        "consistency_error": null,
+        "merged_from": []
+      },
+      {
+        "id": "SIG-API-007",
+        "category": "signature_changed",
+        "severity": "high",
+        "description": "Removed parameter `proxies` from 11 public symbols: `httpx.AsyncClient.__init__`, `httpx.Client.__init__`, `httpx.delete`, `httpx.get`, `httpx.head`, `httpx.options`, `httpx.patch`, `httpx.post`, `httpx.put`, `httpx.request`, `httpx.stream`.",
+        "affected_symbols": [
+          "httpx.AsyncClient.__init__",
+          "httpx.Client.__init__",
+          "httpx.delete",
+          "httpx.get",
+          "httpx.head",
+          "httpx.options",
+          "httpx.patch",
+          "httpx.post",
+          "httpx.put",
+          "httpx.request",
+          "httpx.stream"
+        ],
+        "evidence": [
+          "https://github.com/encode/httpx/blob/0.28.0/httpx/_client.py#L1355",
+          "https://github.com/encode/httpx/blob/0.28.0/httpx/_client.py#L641",
+          "https://github.com/encode/httpx/blob/0.28.0/httpx/_api.py#L405",
+          "https://github.com/encode/httpx/blob/0.28.0/httpx/_api.py#L174",
+          "https://github.com/encode/httpx/blob/0.28.0/httpx/_api.py#L246",
+          "https://github.com/encode/httpx/blob/0.28.0/httpx/_api.py#L210",
+          "https://github.com/encode/httpx/blob/0.28.0/httpx/_api.py#L364",
+          "https://github.com/encode/httpx/blob/0.28.0/httpx/_api.py#L282",
+          "https://github.com/encode/httpx/blob/0.28.0/httpx/_api.py#L323",
+          "https://github.com/encode/httpx/blob/0.28.0/httpx/_api.py#L39",
+          "https://github.com/encode/httpx/blob/0.28.0/httpx/_api.py#L124"
+        ],
+        "evidence_ids": [
+          "ev_36b740ccf5b32050"
+        ],
+        "supporting_evidence": [],
+        "supporting_evidence_ids": [],
+        "confidence": "high",
+        "deterministic": true,
+        "change_kind": "param_removed",
+        "parameter_name": "proxies",
+        "recorded_symbols": [
+          "httpx.AsyncClient.__init__",
+          "httpx.Client.__init__",
+          "httpx.delete",
+          "httpx.get",
+          "httpx.head",
+          "httpx.options",
+          "httpx.patch",
+          "httpx.post",
+          "httpx.put",
+          "httpx.request",
+          "httpx.stream"
+        ],
+        "unsupported": false,
+        "verification": null,
+        "verification_note": null,
+        "grounding": null,
+        "grounding_note": null,
+        "consistency_error": null,
+        "merged_from": []
+      }
+    ],
+    "large_file_changes": [],
+    "regressions": [],
+    "recommended_steps": [],
+    "step_grounding": [],
+    "coverage": {
+      "sources_found": [
+        "mapped_tags",
+        "releases",
+        "changelog",
+        "compare",
+        "prs",
+        "issues"
+      ],
+      "sources_missing": [],
+      "is_low_coverage": false,
+      "low_coverage_reason": null,
+      "truncated": false,
+      "truncation_notes": []
+    },
+    "not_found": [
+      "Precomputed gallery entry (deterministic signals only; supply BYOK key for full LLM analysis)."
+    ],
+    "impact": null,
+    "run_trace": null
+  }
+}

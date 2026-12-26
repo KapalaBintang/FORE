@@ -1,0 +1,76 @@
+{
+  "slug": "requests-2.31.0-2.32.0",
+  "generated_at": "2026-12-26",
+  "report": {
+    "package": "requests",
+    "from_version": "2.31.0",
+    "to_version": "2.32.0",
+    "mode": "signals-only",
+    "verdict": "high",
+    "summary": "Precomputed deterministic metadata and AST API diff for requests 2.31.0 -> 2.32.0: 1 finding(s) detected from frozen snapshot.",
+    "verification": "skipped",
+    "verification_reason": null,
+    "signals_status": "ok",
+    "signals_unavailable_reason": null,
+    "finding_counts": {
+      "deterministic": 1,
+      "llm": 0,
+      "total": 1
+    },
+    "findings": [
+      {
+        "id": "SIG-PY-001",
+        "category": "python_support_dropped",
+        "severity": "high",
+        "description": "Dropped Python support for 3.7 (requires_python changed from '>=3.7' to '>=3.8').",
+        "affected_symbols": [
+          "python:3.7"
+        ],
+        "evidence": [
+          "https://pypi.org/pypi/requests/2.32.0/json"
+        ],
+        "evidence_ids": [
+          "ev_4b90cc74ba1681c5"
+        ],
+        "supporting_evidence": [],
+        "supporting_evidence_ids": [],
+        "confidence": "high",
+        "deterministic": true,
+        "change_kind": "python_dropped",
+        "parameter_name": null,
+        "recorded_symbols": [],
+        "unsupported": false,
+        "verification": null,
+        "verification_note": null,
+        "grounding": null,
+        "grounding_note": null,
+        "consistency_error": null,
+        "merged_from": []
+      }
+    ],
+    "large_file_changes": [],
+    "regressions": [],
+    "recommended_steps": [],
+    "step_grounding": [],
+    "coverage": {
+      "sources_found": [
+        "mapped_tags",
+        "releases",
+        "changelog",
+        "compare",
+        "prs",
+        "issues"
+      ],
+      "sources_missing": [],
+      "is_low_coverage": false,
+      "low_coverage_reason": null,
+      "truncated": false,
+      "truncation_notes": []
+    },
+    "not_found": [
+      "Precomputed gallery entry (deterministic signals only; supply BYOK key for full LLM analysis)."
+    ],
+    "impact": null,
+    "run_trace": null
+  }
+}

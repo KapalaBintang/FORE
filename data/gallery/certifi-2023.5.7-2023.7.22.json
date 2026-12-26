@@ -1,0 +1,47 @@
+{
+  "slug": "certifi-2023.5.7-2023.7.22",
+  "generated_at": "2026-12-26",
+  "report": {
+    "package": "certifi",
+    "from_version": "2023.5.7",
+    "to_version": "2023.7.22",
+    "mode": "signals-only",
+    "verdict": "unknown",
+    "summary": "Precomputed deterministic metadata and AST API diff for certifi 2023.5.7 -> 2023.7.22: 0 finding(s) detected from frozen snapshot.",
+    "verification": "skipped",
+    "verification_reason": null,
+    "signals_status": "ok",
+    "signals_unavailable_reason": null,
+    "finding_counts": {
+      "deterministic": 0,
+      "llm": 0,
+      "total": 0
+    },
+    "findings": [],
+    "large_file_changes": [],
+    "regressions": [],
+    "recommended_steps": [],
+    "step_grounding": [],
+    "coverage": {
+      "sources_found": [
+        "mapped_tags",
+        "compare",
+        "prs",
+        "issues"
+      ],
+      "sources_missing": [
+        "releases",
+        "changelog"
+      ],
+      "is_low_coverage": true,
+      "low_coverage_reason": "missing core sources: releases, changelog",
+      "truncated": false,
+      "truncation_notes": []
+    },
+    "not_found": [
+      "Precomputed gallery entry (deterministic signals only; supply BYOK key for full LLM analysis)."
+    ],
+    "impact": null,
+    "run_trace": null
+  }
+}

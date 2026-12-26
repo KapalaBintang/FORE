@@ -1,0 +1,330 @@
+{
+  "slug": "flask-2.3.3-3.0.0",
+  "generated_at": "2026-12-26",
+  "report": {
+    "package": "flask",
+    "from_version": "2.3.3",
+    "to_version": "3.0.0",
+    "mode": "signals-only",
+    "verdict": "high",
+    "summary": "Precomputed deterministic metadata and AST API diff for flask 2.3.3 -> 3.0.0: 9 finding(s) detected from frozen snapshot.",
+    "verification": "skipped",
+    "verification_reason": null,
+    "signals_status": "ok",
+    "signals_unavailable_reason": null,
+    "finding_counts": {
+      "deterministic": 9,
+      "llm": 0,
+      "total": 9
+    },
+    "findings": [
+      {
+        "id": "SIG-DEP-001",
+        "category": "dependency_changed",
+        "severity": "medium",
+        "description": "Dependency `werkzeug` version bound tightened: `>=2.3.7` -> `>=3.0.0`.",
+        "affected_symbols": [
+          "werkzeug"
+        ],
+        "evidence": [
+          "https://pypi.org/pypi/flask/3.0.0/json"
+        ],
+        "evidence_ids": [
+          "ev_12690d11ff6ecc8f"
+        ],
+        "supporting_evidence": [],
+        "supporting_evidence_ids": [],
+        "confidence": "high",
+        "deterministic": true,
+        "change_kind": "dep_tightened",
+        "parameter_name": null,
+        "recorded_symbols": [],
+        "unsupported": false,
+        "verification": null,
+        "verification_note": null,
+        "grounding": null,
+        "grounding_note": null,
+        "consistency_error": null,
+        "merged_from": []
+      },
+      {
+        "id": "SIG-API-001",
+        "category": "other",
+        "severity": "medium",
+        "description": "Import path changed: `flask.debughelpers.Flask` is no longer re-exported from `flask.debughelpers`; still public at `flask.app.Flask`.",
+        "affected_symbols": [
+          "flask.debughelpers.Flask"
+        ],
+        "evidence": [
+          "https://github.com/pallets/flask/blob/2.3.3/src/flask/debughelpers.py",
+          "https://github.com/pallets/flask/blob/3.0.0/src/flask/debughelpers.py",
+          "https://github.com/pallets/flask/blob/3.0.0/src/flask/app.py",
+          "https://github.com/pallets/flask/compare/2.3.3...3.0.0"
+        ],
+        "evidence_ids": [
+          "ev_489dfaa634b5b35f"
+        ],
+        "supporting_evidence": [],
+        "supporting_evidence_ids": [],
+        "confidence": "high",
+        "deterministic": true,
+        "change_kind": "import_path_changed",
+        "parameter_name": null,
+        "recorded_symbols": [],
+        "unsupported": false,
+        "verification": null,
+        "verification_note": null,
+        "grounding": null,
+        "grounding_note": null,
+        "consistency_error": null,
+        "merged_from": []
+      },
+      {
+        "id": "SIG-API-002",
+        "category": "api_removed",
+        "severity": "high",
+        "description": "Removed public method `flask.Flask.got_first_request` (also exported as `flask.app.Flask.got_first_request`).",
+        "affected_symbols": [
+          "flask.Flask.got_first_request",
+          "flask.app.Flask.got_first_request"
+        ],
+        "evidence": [
+          "https://github.com/pallets/flask/blob/2.3.3/src/flask/app.py",
+          "https://github.com/pallets/flask/blob/3.0.0/src/flask/app.py",
+          "https://github.com/pallets/flask/compare/2.3.3...3.0.0"
+        ],
+        "evidence_ids": [
+          "ev_5cc7f15dc438ff9b"
+        ],
+        "supporting_evidence": [],
+        "supporting_evidence_ids": [],
+        "confidence": "high",
+        "deterministic": true,
+        "change_kind": "method_removed",
+        "parameter_name": null,
+        "recorded_symbols": [],
+        "unsupported": false,
+        "verification": null,
+        "verification_note": null,
+        "grounding": null,
+        "grounding_note": null,
+        "consistency_error": null,
+        "merged_from": []
+      },
+      {
+        "id": "SIG-API-003",
+        "category": "other",
+        "severity": "medium",
+        "description": "Import path changed: `flask.app.DefaultJSONProvider` is no longer re-exported from `flask.app`; still public at `flask.json.provider.DefaultJSONProvider`.",
+        "affected_symbols": [
+          "flask.app.DefaultJSONProvider"
+        ],
+        "evidence": [
+          "https://github.com/pallets/flask/blob/2.3.3/src/flask/app.py",
+          "https://github.com/pallets/flask/blob/3.0.0/src/flask/app.py",
+          "https://github.com/pallets/flask/blob/3.0.0/src/flask/json/provider.py",
+          "https://github.com/pallets/flask/compare/2.3.3...3.0.0"
+        ],
+        "evidence_ids": [
+          "ev_872fc17237ae8702"
+        ],
+        "supporting_evidence": [],
+        "supporting_evidence_ids": [],
+        "confidence": "high",
+        "deterministic": true,
+        "change_kind": "import_path_changed",
+        "parameter_name": null,
+        "recorded_symbols": [],
+        "unsupported": false,
+        "verification": null,
+        "verification_note": null,
+        "grounding": null,
+        "grounding_note": null,
+        "consistency_error": null,
+        "merged_from": []
+      },
+      {
+        "id": "SIG-API-004",
+        "category": "other",
+        "severity": "medium",
+        "description": "Import path changed: `flask.app.DispatchingJinjaLoader` is no longer re-exported from `flask.app`; still public at `flask.templating.DispatchingJinjaLoader`.",
+        "affected_symbols": [
+          "flask.app.DispatchingJinjaLoader"
+        ],
+        "evidence": [
+          "https://github.com/pallets/flask/blob/2.3.3/src/flask/app.py",
+          "https://github.com/pallets/flask/blob/3.0.0/src/flask/app.py",
+          "https://github.com/pallets/flask/blob/3.0.0/src/flask/templating.py",
+          "https://github.com/pallets/flask/compare/2.3.3...3.0.0"
+        ],
+        "evidence_ids": [
+          "ev_56db01a220758b39"
+        ],
+        "supporting_evidence": [],
+        "supporting_evidence_ids": [],
+        "confidence": "high",
+        "deterministic": true,
+        "change_kind": "import_path_changed",
+        "parameter_name": null,
+        "recorded_symbols": [],
+        "unsupported": false,
+        "verification": null,
+        "verification_note": null,
+        "grounding": null,
+        "grounding_note": null,
+        "consistency_error": null,
+        "merged_from": []
+      },
+      {
+        "id": "SIG-API-005",
+        "category": "other",
+        "severity": "medium",
+        "description": "Import path changed: `flask.app.JSONProvider` is no longer re-exported from `flask.app`; still public at `flask.json.provider.JSONProvider`.",
+        "affected_symbols": [
+          "flask.app.JSONProvider"
+        ],
+        "evidence": [
+          "https://github.com/pallets/flask/blob/2.3.3/src/flask/app.py",
+          "https://github.com/pallets/flask/blob/3.0.0/src/flask/app.py",
+          "https://github.com/pallets/flask/blob/3.0.0/src/flask/json/provider.py",
+          "https://github.com/pallets/flask/compare/2.3.3...3.0.0"
+        ],
+        "evidence_ids": [
+          "ev_134f89fa019f604c"
+        ],
+        "supporting_evidence": [],
+        "supporting_evidence_ids": [],
+        "confidence": "high",
+        "deterministic": true,
+        "change_kind": "import_path_changed",
+        "parameter_name": null,
+        "recorded_symbols": [],
+        "unsupported": false,
+        "verification": null,
+        "verification_note": null,
+        "grounding": null,
+        "grounding_note": null,
+        "consistency_error": null,
+        "merged_from": []
+      },
+      {
+        "id": "SIG-API-006",
+        "category": "other",
+        "severity": "medium",
+        "description": "Import path changed: `flask.app.create_logger` is no longer re-exported from `flask.app`; still public at `flask.logging.create_logger`.",
+        "affected_symbols": [
+          "flask.app.create_logger"
+        ],
+        "evidence": [
+          "https://github.com/pallets/flask/blob/2.3.3/src/flask/app.py",
+          "https://github.com/pallets/flask/blob/3.0.0/src/flask/app.py",
+          "https://github.com/pallets/flask/blob/3.0.0/src/flask/logging.py",
+          "https://github.com/pallets/flask/compare/2.3.3...3.0.0"
+        ],
+        "evidence_ids": [
+          "ev_e1f8d2d993722018"
+        ],
+        "supporting_evidence": [],
+        "supporting_evidence_ids": [],
+        "confidence": "high",
+        "deterministic": true,
+        "change_kind": "import_path_changed",
+        "parameter_name": null,
+        "recorded_symbols": [],
+        "unsupported": false,
+        "verification": null,
+        "verification_note": null,
+        "grounding": null,
+        "grounding_note": null,
+        "consistency_error": null,
+        "merged_from": []
+      },
+      {
+        "id": "SIG-API-007",
+        "category": "api_removed",
+        "severity": "high",
+        "description": "Removed public function `flask.helpers.is_ip`.",
+        "affected_symbols": [
+          "flask.helpers.is_ip"
+        ],
+        "evidence": [
+          "https://github.com/pallets/flask/blob/2.3.3/src/flask/helpers.py",
+          "https://github.com/pallets/flask/blob/3.0.0/src/flask/helpers.py",
+          "https://github.com/pallets/flask/compare/2.3.3...3.0.0"
+        ],
+        "evidence_ids": [
+          "ev_d0f32883d7350a06"
+        ],
+        "supporting_evidence": [],
+        "supporting_evidence_ids": [],
+        "confidence": "high",
+        "deterministic": true,
+        "change_kind": "func_removed",
+        "parameter_name": null,
+        "recorded_symbols": [],
+        "unsupported": false,
+        "verification": null,
+        "verification_note": null,
+        "grounding": null,
+        "grounding_note": null,
+        "consistency_error": null,
+        "merged_from": []
+      },
+      {
+        "id": "SIG-API-008",
+        "category": "api_removed",
+        "severity": "high",
+        "description": "Removed public class `flask.helpers.locked_cached_property`.",
+        "affected_symbols": [
+          "flask.helpers.locked_cached_property"
+        ],
+        "evidence": [
+          "https://github.com/pallets/flask/blob/2.3.3/src/flask/helpers.py",
+          "https://github.com/pallets/flask/blob/3.0.0/src/flask/helpers.py",
+          "https://github.com/pallets/flask/compare/2.3.3...3.0.0"
+        ],
+        "evidence_ids": [
+          "ev_e063f33b6741b2a9"
+        ],
+        "supporting_evidence": [],
+        "supporting_evidence_ids": [],
+        "confidence": "high",
+        "deterministic": true,
+        "change_kind": "class_removed",
+        "parameter_name": null,
+        "recorded_symbols": [],
+        "unsupported": false,
+        "verification": null,
+        "verification_note": null,
+        "grounding": null,
+        "grounding_note": null,
+        "consistency_error": null,
+        "merged_from": []
+      }
+    ],
+    "large_file_changes": [],
+    "regressions": [],
+    "recommended_steps": [],
+    "step_grounding": [],
+    "coverage": {
+      "sources_found": [
+        "mapped_tags",
+        "releases",
+        "changelog",
+        "compare",
+        "prs",
+        "issues"
+      ],
+      "sources_missing": [],
+      "is_low_coverage": false,
+      "low_coverage_reason": null,
+      "truncated": false,
+      "truncation_notes": []
+    },
+    "not_found": [
+      "Precomputed gallery entry (deterministic signals only; supply BYOK key for full LLM analysis)."
+    ],
+    "impact": null,
+    "run_trace": null
+  }
+}

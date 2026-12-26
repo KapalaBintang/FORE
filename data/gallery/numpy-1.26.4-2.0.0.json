@@ -1,0 +1,46 @@
+{
+  "slug": "numpy-1.26.4-2.0.0",
+  "generated_at": "2026-12-26",
+  "report": {
+    "package": "numpy",
+    "from_version": "1.26.4",
+    "to_version": "2.0.0",
+    "mode": "signals-only",
+    "verdict": "unknown",
+    "summary": "Precomputed PyPI metadata diff for numpy 1.26.4 -> 2.0.0: 0 deterministic Python/dependency finding(s). Supply a BYOK API key for full GitHub changelog, PR, issue, and AST analysis.",
+    "verification": "skipped",
+    "verification_reason": null,
+    "signals_status": "ok",
+    "signals_unavailable_reason": null,
+    "finding_counts": {
+      "deterministic": 0,
+      "llm": 0,
+      "total": 0
+    },
+    "findings": [],
+    "large_file_changes": [],
+    "regressions": [],
+    "recommended_steps": [],
+    "step_grounding": [],
+    "coverage": {
+      "sources_found": [],
+      "sources_missing": [
+        "mapped_tags",
+        "releases",
+        "changelog",
+        "compare",
+        "prs",
+        "issues"
+      ],
+      "is_low_coverage": true,
+      "low_coverage_reason": "version tags could not be mapped; missing core sources: mapped_tags, releases, changelog, compare",
+      "truncated": false,
+      "truncation_notes": []
+    },
+    "not_found": [
+      "GitHub releases, changelog, compare, PRs, and issues require a live/BYOK run."
+    ],
+    "impact": null,
+    "run_trace": null
+  }
+}

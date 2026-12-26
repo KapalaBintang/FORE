@@ -1477,3 +1477,20 @@ def mcp(
     except (ValueError, OSError, psycopg.OperationalError) as exc:
         typer.secho(f"Error: {exc}", fg=typer.colors.RED, err=True)
         raise typer.Exit(code=1) from exc
+
+
+@app.command(name="serve")
+def serve_cmd(
+    host: Annotated[
+        str,
+        typer.Option("--host", help="Bind host for the FastAPI public API server."),
+    ] = "127.0.0.1",
+    port: Annotated[
+        int,
+        typer.Option("--port", min=1, max=65535, help="Bind port for the FastAPI server."),
+    ] = 8000,
+) -> None:
+    """Start the read-only public FastAPI server (BYOK, SSE streaming, gallery)."""
+    import uvicorn
+
+    uvicorn.run("app.api.main:app", host=host, port=port, log_level="info")

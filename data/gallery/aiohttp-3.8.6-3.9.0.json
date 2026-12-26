@@ -1,0 +1,221 @@
+{
+  "slug": "aiohttp-3.8.6-3.9.0",
+  "generated_at": "2026-12-26",
+  "report": {
+    "package": "aiohttp",
+    "from_version": "3.8.6",
+    "to_version": "3.9.0",
+    "mode": "signals-only",
+    "verdict": "high",
+    "summary": "Precomputed PyPI metadata diff for aiohttp 3.8.6 -> 3.9.0: 6 deterministic Python/dependency finding(s). Supply a BYOK API key for full GitHub changelog, PR, issue, and AST analysis.",
+    "verification": "skipped",
+    "verification_reason": null,
+    "signals_status": "ok",
+    "signals_unavailable_reason": null,
+    "finding_counts": {
+      "deterministic": 6,
+      "llm": 0,
+      "total": 6
+    },
+    "findings": [
+      {
+        "id": "SIG-PY-001",
+        "category": "python_support_dropped",
+        "severity": "high",
+        "description": "Dropped Python support for 3.7 (requires_python changed from '>=3.6' to '>=3.8').",
+        "affected_symbols": [
+          "python:3.7"
+        ],
+        "evidence": [
+          "https://pypi.org/pypi/aiohttp/3.9.0/json"
+        ],
+        "evidence_ids": [
+          "ev_1fbf52e541008e85"
+        ],
+        "supporting_evidence": [],
+        "supporting_evidence_ids": [],
+        "confidence": "high",
+        "deterministic": true,
+        "change_kind": "python_dropped",
+        "parameter_name": null,
+        "recorded_symbols": [],
+        "unsupported": false,
+        "verification": null,
+        "verification_note": null,
+        "grounding": null,
+        "grounding_note": null,
+        "consistency_error": null,
+        "merged_from": []
+      },
+      {
+        "id": "SIG-DEP-001",
+        "category": "dependency_changed",
+        "severity": "medium",
+        "description": "Dependency `async-timeout` version bound tightened: `<5.0,>=4.0.0a3` -> `<5.0,>=4.0`.",
+        "affected_symbols": [
+          "async-timeout"
+        ],
+        "evidence": [
+          "https://pypi.org/pypi/aiohttp/3.9.0/json"
+        ],
+        "evidence_ids": [
+          "ev_d3a21a0cb083d581"
+        ],
+        "supporting_evidence": [],
+        "supporting_evidence_ids": [],
+        "confidence": "high",
+        "deterministic": true,
+        "change_kind": "dep_tightened",
+        "parameter_name": null,
+        "recorded_symbols": [],
+        "unsupported": false,
+        "verification": null,
+        "verification_note": null,
+        "grounding": null,
+        "grounding_note": null,
+        "consistency_error": null,
+        "merged_from": []
+      },
+      {
+        "id": "SIG-DEP-002",
+        "category": "dependency_changed",
+        "severity": "medium",
+        "description": "Removed base dependency `asynctest` (previously `asynctest==0.13.0`).",
+        "affected_symbols": [
+          "asynctest"
+        ],
+        "evidence": [
+          "https://pypi.org/pypi/aiohttp/3.9.0/json"
+        ],
+        "evidence_ids": [
+          "ev_3e50914173511972"
+        ],
+        "supporting_evidence": [],
+        "supporting_evidence_ids": [],
+        "confidence": "high",
+        "deterministic": true,
+        "change_kind": "dep_removed",
+        "parameter_name": null,
+        "recorded_symbols": [],
+        "unsupported": false,
+        "verification": null,
+        "verification_note": null,
+        "grounding": null,
+        "grounding_note": null,
+        "consistency_error": null,
+        "merged_from": []
+      },
+      {
+        "id": "SIG-DEP-003",
+        "category": "dependency_changed",
+        "severity": "medium",
+        "description": "Removed base dependency `charset-normalizer` (previously `charset-normalizer<4.0,>=2.0`).",
+        "affected_symbols": [
+          "charset-normalizer"
+        ],
+        "evidence": [
+          "https://pypi.org/pypi/aiohttp/3.9.0/json"
+        ],
+        "evidence_ids": [
+          "ev_db2697746a3ff74d"
+        ],
+        "supporting_evidence": [],
+        "supporting_evidence_ids": [],
+        "confidence": "high",
+        "deterministic": true,
+        "change_kind": "dep_removed",
+        "parameter_name": null,
+        "recorded_symbols": [],
+        "unsupported": false,
+        "verification": null,
+        "verification_note": null,
+        "grounding": null,
+        "grounding_note": null,
+        "consistency_error": null,
+        "merged_from": []
+      },
+      {
+        "id": "SIG-DEP-004",
+        "category": "dependency_changed",
+        "severity": "medium",
+        "description": "Removed base dependency `idna-ssl` (previously `idna-ssl>=1.0`).",
+        "affected_symbols": [
+          "idna-ssl"
+        ],
+        "evidence": [
+          "https://pypi.org/pypi/aiohttp/3.9.0/json"
+        ],
+        "evidence_ids": [
+          "ev_ea9b10b9adce5315"
+        ],
+        "supporting_evidence": [],
+        "supporting_evidence_ids": [],
+        "confidence": "high",
+        "deterministic": true,
+        "change_kind": "dep_removed",
+        "parameter_name": null,
+        "recorded_symbols": [],
+        "unsupported": false,
+        "verification": null,
+        "verification_note": null,
+        "grounding": null,
+        "grounding_note": null,
+        "consistency_error": null,
+        "merged_from": []
+      },
+      {
+        "id": "SIG-DEP-005",
+        "category": "dependency_changed",
+        "severity": "medium",
+        "description": "Removed base dependency `typing-extensions` (previously `typing-extensions>=3.7.4`).",
+        "affected_symbols": [
+          "typing-extensions"
+        ],
+        "evidence": [
+          "https://pypi.org/pypi/aiohttp/3.9.0/json"
+        ],
+        "evidence_ids": [
+          "ev_91500ee527605412"
+        ],
+        "supporting_evidence": [],
+        "supporting_evidence_ids": [],
+        "confidence": "high",
+        "deterministic": true,
+        "change_kind": "dep_removed",
+        "parameter_name": null,
+        "recorded_symbols": [],
+        "unsupported": false,
+        "verification": null,
+        "verification_note": null,
+        "grounding": null,
+        "grounding_note": null,
+        "consistency_error": null,
+        "merged_from": []
+      }
+    ],
+    "large_file_changes": [],
+    "regressions": [],
+    "recommended_steps": [],
+    "step_grounding": [],
+    "coverage": {
+      "sources_found": [],
+      "sources_missing": [
+        "mapped_tags",
+        "releases",
+        "changelog",
+        "compare",
+        "prs",
+        "issues"
+      ],
+      "is_low_coverage": true,
+      "low_coverage_reason": "version tags could not be mapped; missing core sources: mapped_tags, releases, changelog, compare",
+      "truncated": false,
+      "truncation_notes": []
+    },
+    "not_found": [
+      "GitHub releases, changelog, compare, PRs, and issues require a live/BYOK run."
+    ],
+    "impact": null,
+    "run_trace": null
+  }
+}
