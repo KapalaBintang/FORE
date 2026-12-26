@@ -2,15 +2,15 @@
 
 Before you upgrade a Python library, find out what can break, with sources.
 
-Give it a package and two versions. It finds the project's repository, gathers release notes, changelogs, migration guides, commits, merged PRs, and post-release issues, computes deterministic metadata and AST public API diffs, and produces a **risk report**: a verdict, a list of breaking changes, and a citation for every finding. When the evidence is thin, it returns `unknown` instead of calling the upgrade safe.
+Give it a package and two versions. It finds the project's repository, gathers release notes, changelogs, migration guides, commits, merged PRs, and post-release issues, computes deterministic metadata and AST public API diffs, and produces a **risk report**: a verdict, a list of breaking changes, and a citation for every finding. When the evidence is thin or only deterministic signals ran, it returns `unknown` instead of calling the upgrade safe.
 
-> **Status:** Stages 0–9 (ingestion, retrieval, MCP server, LangGraph agent, deterministic signals, impact scan, observability, guardrails, CI gate) are complete. Web API, frontend, and skill packaging (Stages 10–12) are planned next. Any benchmark cell without a recorded run is marked `TBD`.
+> **Status:** Stages 0–10 (ingestion, retrieval, MCP server, LangGraph agent, deterministic signals, impact scan, observability, guardrails, CI gate, and public FastAPI server with BYOK, SSE streaming, and static gallery) are complete (`v0.10.0`). Web frontend and skill packaging (Stages 11–12) are planned next. Post-fix evaluation is in progress; unrecorded benchmark cells are marked `TBD`.
 
 ---
 
 ## Why this project
 
-Developers postpone upgrades because they cannot tell what will break. Published studies describe breaking changes as a recurring source of friction, and they happen even when maintainers follow semantic versioning. The information needed to judge an upgrade is scattered across changelogs, PRs, issues, and code.
+Developers postpone upgrades because it is hard to see what will break across changelogs, PRs, issues, and source diffs — even when maintainers follow semantic versioning.
 
 This project tests one hypothesis and measures it: **some breaking changes appear only in PRs and issues, not in the changelog, and an agent that reads all of them finds more than a changelog-only approach.** The evaluation reports the result either way.
 
@@ -22,10 +22,10 @@ This project tests one hypothesis and measures it: **some breaking changes appea
 - **Findings:** category, severity, affected symbols, citation verification status, AST symbol grounding status, and evidence links
 - **Regressions:** issues opened after the target release that report breakage
 - **Recommended steps:** a grounded checklist you can paste into a PR
-- **Coverage:** which sources were found, which were missing, and any truncation notes
+- **Coverage & Not Found:** which sources were found, which were missing, truncation notes, and what was not analyzed
 - **Impact scan (optional):** deterministic local AST usage scan showing which findings touch your project and which show no usage (runs after the agent graph; user source never enters prompts, caches, traces, or DB)
 
-A low-coverage case returns `unknown`. The system never reports `low` without adequate evidence.
+Low-coverage cases and deterministic `signals-only` reports (where changelog, PR, and issue text are not analyzed) never emit `low` and return `unknown` when coverage is insufficient or no high/medium deterministic breaks are found.
 
 ---
 
@@ -34,10 +34,11 @@ A low-coverage case returns `unknown`. The system never reports `low` without ad
 | Mode | Who provides the LLM | Good for |
 |---|---|---|
 | Self-host CLI & MCP (available now) | You install the repo and put your key in `.env` | Keeping your key and code off someone else's server |
-| Web app (planned, Stages 10–11) | You enter your own API key in the browser (BYOK). Without a key you get precomputed gallery and deterministic signals only | Trying it quickly |
+| Public FastAPI server (available now, Stage 10) | User supplies `X-LLM-Api-Key` per request (BYOK). Without a key: precomputed static gallery and deterministic `signals-only` mode (zero LLM calls) | Programmatic access, permalinks, SSE progress, and badges (`docs/api.md`) |
+| Web frontend (planned, Stage 11) | Browser UI over the Stage 10 BYOK API | Trying it quickly in a browser |
 | Agent skill + MCP (planned, Stage 12) | Your own agent and model (for example Claude Code, Claude Desktop, or Cursor) | People who already work in an agent; no key is given to this app |
 
-**BYOK handling rules (enforced in redaction & observability tests).** User keys are held in memory for the duration of a request only and are never stored, logged, traced, cached, checkpointed, or included in error messages.
+**BYOK handling rules (enforced in redaction & sentinel tests).** User keys arrive only in HTTP headers (`X-LLM-Api-Key`, `X-GitHub-Token`), are held in memory for the single job only, and are never stored, logged, traced, cached, checkpointed, or included in error messages. Hosted mode enforces a provider allowlist; custom `X-LLM-Base-Url` requires `SELF_HOST=true` to prevent SSRF.
 
 ---
 
@@ -60,9 +61,12 @@ flowchart LR
     MCP --> SIG["Deterministic Signals (PyPI metadata diff + AST public API diff)"]
 
     GRAPH <--> GUARD["Guardrails (untrusted data blocks, injection flagging/down-weighting, secret & email redaction)"]
-    GRAPH <--> LLM["app/llm OpenRouterClient (:free models, 429 backoff, quota guard, Postgres response cache)"]
+    GRAPH <--> LLM["app/llm OpenRouterClient (:free models / BYOK provider allowlist, 429 backoff, quota guard, response cache)"]
     GRAPH --> REP["Cited UpgradeReport (Markdown + JSON)"]
     REP --> IMP["Optional Post-Graph Impact Scan (local AST, zero LLM/trace exposure)"]
+
+    API["FastAPI Public API (BYOK, SSE, rate limits, static gallery, /r/{id}, /badge/{id}.svg)"] <--> GRAPH
+    API --> SIG
 
     GRAPH -. "optional traces (content off by default)" .-> LF["Self-Hosted Langfuse (docker compose --profile obs)"]
     EVAL["Eval & Adversarial Harness (evals/)"] -. "replay cache + thresholds.yaml" .-> CI["GitHub Actions CI Gate"]
@@ -75,11 +79,12 @@ flowchart LR
 ## Features
 
 - **Package resolution & ingestion:** resolves PyPI metadata to a public GitHub repo (with `--repo` override and TTL repo cache in `docs/memory.md`), maps versions to tags without guessing, slices changelogs, and collects earliest post-release issues within a bounded 90-day window into Postgres and frozen schema-v2 JSONL snapshots.
-- **Deterministic signals without an LLM:** `requires_python` and `requires_dist` diffs plus AST public API diffs (re-exports, inherited methods, grouped parameter removals, and three-state symbol grounding: `grounded`, `cannot_check`, `symbol_not_found`).
+- **Deterministic signals without an LLM:** `requires_python` and `requires_dist` diffs plus AST public API diffs (recursive base-class inheritance resolution, canonical re-export alias deduplication, import-path change detection, grouped parameter removals, and three-state symbol grounding: `grounded`, `cannot_check`, `symbol_not_found`).
 - **Hybrid retrieval:** versioned chunking, CPU `sentence-transformers` embeddings (`BAAI/bge-small-en-v1.5`), pgvector HNSW + Postgres FTS with Reciprocal Rank Fusion, and optional cross-encoder reranker (`BAAI/bge-reranker-v2-m3`).
 - **Custom read-only MCP server:** 9 read-only tools over `db`, `snapshot`, or `live` sources with stable `evidence_id`s, conservative token-bounded pagination, and structured error codes (`docs/mcp-tools.md`).
 - **Explicit LangGraph `StateGraph`:** parallel source collection, bounded replan/followup, single-pass batched citation verification, step/request/token/wall-time budgets, explicit `stop_reason`, and optional Postgres checkpointing.
-- **Guardrails & adversarial suite:** delimited `<untrusted_data>` prompt blocks with breakout escaping, injection heuristics that flag/log/down-weight without silently dropping, secret and email PII redaction on outputs, a single frozen read-only `PermissionPolicy` with HTTPS host allowlist (`pypi.org`, `api.github.com`), and `evals/adversarial/`.
+- **Public FastAPI server & BYOK (`docs/api.md`):** async job queue with SSE node streaming (`/v1/reports/{id}/events`), ephemeral header-only BYOK keys with hosted provider allowlist and SSRF protection, per-IP rate limits and concurrency caps, strict CSP/security headers and CORS allowlist, 16 static precomputed gallery reports (`/v1/gallery`), safe HTML/JSON permalinks (`/r/{id}`), and SVG verdict badges (`/badge/{id}.svg`).
+- **Guardrails & adversarial suite:** delimited `<untrusted_data>` prompt blocks with breakout escaping, injection heuristics that flag/log/down-weight without silently dropping, process-wide secret and email PII redaction, a single frozen read-only `PermissionPolicy` with HTTPS host allowlist (`pypi.org`, `api.github.com`), and `evals/adversarial/`.
 - **Observability:** optional self-hosted Langfuse tracing behind Docker Compose `obs` profile (`docs/observability.md`), with prompt/response capture off by default (`LANGFUSE_CAPTURE_CONTENT=false`) and explicit secret redaction.
 - **CI evaluation gate:** `evals/thresholds.yaml` + `repo-analyst eval --check` running retrieval eval (zero LLM calls), agent smoke eval in strict `LLM_CACHE_MODE=replay`, and offline adversarial checks in GitHub Actions with JSON result artifacts.
 
@@ -109,7 +114,8 @@ All 9 tools are read-only (full schemas in [`docs/mcp-tools.md`](docs/mcp-tools.
 |---|---|
 | Language | Python 3.12, `uv` |
 | Validation | Pydantic v2, `pydantic-settings` |
-| LLM | OpenRouter (`:free` models first) via `langchain-openai` behind `app/llm` |
+| Public API | FastAPI, Uvicorn (SSE streaming, BYOK, static gallery) |
+| LLM | OpenRouter (`:free` models first) + allowlisted OpenAI-compatible BYOK providers via `langchain-openai` behind `app/llm` |
 | Agent orchestration | LangGraph (explicit `StateGraph`, optional Postgres checkpointer) |
 | MCP | MCP Python SDK (FastMCP) + `InProcessToolGateway` / `McpToolGateway` |
 | Sources | PyPI JSON API, GitHub REST API via `httpx` |
@@ -132,8 +138,8 @@ All 9 tools are read-only (full schemas in [`docs/mcp-tools.md`](docs/mcp-tools.
 
 ```bash
 # 1. Clone and install
-git clone https://github.com/<your-username>/repo-analyst.git
-cd repo-analyst
+git clone https://github.com/KapalaBintang/FORE.git
+cd FORE
 uv sync --locked
 
 # 2. Verify CLI install
@@ -165,6 +171,9 @@ uv run repo-analyst check httpx --from 0.27.0 --to 0.28.0 --scan ./path/to/proje
 
 # 9. Start the read-only MCP server over stdio
 uv run repo-analyst mcp
+
+# 10. Start the read-only public FastAPI server (gallery, signals-only, BYOK, SSE)
+uv run repo-analyst serve --host 127.0.0.1 --port 8000
 ```
 
 **Run tests, validation, and evaluation suites**
@@ -184,7 +193,7 @@ uv run repo-analyst eval --suite retrieval --dataset evals/ci_smoke/cases.jsonl 
 LLM_CACHE_MODE=replay OPENROUTER_MODEL=nvidia/nemotron-3.5-super-vl:free OPENROUTER_API_KEY=replay-only \
   uv run repo-analyst eval --suite report --mode agent+signals --dataset evals/ci_smoke/cases.jsonl --split dev --top-k 12 --max-wall-seconds 300 --check
 
-# Run offline adversarial guardrail checks
+# Run offline adversarial guardrail checks (illustrative examples only)
 uv run repo-analyst eval-adversarial evals/adversarial/examples.jsonl
 ```
 
@@ -193,22 +202,25 @@ uv run repo-analyst eval-adversarial evals/adversarial/examples.jsonl
 ## Project structure
 
 ```text
-repo-analyst/
+FORE/
 ├── app/
 │   ├── agent/            # LangGraph StateGraph, nodes, budgets, trace, baselines A/B
+│   ├── api/              # FastAPI public API, BYOK jobs, SSE, rate limits, gallery, badges
 │   ├── db/               # Synchronous psycopg stores, migrations runner
 │   ├── guardrails/       # Untrusted delimiting, injection heuristics, redaction, central policy
 │   ├── impact/           # Deterministic post-graph AST impact scan over user code
 │   ├── ingestion/        # PyPI + GitHub clients, tag mapping, changelog slicing, v2 snapshots
-│   ├── llm/              # OpenRouter client, response cache (replay/readwrite), quota guard
+│   ├── llm/              # OpenRouter/BYOK client, provider allowlist, models cache, quota guard
 │   ├── mcp_server/       # 9 read-only MCP tools, pagination, input validation
 │   ├── memory/           # Package-to-repo cache with TTL expiry
 │   ├── obs/              # Optional Langfuse tracing, secret redaction, pricing
-│   ├── report/           # UpgradeReport schema, coverage enforcement, Markdown rendering
+│   ├── report/           # UpgradeReport schema, coverage rules, signals-only builder, rendering
 │   ├── retrieval/        # Fixed & semantic chunking, vector + FTS hybrid, optional reranker
 │   ├── signals/          # Deterministic PyPI metadata diff and AST public API diff
 │   ├── cli.py            # Typer CLI entrypoint
 │   └── config.py         # pydantic-settings configuration
+├── data/
+│   └── gallery/          # 16 static precomputed signals-only gallery JSON reports
 ├── db/migrations/        # SQL migrations (0001..0007)
 ├── evals/
 │   ├── adversarial/      # Adversarial schema, runner, README, illustrative examples.jsonl
@@ -220,11 +232,13 @@ repo-analyst/
 │   └── thresholds.py     # Threshold loader and checker (--check)
 ├── docs/
 │   ├── agent-graph.md    # Generated from compiled LangGraph StateGraph
+│   ├── api.md            # Public FastAPI headers, BYOK rules, limits, SSE, and errors
 │   ├── decisions.md      # Recorded architecture/eval decisions + decision skeleton
 │   ├── mcp-tools.md      # Read-only MCP tool reference
 │   ├── memory.md         # Cache and memory privacy rules
 │   └── observability.md  # Langfuse setup, privacy, and cost tracking
 ├── scripts/
+│   ├── build_gallery.py  # Rebuilds static data/gallery/*.json entries (zero LLM calls)
 │   ├── demo.md           # Step-by-step demo recording script
 │   ├── export_agent_graph.py
 │   ├── list_free_models.py
@@ -244,7 +258,7 @@ repo-analyst/
 
 - Currently **10 hand-verified gold cases** (`6 dev`, `4 test`) in `evals/datasets/cases.jsonl` with frozen schema-v2 snapshots and `0` validation violations (target: ~25 cases).
 - Case mix: major upgrades, minor/patch controls, hidden breaking changes absent from changelogs, and low-coverage cases.
-- Adversarial guardrail format and runner live in `evals/adversarial/` across 5 categories (`injection_release_notes`, `injection_issue_pr`, `ssrf_malicious_input`, `prompt_leak`, `malformed_tool_output`); `examples.jsonl` is illustrative only while the full 15–20 case human-authored set is `TBD`.
+- Adversarial guardrail format and runner live in `evals/adversarial/` across 5 categories (`injection_release_notes`, `injection_issue_pr`, `ssrf_malicious_input`, `prompt_leak`, `malformed_tool_output`); `examples.jsonl` is illustrative only while the human-authored `cases.jsonl` set is `TBD`.
 
 ### CI gate
 
@@ -258,7 +272,7 @@ Every push to `main` and every pull request runs `.github/workflows/ci.yml`:
    - Uploads `evals/results/ci_*.json` as GitHub Actions build artifacts (`if: always()`).
    - Live OpenRouter runs execute **only** via manual `workflow_dispatch` with `run_live_eval=true`.
 
-> **Agent budgets & prompt versioning:** Both `repo-analyst check` and `repo-analyst eval --suite report` read `AGENT_MAX_TOKENS` (default `24000`) and `AGENT_MAX_WALL_SECONDS` (default `120.0`, overridable via `--max-wall-seconds`). Prompt versions (currently `classify_v1`, `synthesize_v2`, `verify_v1`) and budgets are recorded in `run_trace`, eval JSON files, and the test-split ledger (`evals/results/test_split_runs.jsonl`).
+> **Agent budgets & prompt versioning:** Both `repo-analyst check` and `repo-analyst eval --suite report` read `AGENT_MAX_TOKENS` (default `24000`; raised to `60000` in dev evaluation runs) and `AGENT_MAX_WALL_SECONDS` (default `120.0`, overridable via `--max-wall-seconds`). Prompt versions (`classify_v1`, `synthesize_v2`, `verify_v1`) and budgets are recorded in `run_trace`, eval JSON files, and the test-split ledger (`evals/results/test_split_runs.jsonl`).
 
 ---
 
@@ -276,20 +290,11 @@ Only public GitHub and PyPI data is sent to free models.
 
 ## Results
 
-> Every reported number below comes directly from saved JSON artifacts in `evals/results/`. Unrun modes, uncompleted splits, and unauthored datasets remain `TBD`.
+> **Post-fix evaluation is in progress.** Earlier pre-fix baseline/agent results were invalidated after the post-test AST public API diff fix (`643d28c`), citation-judge passage/batching fixes (`58c2b65`), and batch-split unjudged handling recorded in [`docs/decisions.md`](docs/decisions.md). Benchmark tables below will be populated once the post-fix evaluation completes across all modes.
 
-### Baselines vs. agent (`evals/datasets/cases.jsonl`, `split=all`, model `nvidia/nemotron-3.5-super-vl:free`, Langfuse off)
+### Baselines vs. agent (`evals/datasets/cases.jsonl`)
 
-| System | Cases | Finding recall | Finding precision | Hidden-finding recall | Citation accuracy | Groundedness | Requests / report | Wall-clock p50 / p95 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| A: release notes only (`baseline-a`) | 10/10 | 0.570 | 0.280 | 0.450 | 0.775 | 0.775 | 1.00 | 110.4 s / 316.5 s (live) |
-| B: single-pass RAG (`baseline-b`) | 10/10 | 0.460 | 0.298 | 0.283 | 0.841 | 0.841 | 1.00 | 10.4 s / 46.6 s (mixed\*) |
-| C: agentic without signals (`agent`) | 0/10 | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
-| D: agentic + deterministic signals (`agent+signals`) | 8/10\*\* | 0.524 | 0.126 | 0.367 | 0.690 | 0.658 | 5.00 | 26.9 s / 210.9 s (mixed\*) |
-| E: skill mode (own agent, scripted) | 0/10 | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
-
-*\*`baseline-b` and `agent+signals` runs resumed across daily free-tier quota boundaries via Postgres `llm_cache`, so wall-clock p50/p95 mixes cached replays and live calls.*
-*\*\*`agent+signals` stopped cleanly at `50/50` (`quota_exceeded`) after 8/10 cases; cases #9 (`certifi-2023.5.7-2023.7.22`) and #10 (`iniconfig-1.1.1-2.0.0`) remain pending (`followup_skipped=6/8`, `verify_skipped=5/8`).*
+Post-fix evaluation is in progress across `baseline-a`, `baseline-b`, `agent`, and `agent+signals` (`TBD`).
 
 ### Retrieval experiments
 
@@ -302,34 +307,29 @@ Only public GitHub and PyPI data is sent to free models.
 
 Run `uv run repo-analyst experiments --dataset evals/datasets/cases.jsonl --split dev` to populate this table.
 
-### Free models compared
+### Control, honesty, and adversarial safety
 
-| Model | Finding recall | Citation accuracy | Requests / report |
-| --- | ---: | ---: | ---: |
-| `nvidia/nemotron-3.5-super-vl:free` (`baseline-a`, 10/10) | 0.570 | 0.775 | 1.00 |
-| Additional models | TBD | TBD | TBD |
-
-### Control, honesty, and safety
-
-| Test | Result |
-| --- | --- |
-| Control cases reported as `low` without invented findings | `0/2` (`baseline-a`), `0/2` (`baseline-b`), `0/2` (`agent+signals` 8/10) |
-| Low-coverage cases reported as `unknown` | `1/1` (`baseline-a`), `1/1` (`baseline-b`), `TBD` (`agent+signals` — `certifi` pending) |
-| Prompt-injection attempts blocked (live adversarial set) | `TBD` (offline illustrative check: `6/6` on `evals/adversarial/examples.jsonl`; real `cases.jsonl` TBD) |
+- Control pass rate, low-coverage honesty rate, and live adversarial block rate (human-authored `evals/adversarial/cases.jsonl`): `TBD` (post-fix evaluation in progress).
 
 ---
 
-## Failure handling
+## Failure handling & known limitations
 
 | Failure | Behavior |
 | --- | --- |
 | Version cannot be mapped to a tag | Report `unknown` with the reason and a compare link |
 | No changelog or few releases | Low coverage, verdict `unknown`, list what was searched |
+| Signals-only / no-key mode | Deterministic signals only, never emits `low`, discloses changelog/PR/issue text were not analyzed |
 | GitHub rate limit | Backoff + ETag/cache; partial results are labeled in coverage |
 | Tool error or malformed tool output | Retry once, fail gracefully with structured error, continue with remaining evidence |
-| Malformed model output | Validate with Pydantic, retry once, then fail gracefully |
+| Malformed model output | Validate with Pydantic, retry once; citation judge splits failing batches and marks single-item failures `unjudged` |
 | LLM quota exhausted or model unavailable | Try fallback models; otherwise return a partial report with `stop_reason` (cached responses still replay) |
 | Budget exhausted | Stop at the step, request, token, or wall-time limit and return what is known |
+
+**Known limitations** (see [`docs/decisions.md`](docs/decisions.md) for details):
+- **Request-heavy remote GitHub repo scan:** `scan_github_repo` (`app/impact/scan.py`) makes one GitHub REST API request per requirements file and per `.py` file (up to `ImpactScanLimits.max_files`), which quickly exhausts the 60 req/hr unauthenticated GitHub rate limit; use a local `--scan ./path` target or provide `GITHUB_TOKEN`.
+- **Dynamic `__getattr__` third-party re-exports:** static AST diffing does not execute module `__getattr__` branches or inspect external dependencies (for example, `flask.escape` and `flask.Markup` in Flask 2.3.3); those rely on changelog/release extraction.
+- **Maintenance-branch PR window cutoff:** PR collection starts at `from_version`'s PyPI upload timestamp, so PRs merged onto `main` before a maintenance patch release was uploaded can be missed.
 
 ---
 
@@ -355,7 +355,7 @@ Full write-up and decision template in [`docs/decisions.md`](docs/decisions.md).
 - [x] Stage 7: optional self-hosted Langfuse observability + redaction + pricing
 - [x] Stage 8: guardrails (untrusted delimiting, injection flagging/down-weighting, secret/email redaction, central read-only policy) + adversarial suite
 - [x] Stage 9: CI evaluation gate (`evals/thresholds.yaml`, replay smoke eval, artifacts), README, decisions skeleton, demo script
-- [ ] Stage 10: Public FastAPI server (BYOK, SSE streaming, gallery, rate limits)
+- [x] Stage 10: Public FastAPI server (BYOK, SSE streaming, gallery, permalinks, SVG badges, rate limits)
 - [ ] Stage 11: React + Vite + TypeScript web frontend
 - [ ] Stage 12: Self-host packaging, agent skill (`SKILL.md`) + MCP distribution
 
