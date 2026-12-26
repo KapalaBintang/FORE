@@ -1483,14 +1483,39 @@ def mcp(
 def serve_cmd(
     host: Annotated[
         str,
-        typer.Option("--host", help="Bind host for the FastAPI public API server."),
+        typer.Option("--host", help="Bind host for the FastAPI server."),
     ] = "127.0.0.1",
     port: Annotated[
         int,
         typer.Option("--port", min=1, max=65535, help="Bind port for the FastAPI server."),
     ] = 8000,
+    self_host: Annotated[
+        bool,
+        typer.Option(
+            "--self-host/--no-self-host",
+            help=(
+                "Enable self-host mode (serves built web/dist UI and allows custom LLM base_url "
+                "plus .env keys). Defaults to true for local 'repo-analyst serve'."
+            ),
+        ),
+    ] = True,
+    web_dist: Annotated[
+        Path | None,
+        typer.Option(
+            "--web-dist",
+            help="Path to the built frontend directory (defaults to API_WEB_DIST_DIR / web/dist).",
+        ),
+    ] = None,
 ) -> None:
-    """Start the read-only public FastAPI server (BYOK, SSE streaming, gallery)."""
+    """Start the read-only FastAPI server plus built frontend on localhost."""
     import uvicorn
 
-    uvicorn.run("app.api.main:app", host=host, port=port, log_level="info")
+    from app.api.main import create_app
+
+    settings = get_settings()
+    updates: dict[str, object] = {"self_host": self_host}
+    if web_dist is not None:
+        updates["api_web_dist_dir"] = web_dist
+    configured = settings.model_copy(update=updates)
+    api_app = create_app(settings=configured)
+    uvicorn.run(api_app, host=host, port=port, log_level="info")
