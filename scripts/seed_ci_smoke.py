@@ -13,6 +13,7 @@ from app.db.chunk_store import PostgresChunkStore
 from app.db.llm_store import PostgresLLMStore
 from app.db.migrations import run_migrations
 from app.db.repository import PostgresIngestionStore
+from app.ingestion.models import IngestedCase, RepoRef
 from app.retrieval.chunker import FixedSizeChunker
 from app.retrieval.embedder import DEFAULT_EMBEDDING_MODEL, SentenceTransformerEmbedder
 from app.retrieval.indexer import IndexService, load_case_from_snapshot
@@ -32,7 +33,7 @@ def seed_ci_smoke(smoke_dir: Path = DEFAULT_SMOKE_DIR) -> None:
         raise FileNotFoundError(f"CI smoke replay cache file not found: {cache_path}")
 
     ing_store = PostgresIngestionStore(settings.database_url)
-    loaded_cases = 0
+    loaded_cases: list[IngestedCase] = []
     for raw_line in cases_path.read_text(encoding="utf-8").splitlines():
         line = raw_line.strip()
         if not line:
@@ -40,6 +41,15 @@ def seed_ci_smoke(smoke_dir: Path = DEFAULT_SMOKE_DIR) -> None:
         row = json.loads(line)
         snap_path = Path(row["snapshot_path"])
         case = load_case_from_snapshot(snap_path)
+        repo: RepoRef | None = None
+        if case.sync_state.repo_owner and case.sync_state.repo_name:
+            repo = RepoRef(
+                owner=case.sync_state.repo_owner,
+                name=case.sync_state.repo_name,
+                source="cache",
+                url=f"https://github.com/{case.sync_state.repo_owner}/{case.sync_state.repo_name}",
+            )
+        ing_store.upsert_package(case.sync_state.package, repo)
         ing_store.upsert_sync_state(case.sync_state)
         for ver in case.versions:
             ing_store.upsert_version(ver, case.sync_state.version_window)
@@ -49,7 +59,7 @@ def seed_ci_smoke(smoke_dir: Path = DEFAULT_SMOKE_DIR) -> None:
             ing_store.upsert_compare_result(case.compare_result)
         ing_store.upsert_pull_requests(case.pull_requests)
         ing_store.upsert_issues(case.issues)
-        loaded_cases += 1
+        loaded_cases.append(case)
 
     chunk_store = PostgresChunkStore(settings.database_url)
     embedder = SentenceTransformerEmbedder(model_name=DEFAULT_EMBEDDING_MODEL)
@@ -58,12 +68,11 @@ def seed_ci_smoke(smoke_dir: Path = DEFAULT_SMOKE_DIR) -> None:
         chunk_overlap=settings.chunk_overlap,
     )
     index_service = IndexService(
-        ingestion_store=ing_store,
-        chunk_store=chunk_store,
         chunker=chunker,
         embedder=embedder,
+        chunk_store=chunk_store,
     )
-    summary = index_service.index_all(rebuild=True)
+    summary = index_service.index_cases(loaded_cases, rebuild=True)
 
     llm_store = PostgresLLMStore(settings.database_url)
     cached_rows = 0
@@ -80,8 +89,8 @@ def seed_ci_smoke(smoke_dir: Path = DEFAULT_SMOKE_DIR) -> None:
         cached_rows += 1
 
     print(
-        f"Seeded CI smoke fixture: {loaded_cases} case(s), "
-        f"{summary.chunks_indexed} chunk(s), {cached_rows} cached LLM response(s)."
+        f"Seeded CI smoke fixture: {len(loaded_cases)} case(s), "
+        f"{summary.chunks_count} chunk(s), {cached_rows} cached LLM response(s)."
     )
 
 
