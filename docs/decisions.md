@@ -88,6 +88,11 @@ To avoid skipping the `verify` node or truncating reasoning-heavy free-model run
 ### 21. Limitation: dynamic `__getattr__` third-party re-exports (`flask.escape`, `flask.Markup`) are not detected by the AST API diff
 Confirmed against the frozen `flask-2.3.3-3.0.0` snapshot (`src/flask/__init__.py` lines 67–89 in `2.3.3` vs. `3.0.0`): Flask 2.3.3 exposed `flask.escape` and `flask.Markup` dynamically inside module-level `def __getattr__(name)` via lazy imports from third-party `markupsafe` (with `DeprecationWarning`), rather than as static top-level definitions, imports, or `__all__` entries. Because `build_public_symbol_map` and `diff_public_api` perform static AST inspection only and do not evaluate module `__getattr__` branches or external third-party packages, `flask.escape` and `flask.Markup` removals are not detected by the deterministic API diff and rely on changelog/release extraction.
 
+### 22. Public API BYOK isolation, SSRF provider allowlist, and static precomputed gallery (Stage 10)
+- **BYOK ephemerality:** User keys arrive only in `X-LLM-Api-Key` / `X-GitHub-Token` headers (query parameters are rejected with `400 secret_in_query`, and plain HTTP is rejected when `API_REQUIRE_HTTPS=true`). BYOK jobs use an in-memory `InMemoryLLMStore` with `cache_mode="off"` and `checkpointer=None`, clear secrets in `finally:`, and install a process-wide `LogRecord` redaction factory (`app/obs/redact.py`) so keys never leak via propagated child-logger records, traces, caches, or errors.
+- **SSRF guard:** Hosted mode (`SELF_HOST=false`) restricts LLM calls to a fixed allowlist of OpenAI-compatible providers (`openrouter`, `openai`, `groq`, `together`, `fireworks`, `mistral`). Custom `X-LLM-Base-Url` headers are rejected with `403 not_allowed` unless `SELF_HOST=true` (which still blocks link-local/metadata IPs and embedded credentials).
+- **Zero-LLM default & static gallery:** Requests without `X-LLM-Api-Key` run deterministic PyPI metadata and AST API signals only (`mode="signals-only"`). Sixteen popular upgrades are precomputed in `data/gallery/` (`scripts/build_gallery.py`) from real frozen dev snapshots and real PyPI metadata diffs so `/v1/gallery`, `/r/{slug}`, and `/badge/{slug}.svg` work with zero LLM calls and zero fabricated findings.
+
 ---
 
 ## Core Architecture Decisions (Skeleton)
