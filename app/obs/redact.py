@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextvars
+import logging
 import re
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -72,6 +73,7 @@ _SENSITIVE_KEY_MARKERS: tuple[str, ...] = (
     "dsn",
     "byok",
     "x-api-key",
+    "x-llm-api-key",
     "x-github-token",
 )
 
@@ -243,3 +245,60 @@ def make_langfuse_mask_fn(
         return redact_payload(prepared, secrets=frozen_secrets)
 
     return _mask
+
+
+class SecretRedactionFilter(logging.Filter):
+    """Logging filter that strips secret patterns and ephemeral BYOK keys from log records."""
+
+    def __init__(self, extra_secrets: Sequence[str] = ()) -> None:
+        super().__init__()
+        self._extra_secrets = tuple(s for s in extra_secrets if s and len(s) >= 4)
+
+    def _scrub_arg(self, value: Any) -> Any:
+        if isinstance(value, str):
+            return redact_text(value, secrets=self._extra_secrets)
+        if isinstance(value, (int, float, bool)) or value is None:
+            return value
+        if isinstance(value, Mapping):
+            return redact_payload(value, secrets=self._extra_secrets)
+        return redact_text(str(value), secrets=self._extra_secrets)
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.msg, str):
+            record.msg = redact_text(record.msg, secrets=self._extra_secrets)
+        elif record.msg is not None:
+            record.msg = redact_text(str(record.msg), secrets=self._extra_secrets)
+
+        if isinstance(record.args, tuple):
+            record.args = tuple(self._scrub_arg(a) for a in record.args)
+        elif isinstance(record.args, Mapping):
+            record.args = {k: self._scrub_arg(v) for k, v in record.args.items()}
+        elif record.args:
+            record.args = self._scrub_arg(record.args)
+
+        if record.exc_text:
+            record.exc_text = redact_text(record.exc_text, secrets=self._extra_secrets)
+        if record.exc_info and isinstance(record.exc_info, tuple) and len(record.exc_info) == 3:
+            exc_type, exc_val, exc_tb = record.exc_info
+            if exc_val is not None:
+                import traceback
+
+                formatted = "".join(traceback.format_exception(exc_type, exc_val, exc_tb))
+                record.exc_text = redact_text(formatted, secrets=self._extra_secrets)
+                record.exc_info = None
+        return True
+
+
+def install_secret_redaction_filter(
+    logger_name: str | None = None,
+    *,
+    extra_secrets: Sequence[str] = (),
+) -> SecretRedactionFilter:
+    """Attach a SecretRedactionFilter to the target logger (root by default) idempotently."""
+    target = logging.getLogger(logger_name)
+    for existing in target.filters:
+        if isinstance(existing, SecretRedactionFilter):
+            return existing
+    flt = SecretRedactionFilter(extra_secrets=extra_secrets)
+    target.addFilter(flt)
+    return flt
