@@ -1,5 +1,7 @@
+import ast
 import json
 import math
+import re
 from collections.abc import Mapping, Sequence
 
 from pydantic import BaseModel, Field
@@ -133,6 +135,7 @@ def build_evidence_map(case: IngestedCase) -> dict[str, str]:
             f"requires_dist={', '.join(ver.requires_dist)}"
         )
         _add(ver.pypi_url, summary)
+        _add(f"https://pypi.org/pypi/{ver.package}/{ver.version}/json", summary)
     for rel in case.releases:
         _add(rel.url, f"Release {rel.tag_name} {rel.name or ''}\n{rel.body}")
     for sec in case.changelog_sections:
@@ -140,10 +143,27 @@ def build_evidence_map(case: IngestedCase) -> dict[str, str]:
     if case.compare_result is not None:
         cmp_res = case.compare_result
         commit_msgs = "\n".join(c.message.splitlines()[0] for c in cmp_res.commits[:50])
-        _add(cmp_res.url, f"Compare {cmp_res.base_tag}...{cmp_res.head_tag}\n{commit_msgs}")
+        parts = [f"Compare {cmp_res.base_tag}...{cmp_res.head_tag}\n{commit_msgs}"]
+        for cf in cmp_res.files:
+            if cf.patch:
+                parts.append(f"diff -- {cf.filename} ({cf.status})\n{cf.patch}")
+        _add(cmp_res.url, "\n\n".join(parts))
         for commit in cmp_res.commits:
             if commit.url:
                 _add(commit.url, commit.message)
+    for fc in case.changed_file_contents:
+        if fc.from_url:
+            from_body = (
+                fc.from_content
+                if fc.from_content is not None
+                else f"(file absent at {fc.from_ref})"
+            )
+            _add(fc.from_url, f"# File: {fc.path} (ref: {fc.from_ref})\n{from_body}")
+        if fc.to_url:
+            to_body = (
+                fc.to_content if fc.to_content is not None else f"(file absent at {fc.to_ref})"
+            )
+            _add(fc.to_url, f"# File: {fc.path} (ref: {fc.to_ref})\n{to_body}")
     for pr in case.pull_requests:
         _add(pr.url, f"PR #{pr.number}: {pr.title}\n{pr.body}")
     for issue in case.issues:
@@ -236,11 +256,622 @@ def _run_batched_finding_match(
     return parsed, 1
 
 
+MIN_CITATION_PER_FINDING_TOKENS = 450
+MAX_CITATION_PER_FINDING_TOKENS = 900
+MIN_CITATION_PER_URL_TOKENS = 220
+
+_LINE_FRAGMENT_RE = re.compile(r"#L(\d+)(?:-L?\d+)?$", re.IGNORECASE)
+_BACKTICK_RE = re.compile(r"`([^`]+)`")
+_WORD_RE = re.compile(r"[A-Za-z0-9_./:-]{3,}")
+_MAJOR_HEADING_RE = re.compile(
+    r"^(?:#{1,3}\s+|[A-Za-z0-9_./-]+\.(?:md|rst|txt)\s+::\s+|diff\s+--\s+)"
+)
+_SUB_HEADING_RE = re.compile(r"^(?:#{4,6}\s+|\*\*[^*\n]+\*\*\s*:?$)")
+_BULLET_START_RE = re.compile(r"^\s*(?:[-*+•]|\d+\.)\s+")
+
+_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "the",
+        "and",
+        "for",
+        "from",
+        "now",
+        "with",
+        "this",
+        "that",
+        "was",
+        "were",
+        "are",
+        "has",
+        "have",
+        "had",
+        "been",
+        "will",
+        "can",
+        "not",
+        "use",
+        "into",
+        "more",
+        "also",
+        "only",
+        "its",
+        "all",
+        "any",
+        "when",
+        "which",
+        "instead",
+        "removed",
+        "changed",
+        "public",
+        "parameter",
+        "method",
+        "function",
+        "class",
+        "symbol",
+        "symbols",
+        "version",
+        "package",
+        "module",
+        "default",
+        "value",
+    }
+)
+
+
 def _clip_evidence_snippet(text: str, max_tokens: int) -> str:
     if estimate_tokens_conservative(text) <= max_tokens:
         return text
     max_chars = max(80, int(max_tokens * 2.5))
     return text[:max_chars].rstrip() + " [...]"
+
+
+def _extract_claim_targets(
+    finding: Finding,
+) -> tuple[list[tuple[str, str]], list[str], list[str], list[str]]:
+    """Return (class_method_pairs, simple_names, exact_tokens, keywords) for a finding."""
+    class_methods: list[tuple[str, str]] = []
+    simple_names: list[str] = []
+    exact_tokens: list[str] = []
+
+    raw_symbols = list(finding.affected_symbols)
+    for m in _BACKTICK_RE.finditer(finding.description):
+        tok = m.group(1).strip()
+        if tok:
+            exact_tokens.append(tok)
+            if "." in tok or re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", tok):
+                raw_symbols.append(tok)
+
+    seen_cm: set[tuple[str, str]] = set()
+    seen_simple: set[str] = set()
+    for raw in raw_symbols:
+        cleaned = raw.strip().strip("`'\"()[]{}").rstrip(".,;:")
+        if not cleaned:
+            continue
+        if cleaned not in exact_tokens:
+            exact_tokens.append(cleaned)
+        parts = [p for p in cleaned.split(".") if p]
+        if len(parts) >= 2:
+            owner, leaf = parts[-2], parts[-1]
+            if (owner and owner[0].isupper()) or leaf == "__init__" or len(parts) >= 3:
+                pair = (owner, leaf)
+                if pair not in seen_cm:
+                    seen_cm.add(pair)
+                    class_methods.append(pair)
+            if leaf not in seen_simple:
+                seen_simple.add(leaf)
+                simple_names.append(leaf)
+            if owner and owner[0].isupper() and owner not in seen_simple:
+                seen_simple.add(owner)
+                simple_names.append(owner)
+        elif parts:
+            name = parts[0]
+            if name not in seen_simple:
+                seen_simple.add(name)
+                simple_names.append(name)
+
+    keywords: list[str] = []
+    seen_kw: set[str] = set()
+    for m in _WORD_RE.finditer(finding.description):
+        word = m.group(0).strip(".,;:()[]{}`'\"")
+        low = word.lower()
+        if len(low) < 3 or low in _STOPWORDS or low in seen_kw:
+            continue
+        seen_kw.add(low)
+        keywords.append(low)
+
+    return class_methods, simple_names, exact_tokens, keywords
+
+
+def _is_python_source(url: str, source_text: str) -> bool:
+    if url.lower().endswith(".py"):
+        return True
+    first_line = source_text.splitlines()[0] if source_text else ""
+    return first_line.startswith("# File:") and ".py" in first_line
+
+
+def _slice_func_signature(
+    lines: list[str],
+    node: ast.FunctionDef | ast.AsyncFunctionDef,
+    *,
+    include_body_lines: int = 0,
+) -> tuple[int, int, str]:
+    dec_starts = [d.lineno for d in node.decorator_list]
+    start = min([node.lineno, *dec_starts])
+    if node.body:
+        sig_end = max(node.lineno, node.body[0].lineno - 1)
+    else:
+        sig_end = getattr(node, "end_lineno", node.lineno) or node.lineno
+    node_end = getattr(node, "end_lineno", sig_end) or sig_end
+    end = min(node_end, sig_end + include_body_lines)
+    chunk = "\n".join(lines[start - 1 : end])
+    return start, end, chunk
+
+
+def _extract_python_code_passage(
+    finding: Finding,
+    source_text: str,
+    *,
+    max_tokens: int,
+    line_hints: Sequence[int] = (),
+) -> str:
+    all_lines = source_text.splitlines()
+    header = ""
+    body_lines = all_lines
+    if all_lines and all_lines[0].startswith("# File:"):
+        header = all_lines[0]
+        body_lines = all_lines[1:]
+    body = "\n".join(body_lines)
+
+    try:
+        tree = ast.parse(body)
+    except SyntaxError:
+        return _extract_prose_passage(finding, source_text, max_tokens=max_tokens)
+
+    class_methods, simple_names, _, _ = _extract_claim_targets(finding)
+    # Exclude bare parameter names if we already have concrete class/function targets,
+    # keeping them only as secondary matches if nothing else matches.
+    target_cm_set = set(class_methods)
+    target_names = set(simple_names)
+    hint_set = {ln for ln in line_hints if ln >= 1}
+
+    blocks: list[tuple[int, int, str]] = []
+    seen_spans: set[tuple[int, int]] = set()
+
+    def _add_block(start: int, end: int, text: str) -> None:
+        span = (start, end)
+        if span not in seen_spans:
+            seen_spans.add(span)
+            blocks.append((start, end, f"L{start}-L{end}:\n{text}"))
+
+    # Count how many functions/methods will match so we can tune signature verbosity cleanly.
+    matched_method_count = 0
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.name in target_names or any(
+                node.lineno <= h <= (getattr(node, "end_lineno", node.lineno) or node.lineno)
+                for h in hint_set
+            ):
+                matched_method_count += 1
+        elif isinstance(node, ast.ClassDef):
+            for item in node.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and (
+                    (node.name, item.name) in target_cm_set
+                    or any(
+                        item.lineno
+                        <= h
+                        <= (getattr(item, "end_lineno", item.lineno) or item.lineno)
+                        for h in hint_set
+                    )
+                ):
+                    matched_method_count += 1
+
+    body_ctx = 3 if matched_method_count <= 2 else 0
+
+    for node in tree.body:
+        node_end = getattr(node, "end_lineno", node.lineno) or node.lineno
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            hint_hit = any(node.lineno <= h <= node_end for h in hint_set)
+            if node.name in target_names or hint_hit:
+                start, end, chunk = _slice_func_signature(
+                    body_lines, node, include_body_lines=body_ctx
+                )
+                _add_block(start, end, chunk)
+        elif isinstance(node, ast.ClassDef):
+            cls_header = body_lines[node.lineno - 1]
+            matched_methods: list[tuple[int, int, str]] = []
+            for item in node.body:
+                if not isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                item_end = getattr(item, "end_lineno", item.lineno) or item.lineno
+                hint_hit = any(item.lineno <= h <= item_end for h in hint_set)
+                if (node.name, item.name) in target_cm_set or hint_hit:
+                    matched_methods.append(
+                        _slice_func_signature(body_lines, item, include_body_lines=body_ctx)
+                    )
+
+            if matched_methods:
+                for start, end, chunk in matched_methods:
+                    _add_block(start, end, f"{cls_header}\n    ...\n{chunk}")
+            elif node.name in target_names and not any(c == node.name for c, _ in target_cm_set):
+                # Whole class referenced (e.g. removed class or import-path target).
+                init_node = next(
+                    (
+                        it
+                        for it in node.body
+                        if isinstance(it, (ast.FunctionDef, ast.AsyncFunctionDef))
+                        and it.name == "__init__"
+                    ),
+                    None,
+                )
+                if init_node is not None:
+                    start, end, chunk = _slice_func_signature(
+                        body_lines, init_node, include_body_lines=0
+                    )
+                    _add_block(node.lineno, end, f"{cls_header}\n{chunk}")
+                else:
+                    end = min(node_end, node.lineno + 8)
+                    _add_block(node.lineno, end, "\n".join(body_lines[node.lineno - 1 : end]))
+        elif isinstance(node, ast.ImportFrom):
+            if any(
+                (a.asname or a.name) in target_names or a.name in target_names for a in node.names
+            ):
+                _add_block(node.lineno, node_end, "\n".join(body_lines[node.lineno - 1 : node_end]))
+        elif isinstance(node, ast.Import):
+            if any((a.asname or a.name) in target_names for a in node.names):
+                _add_block(node.lineno, node_end, "\n".join(body_lines[node.lineno - 1 : node_end]))
+        elif isinstance(node, ast.Assign):
+            if any(isinstance(t, ast.Name) and t.id in target_names for t in node.targets):
+                _add_block(node.lineno, node_end, "\n".join(body_lines[node.lineno - 1 : node_end]))
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id in target_names
+        ):
+            _add_block(node.lineno, node_end, "\n".join(body_lines[node.lineno - 1 : node_end]))
+
+    if blocks:
+        blocks.sort(key=lambda item: item[0])
+        parts: list[str] = [header] if header else []
+        used = estimate_tokens_conservative(header) if header else 0
+        for _, _, rendered in blocks:
+            tok = estimate_tokens_conservative(rendered)
+            if used + tok > max_tokens and len(parts) > (1 if header else 0):
+                remaining = max(60, max_tokens - used)
+                if remaining >= 80:
+                    parts.append(_clip_evidence_snippet(rendered, remaining))
+                break
+            parts.append(rendered)
+            used += tok
+        return "\n\n".join(parts)
+
+    # No AST definition/import matched: record factual AST absence for missing class methods,
+    # and include any matching line mentions if present.
+    classes_by_name: dict[str, ast.ClassDef] = {
+        n.name: n for n in tree.body if isinstance(n, ast.ClassDef)
+    }
+    summary_lines: list[str] = [header] if header else []
+    reported_absence = False
+    for cls_name, meth_name in class_methods:
+        cls_node = classes_by_name.get(cls_name)
+        if cls_node is not None:
+            bases = ", ".join(ast.unparse(b) for b in cls_node.bases)
+            methods = sorted(
+                it.name
+                for it in cls_node.body
+                if isinstance(it, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and (it.name == "__init__" or not it.name.startswith("_"))
+            )
+            preview = ", ".join(methods[:25])
+            extra = f" (+{len(methods) - 25} more)" if len(methods) > 25 else ""
+            summary_lines.append(
+                f"[Symbol '{meth_name}' is not defined on class {cls_name} in this file; "
+                f"class {cls_name}({bases}) defines methods: {preview}{extra}]"
+            )
+            reported_absence = True
+
+    leaf_target_names = {meth for _, meth in class_methods} if class_methods else set(target_names)
+    if leaf_target_names:
+        word_patterns = [re.compile(rf"\b{re.escape(n)}\b") for n in sorted(leaf_target_names)]
+        hit_indices = [
+            idx
+            for idx, line in enumerate(body_lines)
+            if any(pat.search(line) for pat in word_patterns)
+        ]
+        if hit_indices:
+            ranges: list[tuple[int, int]] = []
+            for idx in hit_indices[:6]:
+                lo = max(0, idx - 2)
+                hi = min(len(body_lines), idx + 3)
+                if ranges and lo <= ranges[-1][1]:
+                    ranges[-1] = (ranges[-1][0], max(ranges[-1][1], hi))
+                else:
+                    ranges.append((lo, hi))
+            snippets = list(summary_lines)
+            for lo, hi in ranges:
+                snippets.append(f"L{lo + 1}-L{hi}:\n" + "\n".join(body_lines[lo:hi]))
+            return _clip_evidence_snippet("\n\n".join(snippets), max_tokens)
+
+    if not reported_absence and target_names:
+        top_defs = sorted(
+            n.name
+            for n in tree.body
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+            and not n.name.startswith("_")
+        )
+        preview = ", ".join(top_defs[:25])
+        extra = f" (+{len(top_defs) - 25} more)" if len(top_defs) > 25 else ""
+        missing_str = ", ".join(sorted(target_names)[:8])
+        summary_lines.append(
+            f"[Symbol(s) {missing_str} not defined or imported in this file; "
+            f"top-level public definitions: {preview}{extra}]"
+        )
+    if summary_lines and (reported_absence or target_names):
+        return _clip_evidence_snippet("\n".join(summary_lines), max_tokens)
+
+    return _clip_evidence_snippet(source_text, max_tokens)
+
+
+def _split_prose_blocks(source_text: str) -> tuple[str, list[tuple[str, str]]]:
+    """Split markdown/release/PR/compare text into (doc_header, [(section_heading, block)])."""
+    lines = source_text.splitlines()
+    if not lines:
+        return "", []
+    first = lines[0].strip()
+    if _MAJOR_HEADING_RE.match(first):
+        doc_header = ""
+        major_heading = first
+    else:
+        doc_header = first
+        major_heading = ""
+    sub_heading = ""
+    blocks: list[tuple[str, str]] = []
+    buf: list[str] = []
+
+    def _combined_heading() -> str:
+        if major_heading and sub_heading:
+            return f"{major_heading}\n{sub_heading}"
+        return major_heading or sub_heading
+
+    def _flush() -> None:
+        nonlocal buf
+        text = "\n".join(buf).strip()
+        if text:
+            blocks.append((_combined_heading(), text))
+        buf = []
+
+    for line in lines[1:]:
+        stripped = line.strip()
+        if not stripped:
+            _flush()
+            continue
+        if _MAJOR_HEADING_RE.match(stripped):
+            _flush()
+            major_heading = stripped
+            sub_heading = ""
+            continue
+        if _SUB_HEADING_RE.match(stripped):
+            _flush()
+            sub_heading = stripped
+            continue
+        if _BULLET_START_RE.match(line):
+            _flush()
+            buf.append(line)
+            continue
+        if buf and line.startswith((" ", "\t")):
+            buf.append(line)
+            continue
+        if buf and not _BULLET_START_RE.match(buf[0]):
+            buf.append(line)
+            continue
+        _flush()
+        buf.append(line)
+    _flush()
+    return doc_header, blocks
+
+
+def _extract_prose_passage(
+    finding: Finding,
+    source_text: str,
+    *,
+    max_tokens: int,
+) -> str:
+    if estimate_tokens_conservative(source_text) <= max_tokens:
+        return source_text
+
+    _, simple_names, exact_tokens, keywords = _extract_claim_targets(finding)
+    doc_header, blocks = _split_prose_blocks(source_text)
+    if not blocks:
+        return _clip_evidence_snippet(source_text, max_tokens)
+
+    exact_low = [t.lower() for t in exact_tokens if len(t) >= 2]
+    simple_low = [n.lower() for n in simple_names if len(n) >= 2]
+
+    scored: list[tuple[float, int, str, str]] = []
+    for idx, (heading, block) in enumerate(blocks):
+        hay = f"{heading}\n{block}".lower()
+        score = 0.0
+        distinct_hits = 0
+        for tok in exact_low:
+            if tok in hay:
+                score += 6.0
+                distinct_hits += 1
+        for name in simple_low:
+            if name not in exact_low and re.search(rf"\b{re.escape(name)}\b", hay):
+                score += 4.0
+                distinct_hits += 1
+        for kw in keywords:
+            if "/" in kw or "." in kw:
+                if kw in hay:
+                    score += 5.0
+                    distinct_hits += 1
+            elif kw in hay:
+                score += 2.0
+                distinct_hits += 1
+        if distinct_hits >= 2:
+            score += distinct_hits * 1.5
+        if score > 0:
+            scored.append((score, idx, heading, block))
+
+    if not scored:
+        return _clip_evidence_snippet(source_text, max_tokens)
+
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    chosen: list[tuple[int, str, str]] = []
+    used = estimate_tokens_conservative(doc_header) if doc_header else 0
+    seen_headings: set[str] = set()
+
+    for _, idx, heading, block in scored:
+        extra_h = (
+            estimate_tokens_conservative(heading) if heading and heading not in seen_headings else 0
+        )
+        block_tok = estimate_tokens_conservative(block)
+        if chosen and used + extra_h + block_tok > max_tokens:
+            continue
+        chosen.append((idx, heading, block))
+        if heading:
+            seen_headings.add(heading)
+        used += extra_h + block_tok
+        if used >= max_tokens:
+            break
+
+    chosen.sort(key=lambda item: item[0])
+    out: list[str] = [doc_header] if doc_header else []
+    last_heading = ""
+    for _, heading, block in chosen:
+        if heading and heading != last_heading:
+            out.append(heading)
+            last_heading = heading
+        out.append(block)
+
+    combined = "\n\n".join(out)
+    return _clip_evidence_snippet(combined, max_tokens)
+
+
+def extract_relevant_evidence(
+    finding: Finding,
+    url: str,
+    source_text: str,
+    *,
+    max_tokens: int,
+    line_hints: Sequence[int] = (),
+) -> str:
+    """Extract claim-relevant passages strictly from one cited source's text."""
+    if _is_python_source(url, source_text):
+        return _extract_python_code_passage(
+            finding, source_text, max_tokens=max_tokens, line_hints=line_hints
+        )
+    return _extract_prose_passage(finding, source_text, max_tokens=max_tokens)
+
+
+def _collect_cited_urls_with_hints(
+    evidence_urls: Sequence[str],
+) -> tuple[list[str], dict[str, list[int]]]:
+    """Deduplicate normalized cited URLs while preserving #L<n> line hints."""
+    unique_urls: list[str] = []
+    seen: set[str] = set()
+    hints_by_url: dict[str, list[int]] = {}
+    for raw in evidence_urls:
+        norm = normalize_url(raw)
+        if not norm:
+            continue
+        if norm not in seen:
+            seen.add(norm)
+            unique_urls.append(norm)
+        match = _LINE_FRAGMENT_RE.search(raw.strip())
+        if match is not None:
+            lineno = int(match.group(1))
+            hints = hints_by_url.setdefault(norm, [])
+            if lineno not in hints:
+                hints.append(lineno)
+    return unique_urls, hints_by_url
+
+
+def prepare_citation_judge_batches(
+    findings: Sequence[Finding],
+    evidence_by_url: Mapping[str, str],
+    *,
+    context_token_budget: int = 5000,
+) -> tuple[list[list[dict[str, object]]], dict[str, CitationVerdict]]:
+    """Build relevant cited snippets and pack them into token-bounded judge batches."""
+    normalized_map = {normalize_url(k): v for k, v in evidence_by_url.items() if normalize_url(k)}
+    deterministic_verdicts: dict[str, CitationVerdict] = {}
+    to_judge: list[dict[str, object]] = []
+
+    effective_min = min(MIN_CITATION_PER_FINDING_TOKENS, max(200, context_token_budget))
+    per_finding_budget = min(
+        MAX_CITATION_PER_FINDING_TOKENS,
+        max(effective_min, context_token_budget // max(1, len(findings))),
+    )
+
+    for finding in findings:
+        unique_urls, hints_by_url = _collect_cited_urls_with_hints(finding.evidence)
+        if not unique_urls:
+            deterministic_verdicts[finding.id] = CitationVerdict(
+                finding_id=finding.id,
+                supported=False,
+                justification="Finding has no citation URL.",
+            )
+            continue
+
+        matched_urls = [url for url in unique_urls if url in normalized_map]
+        if not matched_urls:
+            deterministic_verdicts[finding.id] = CitationVerdict(
+                finding_id=finding.id,
+                supported=False,
+                justification="Cited URL(s) not found in case sources.",
+            )
+            continue
+
+        # Allocate per-URL budgets cleanly, letting shorter sources pass unused budget onward.
+        remaining_budget = max(per_finding_budget, MIN_CITATION_PER_URL_TOKENS * len(matched_urls))
+        remaining_budget = min(remaining_budget, MAX_CITATION_PER_FINDING_TOKENS)
+        matched_snippets: list[dict[str, str]] = []
+        for idx, url in enumerate(matched_urls):
+            urls_left = len(matched_urls) - idx
+            url_budget = max(
+                min(MIN_CITATION_PER_URL_TOKENS, remaining_budget),
+                remaining_budget // max(1, urls_left),
+            )
+            snippet = extract_relevant_evidence(
+                finding,
+                url,
+                normalized_map[url],
+                max_tokens=url_budget,
+                line_hints=hints_by_url.get(url, ()),
+            )
+            matched_snippets.append({"url": url, "text": snippet})
+            used_tok = estimate_tokens_conservative(snippet)
+            remaining_budget = max(
+                MIN_CITATION_PER_URL_TOKENS // 2,
+                remaining_budget - used_tok,
+            )
+
+        to_judge.append(
+            {
+                "finding_id": finding.id,
+                "category": finding.category,
+                "description": finding.description,
+                "affected_symbols": finding.affected_symbols,
+                "cited_sources": matched_snippets,
+            }
+        )
+
+    batch_budget = max(400, context_token_budget - 300)
+    batches: list[list[dict[str, object]]] = []
+    current_batch: list[dict[str, object]] = []
+    current_tokens = 0
+    for item in to_judge:
+        item_tokens = estimate_tokens_conservative(json.dumps(item))
+        if current_batch and current_tokens + item_tokens > batch_budget:
+            batches.append(current_batch)
+            current_batch = []
+            current_tokens = 0
+        current_batch.append(item)
+        current_tokens += item_tokens
+    if current_batch:
+        batches.append(current_batch)
+
+    return batches, deterministic_verdicts
 
 
 def _run_batched_citation_check(
@@ -253,65 +884,33 @@ def _run_batched_citation_check(
     if not findings:
         return [], 0
 
-    normalized_map = {normalize_url(k): v for k, v in evidence_by_url.items() if normalize_url(k)}
-    deterministic_verdicts: dict[str, CitationVerdict] = {}
-    to_judge: list[dict[str, object]] = []
-
-    per_finding_budget = max(120, context_token_budget // max(1, len(findings)))
-
-    for finding in findings:
-        norm_urls = [normalize_url(u) for u in finding.evidence if normalize_url(u)]
-        if not norm_urls:
-            deterministic_verdicts[finding.id] = CitationVerdict(
-                finding_id=finding.id,
-                supported=False,
-                justification="Finding has no citation URL.",
-            )
-            continue
-
-        matched_snippets = [
-            {"url": url, "text": _clip_evidence_snippet(normalized_map[url], per_finding_budget)}
-            for url in norm_urls
-            if url in normalized_map
-        ]
-        if not matched_snippets:
-            deterministic_verdicts[finding.id] = CitationVerdict(
-                finding_id=finding.id,
-                supported=False,
-                justification="Cited URL(s) not found in case sources.",
-            )
-            continue
-
-        to_judge.append(
-            {
-                "finding_id": finding.id,
-                "category": finding.category,
-                "description": finding.description,
-                "affected_symbols": finding.affected_symbols,
-                "cited_sources": matched_snippets,
-            }
-        )
+    batches, deterministic_verdicts = prepare_citation_judge_batches(
+        findings,
+        evidence_by_url,
+        context_token_budget=context_token_budget,
+    )
 
     calls = 0
-    if to_judge:
+    if batches:
         system_prompt = load_judge_prompt(CITATION_CHECK_PROMPT_VERSION)
-        messages = [
-            ChatMessage(role="system", content=system_prompt),
-            ChatMessage(role="user", content=json.dumps({"items": to_judge}, indent=2)),
-        ]
-        response = judge_llm.chat(
-            messages,
-            response_schema=BatchedCitationCheckResult,
-            temperature=0.0,
-        )
-        calls = 1
-        parsed = (
-            response.parsed
-            if isinstance(response.parsed, BatchedCitationCheckResult)
-            else BatchedCitationCheckResult.model_validate_json(response.text)
-        )
-        for verdict in parsed.results:
-            deterministic_verdicts[verdict.finding_id] = verdict
+        for batch in batches:
+            messages = [
+                ChatMessage(role="system", content=system_prompt),
+                ChatMessage(role="user", content=json.dumps({"items": batch}, indent=2)),
+            ]
+            response = judge_llm.chat(
+                messages,
+                response_schema=BatchedCitationCheckResult,
+                temperature=0.0,
+            )
+            calls += 1
+            parsed = (
+                response.parsed
+                if isinstance(response.parsed, BatchedCitationCheckResult)
+                else BatchedCitationCheckResult.model_validate_json(response.text)
+            )
+            for verdict in parsed.results:
+                deterministic_verdicts[verdict.finding_id] = verdict
 
     ordered_verdicts: list[CitationVerdict] = []
     for finding in findings:
