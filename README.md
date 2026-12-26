@@ -4,7 +4,7 @@ Before you upgrade a Python library, find out what can break, with sources.
 
 Give it a package and two versions. It finds the project's repository, gathers release notes, changelogs, migration guides, commits, merged PRs, and post-release issues, computes deterministic metadata and AST public API diffs, and produces a **risk report**: a verdict, a list of breaking changes, and a citation for every finding. When the evidence is thin or only deterministic signals ran, it returns `unknown` instead of calling the upgrade safe.
 
-> **Status:** Stages 0–11 (ingestion, retrieval, MCP server, LangGraph agent, deterministic signals, impact scan, observability, guardrails, CI gate, public FastAPI server with BYOK/SSE/gallery, and React + Vite + TypeScript web frontend) are complete (`v0.11.0`). Self-host packaging & agent skill mode (Stage 12) are planned next. Post-fix evaluation is in progress; unrecorded benchmark cells are marked `TBD`.
+> **Status:** Stages 0–12 (ingestion, retrieval, 11-tool MCP server, LangGraph agent, deterministic signals, impact scan, observability, guardrails, CI gate, public FastAPI server with BYOK/SSE/gallery, React + Vite + TypeScript web frontend, self-host Docker/packaging, and `upgrade-risk` agent skill + eval mode) are implemented. Post-fix evaluation is in progress; unrecorded benchmark cells are marked `TBD`.
 
 ---
 
@@ -36,7 +36,7 @@ Low-coverage cases and deterministic `signals-only` reports (where changelog, PR
 | Self-host CLI & MCP (available now) | You install the repo and put your key in `.env` | Keeping your key and code off someone else's server |
 | Public FastAPI server (available now, Stage 10) | User supplies `X-LLM-Api-Key` per request (BYOK). Without a key: precomputed static gallery and deterministic `signals-only` mode (zero LLM calls) | Programmatic access, permalinks, SSE progress, and badges (`docs/api.md`) |
 | Web frontend (available now, Stage 11) | Browser UI (`web/`) over the Stage 10 BYOK API (memory-only keys by default; signals-only without a key; zero analytics) | Trying it quickly in a browser or self-hosting via `SELF_HOST=true` |
-| Agent skill + MCP (planned, Stage 12) | Your own agent and model (for example Claude Code, Claude Desktop, or Cursor) | People who already work in an agent; no key is given to this app |
+| Agent skill + MCP (available now, Stage 12) | Your own agent and model via `skills/upgrade-risk/SKILL.md` + `repo-analyst mcp` (11 read-only tools, zero LLM inside) | People who already work in an agent; no LLM key is given to this app (`docs/install.md`) |
 
 **BYOK handling rules (enforced in redaction & sentinel tests).** User keys arrive only in HTTP headers (`X-LLM-Api-Key`, `X-GitHub-Token`), are held in memory for the single job only, and are never stored, logged, traced, cached, checkpointed, or included in error messages. Hosted mode enforces a provider allowlist; custom `X-LLM-Base-Url` requires `SELF_HOST=true` to prevent SSRF.
 
@@ -172,8 +172,11 @@ uv run repo-analyst check httpx --from 0.27.0 --to 0.28.0 --scan ./path/to/proje
 # 9. Start the read-only MCP server over stdio
 uv run repo-analyst mcp
 
-# 10. Start the read-only public FastAPI server (gallery, signals-only, BYOK, SSE)
+# 10. Start the read-only FastAPI server + built frontend locally (SELF_HOST=true by default)
 uv run repo-analyst serve --host 127.0.0.1 --port 8000
+
+# Or start the one-command Docker self-host stack (app + Postgres/pgvector, bound to 127.0.0.1)
+docker compose -f docker-compose.self-host.yml up --build
 
 # 11. Build and run the React + Vite + TypeScript web frontend (web/)
 cd web
@@ -250,9 +253,13 @@ FORE/
 │   ├── agent-graph.md    # Generated from compiled LangGraph StateGraph
 │   ├── api.md            # Public FastAPI headers, BYOK rules, limits, SSE, and errors
 │   ├── decisions.md      # Recorded architecture/eval decisions + decision skeleton
-│   ├── mcp-tools.md      # Read-only MCP tool reference
+│   ├── install.md        # Local, Docker self-host, MCP client, and SKILL.md install guide
+│   ├── launch.md         # Demo walkthrough, 3-mode comparison, and benchmark table
+│   ├── mcp-tools.md      # Read-only MCP tool reference (11 tools)
 │   ├── memory.md         # Cache and memory privacy rules
 │   └── observability.md  # Langfuse setup, privacy, and cost tracking
+├── skills/
+│   └── upgrade-risk/     # Agent skill (SKILL.md + references/report-schema.md)
 ├── scripts/
 │   ├── build_gallery.py  # Rebuilds static data/gallery/*.json entries (zero LLM calls)
 │   ├── demo.md           # Step-by-step demo recording script
@@ -263,7 +270,9 @@ FORE/
 ├── tests/                # Python unit and integration tests
 ├── web/                  # React + Vite + TypeScript + Tailwind frontend (Vitest + Playwright)
 ├── .github/workflows/ci.yml
+├── Dockerfile
 ├── docker-compose.yml
+├── docker-compose.self-host.yml
 └── pyproject.toml
 ```
 
@@ -309,9 +318,9 @@ Only public GitHub and PyPI data is sent to free models.
 
 > **Post-fix evaluation is in progress.** Earlier pre-fix baseline/agent results were invalidated after the post-test AST public API diff fix (`643d28c`), citation-judge passage/batching fixes (`58c2b65`), and batch-split unjudged handling recorded in [`docs/decisions.md`](docs/decisions.md). Benchmark tables below will be populated once the post-fix evaluation completes across all modes.
 
-### Baselines vs. agent (`evals/datasets/cases.jsonl`)
+### Baselines vs. agent vs. skill (`evals/datasets/cases.jsonl`)
 
-Post-fix evaluation is in progress across `baseline-a`, `baseline-b`, `agent`, and `agent+signals` (`TBD`).
+Post-fix evaluation is in progress across `baseline-a`, `baseline-b`, `agent`, `agent+signals`, and `skill` (`TBD`; see [`docs/launch.md`](docs/launch.md)).
 
 ### Retrieval experiments
 
@@ -378,7 +387,7 @@ Full write-up and decision template in [`docs/decisions.md`](docs/decisions.md).
 - [x] Stage 9: CI evaluation gate (`evals/thresholds.yaml`, replay smoke eval, artifacts), README, decisions skeleton, demo script
 - [x] Stage 10: Public FastAPI server (BYOK, SSE streaming, gallery, permalinks, SVG badges, rate limits)
 - [x] Stage 11: React + Vite + TypeScript web frontend (`web/`, BYOK key storage rules, SSE progress, sanitized Markdown, Vitest + Playwright smoke test, self-host SPA serving)
-- [ ] Stage 12: Self-host packaging, agent skill (`SKILL.md`) + MCP distribution
+- [x] Stage 12: Self-host packaging (`repo-analyst` / `repo-analyst-mcp`, `Dockerfile` + `docker-compose.self-host.yml`), 2 skill-mode MCP tools (`get_evidence_bundle`, `scan_impact`), refined `skills/upgrade-risk/`, scripted `skill` eval mode, `docs/install.md`, and `docs/launch.md`
 
 ---
 
