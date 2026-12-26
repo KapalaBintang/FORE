@@ -18,7 +18,6 @@ from app.report.schema import (
     Coverage,
     UpgradeReport,
     compute_coverage,
-    compute_coverage_from_sources,
 )
 from app.report.signals_only import build_signals_only_report
 from app.retrieval.indexer import load_case_from_snapshot
@@ -121,16 +120,11 @@ async def _build_pypi_signals_report(
     window = f"{from_v}..{to_v}"
     meta = diff_package_metadata(from_meta, to_meta, version_window=window)
     findings = list(meta.findings)
-    coverage: Coverage = compute_coverage_from_sources(
-        {
-            "mapped_tags": False,
-            "releases": False,
-            "changelog": False,
-            "compare": False,
-            "prs": False,
-            "issues": False,
-        },
-        tags_mapped=False,
+    coverage = Coverage(
+        sources_found=[],
+        sources_missing=["mapped_tags", "releases", "changelog", "compare", "prs", "issues"],
+        is_low_coverage=True,
+        low_coverage_reason="GitHub sources were not collected",
     )
     return build_signals_only_report(
         package=package,
@@ -138,10 +132,13 @@ async def _build_pypi_signals_report(
         to_version=to_v,
         findings=findings,
         coverage=coverage,
-        summary_prefix="Precomputed gallery entry (PyPI metadata diff only).",
+        summary_prefix=(
+            "Verdict is unknown because GitHub sources were not collected "
+            "(PyPI metadata diff only)."
+        ),
         extra_not_found=[
-            "GitHub releases, changelog, compare, PRs, issues, and AST API diff require "
-            "a live/BYOK run."
+            "GitHub sources were not collected (releases, changelog, compare, PRs, issues, "
+            "and AST API diff require a live or BYOK run)."
         ],
     )
 

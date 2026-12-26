@@ -592,3 +592,103 @@ def test_static_gallery_has_no_low_verdicts_and_discloses_signals_only_on_html_j
             assert badge_resp.status_code == 200
             assert "signals-only" in badge_resp.text.lower()
             assert "changelog, pr, and issue text were not analyzed" in badge_resp.text.lower()
+
+
+def test_pypi_metadata_only_gallery_says_github_not_collected_not_tag_mapping_failed() -> None:
+    gallery = StaticGallery.from_directory(Path("data/gallery"))
+    pypi_only_slugs = [
+        item.slug
+        for item in gallery.list_items()
+        if not gallery.get(item.slug).report.coverage.sources_found  # type: ignore[union-attr]
+    ]
+    assert len(pypi_only_slugs) == 10
+    for slug in pypi_only_slugs:
+        entry = gallery.get(slug)
+        assert entry is not None
+        rep = entry.report
+        assert rep.verdict == "unknown"
+        assert "github sources were not collected" in rep.summary.lower(), slug
+        assert any("github sources were not collected" in n.lower() for n in rep.not_found), slug
+        assert "version tags could not be mapped" not in rep.summary.lower(), slug
+        assert (
+            "version tags could not be mapped"
+            not in (rep.coverage.low_coverage_reason or "").lower()
+        ), slug
+        assert not any("version tags could not be mapped" in n.lower() for n in rep.not_found), slug
+        # Verdict reason is one short sentence, not a doubled low-coverage prefix.
+        assert "coverage is low (" not in rep.summary.lower(), slug
+
+
+def test_gallery_sorts_snapshot_with_findings_then_other_with_findings_then_empty() -> None:
+    gallery = StaticGallery.from_directory(Path("data/gallery"))
+    items = gallery.list_items()
+    assert len(items) == 16
+
+    tiers: list[int] = []
+    for item in items:
+        entry = gallery.get(item.slug)
+        assert entry is not None
+        has_snapshot = bool(entry.report.coverage.sources_found)
+        if item.finding_count > 0 and has_snapshot:
+            tiers.append(0)
+        elif item.finding_count > 0:
+            tiers.append(1)
+        else:
+            tiers.append(2)
+
+    assert tiers == sorted(tiers), f"Gallery tiers out of order: {tiers}"
+    assert tiers[:3] == [0, 0, 0]
+    assert tiers[3:9] == [1, 1, 1, 1, 1, 1]
+    assert tiers[9:] == [2, 2, 2, 2, 2, 2, 2]
+    assert {item.slug for item in items[:3]} == {
+        "flask-2.3.3-3.0.0",
+        "httpx-0.27.0-0.28.0",
+        "requests-2.31.0-2.32.0",
+    }
+
+
+def test_signals_only_html_and_markdown_separate_unread_sources_and_regressions() -> None:
+    from app.api.render_html import render_report_html
+    from app.report.render import render_report_markdown
+    from app.report.signals_only import build_signals_only_report
+
+    full_cov = Coverage(
+        sources_found=["mapped_tags", "releases", "changelog", "compare", "prs", "issues"],
+        sources_missing=[],
+        is_low_coverage=False,
+    )
+    report = build_signals_only_report(
+        package="httpx",
+        from_version="0.27.0",
+        to_version="0.28.0",
+        findings=[
+            Finding(
+                id="SIG-API-001",
+                category="signature_changed",
+                severity="high",
+                description="Removed proxies parameter.",
+                affected_symbols=["httpx.Client.__init__"],
+                evidence=["https://github.com/encode/httpx/compare/0.27.0...0.28.0"],
+                deterministic=True,
+            )
+        ],
+        coverage=full_cov,
+    )
+
+    md = render_report_markdown(report)
+    assert "## Regressions\n- Not analyzed" in md
+    assert "None reported." not in md.split("## Regressions", 1)[1].split("## ", 1)[0]
+    assert "Collected, not analyzed" in md
+    assert "changelog" in md.split("Collected, not analyzed", 1)[1].splitlines()[0]
+    assert "prs" in md.split("Collected, not analyzed", 1)[1].splitlines()[0]
+    assert "issues" in md.split("Collected, not analyzed", 1)[1].splitlines()[0]
+    assert "sources missing:** none" not in md.lower()
+
+    html_doc = render_report_html(
+        report, report_id="httpx-0.27.0-0.28.0", generated_at="2026-12-26"
+    )
+    assert "regressions" in html_doc.lower()
+    assert "not analyzed" in html_doc.lower()
+    assert "no post-release regressions reported" not in html_doc.lower()
+    assert "collected, not analyzed" in html_doc.lower()
+    assert "sources missing:</strong> none" not in html_doc.lower()

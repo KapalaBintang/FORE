@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
 import { ReportView } from "../components/ReportView";
+import { formatReportMarkdown } from "../lib/markdown";
 import type { UpgradeReport } from "../types/api";
 
 function makeSampleReport(overrides: Partial<UpgradeReport> = {}): UpgradeReport {
@@ -194,5 +195,56 @@ describe("ReportView", () => {
     ).toBeInTheDocument();
     expect(screen.getByText(/Verdict is unknown \(not an error\)/i)).toBeInTheDocument();
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("shows regressions as Not analyzed and separates collected-but-unread sources in signals-only UI and Markdown", () => {
+    const signalsReport = makeSampleReport({
+      mode: "signals-only",
+      verdict: "high",
+      regressions: [],
+      impact: null,
+      coverage: {
+        sources_found: ["mapped_tags", "releases", "changelog", "compare", "prs", "issues"],
+        sources_missing: [],
+        is_low_coverage: false,
+        truncated: false,
+        truncation_notes: [],
+      },
+    });
+
+    render(
+      <MemoryRouter>
+        <ReportView report={signalsReport} reportId="httpx-0.27.0-0.28.0" />
+      </MemoryRouter>,
+    );
+
+    const regressionsSection = screen
+      .getByRole("heading", { name: /Post-Release Regressions/i })
+      .closest("section");
+    expect(regressionsSection).not.toBeNull();
+    expect(within(regressionsSection as HTMLElement).getByText(/Not analyzed/i)).toBeInTheDocument();
+    expect(
+      within(regressionsSection as HTMLElement).queryByText(/No post-release regressions reported/i),
+    ).toBeNull();
+
+    const coverageSection = screen
+      .getByRole("heading", { name: /Source Coverage/i })
+      .closest("section");
+    expect(coverageSection).not.toBeNull();
+    expect(
+      within(coverageSection as HTMLElement).getByText(/Sources analyzed/i),
+    ).toBeInTheDocument();
+    expect(
+      within(coverageSection as HTMLElement).getByText(/Collected, not analyzed/i),
+    ).toBeInTheDocument();
+    expect(
+      within(coverageSection as HTMLElement).queryByText(/Sources missing:/i),
+    ).toBeNull();
+
+    const md = formatReportMarkdown(signalsReport);
+    expect(md).toContain("## Regressions\n- Not analyzed");
+    expect(md).not.toContain("## Regressions\n- None reported.");
+    expect(md).toContain("Collected, not analyzed");
+    expect(md.toLowerCase()).not.toContain("sources missing:** none");
   });
 });

@@ -228,7 +228,7 @@ def enforce_coverage_rule(
         verdict = "unknown"
         reason = coverage.low_coverage_reason or "insufficient source coverage"
         note = f"Coverage is low ({reason}); verdict forced to unknown."
-        if reason not in summary.lower():
+        if reason.lower() not in summary.lower():
             summary = f"{note} {summary}".strip() if summary else note
 
     return UpgradeReport(

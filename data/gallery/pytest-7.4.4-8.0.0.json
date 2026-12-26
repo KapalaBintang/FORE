@@ -7,7 +7,7 @@
     "to_version": "8.0.0",
     "mode": "signals-only",
     "verdict": "unknown",
-    "summary": "Coverage is low (version tags could not be mapped; missing core sources: mapped_tags, releases, changelog, compare); verdict forced to unknown. Precomputed gallery entry (PyPI metadata diff only). Deterministic signals found 3 finding(s) for pytest 7.4.4 -> 8.0.0. Changelog, PR, and issue text were NOT analyzed (deterministic signals-only mode; no LLM synthesis ran).",
+    "summary": "Verdict is unknown because GitHub sources were not collected (PyPI metadata diff only). Deterministic signals found 3 finding(s) for pytest 7.4.4 -> 8.0.0. Changelog, PR, and issue text were NOT analyzed (deterministic signals-only mode; no LLM synthesis ran).",
     "verification": "skipped",
     "verification_reason": null,
     "signals_status": "ok",
@@ -121,13 +121,13 @@
         "issues"
       ],
       "is_low_coverage": true,
-      "low_coverage_reason": "version tags could not be mapped; missing core sources: mapped_tags, releases, changelog, compare",
+      "low_coverage_reason": "GitHub sources were not collected",
       "truncated": false,
       "truncation_notes": []
     },
     "not_found": [
       "Changelog, PR, and issue text were NOT analyzed (deterministic signals-only mode; no LLM synthesis ran).",
-      "GitHub releases, changelog, compare, PRs, issues, and AST API diff require a live/BYOK run."
+      "GitHub sources were not collected (releases, changelog, compare, PRs, issues, and AST API diff require a live or BYOK run)."
     ],
     "impact": null,
     "run_trace": null

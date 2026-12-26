@@ -4,7 +4,11 @@ import html
 from urllib.parse import urlparse
 
 from app.report.schema import UpgradeReport, Verdict
-from app.report.signals_only import SIGNALS_ONLY_NOT_ANALYZED_NOTE
+from app.report.signals_only import (
+    SIGNALS_ONLY_NOT_ANALYZED_NOTE,
+    SIGNALS_ONLY_REGRESSIONS_NOTE,
+    split_signals_only_sources,
+)
 
 _VERDICT_COLORS: dict[Verdict, str] = {
     "low": "#2e7d32",
@@ -113,14 +117,49 @@ def render_report_html(
         else "<p>No breaking findings reported.</p>"
     )
 
+    if report.mode == "signals-only" and not report.regressions:
+        regressions_html = f"<p>{html.escape(SIGNALS_ONLY_REGRESSIONS_NOTE)}</p>"
+    elif report.regressions:
+        reg_rows: list[str] = []
+        for reg in report.regressions:
+            href = _safe_href(reg.url)
+            link_part = f' (<a href="{href}" rel="noopener noreferrer">{href}</a>)' if href else ""
+            reg_rows.append(
+                f"<li><strong>[{html.escape(reg.status)}]</strong> "
+                f"{html.escape(reg.summary)}{link_part}</li>"
+            )
+        regressions_html = f"<ul>{''.join(reg_rows)}</ul>"
+    else:
+        regressions_html = "<p>No post-release regressions reported.</p>"
+
     steps_html = (
         "<ol>" + "".join(f"<li>{html.escape(s)}</li>" for s in report.recommended_steps) + "</ol>"
         if report.recommended_steps
         else "<p>None.</p>"
     )
 
-    found_src = html.escape(", ".join(report.coverage.sources_found) or "none")
-    missing_src = html.escape(", ".join(report.coverage.sources_missing) or "none")
+    if report.mode == "signals-only":
+        analyzed, collected_unread, not_collected = split_signals_only_sources(report.coverage)
+        cov_parts = [
+            f"<strong>Sources analyzed (deterministic):</strong> {html.escape(', '.join(analyzed))}"
+        ]
+        if collected_unread:
+            cov_parts.append(
+                f"<strong>Collected, not analyzed (unread):</strong> "
+                f"{html.escape(', '.join(collected_unread))}"
+            )
+        if not_collected:
+            cov_parts.append(
+                f"<strong>Sources not collected:</strong> {html.escape(', '.join(not_collected))}"
+            )
+        coverage_html = f"<p>{'<br>'.join(cov_parts)}</p>"
+    else:
+        found_src = html.escape(", ".join(report.coverage.sources_found) or "none")
+        missing_src = html.escape(", ".join(report.coverage.sources_missing) or "none")
+        coverage_html = (
+            f"<p><strong>Sources found:</strong> {found_src}<br>"
+            f"<strong>Sources missing:</strong> {missing_src}</p>"
+        )
 
     signals_banner = ""
     if report.mode == "signals-only":
@@ -161,10 +200,9 @@ def render_report_html(
         f"{signals_banner}"
         f"<h2>Summary</h2><p>{summary}</p>"
         f"<h2>Findings ({len(report.findings)})</h2>{findings_html}"
+        f"<h2>Post-Release Regressions</h2>{regressions_html}"
         f"<h2>Recommended Steps</h2>{steps_html}"
-        f"<h2>Coverage</h2>"
-        f"<p><strong>Sources found:</strong> {found_src}<br>"
-        f"<strong>Sources missing:</strong> {missing_src}</p>"
+        f"<h2>Coverage</h2>{coverage_html}"
         f"<h2>Not Found / Not Analyzed</h2>{not_found_html}"
         "</body></html>"
     )

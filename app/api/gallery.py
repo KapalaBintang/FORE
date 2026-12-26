@@ -19,6 +19,20 @@ class GalleryEntry:
     report: UpgradeReport
 
 
+def _gallery_sort_key(entry: GalleryEntry) -> tuple[int, int, str]:
+    """Sort snapshot reports with findings first, then other reports with findings, then empty."""
+    rep = entry.report
+    finding_count = len(rep.findings)
+    is_snapshot_based = bool(rep.coverage.sources_found)
+    if finding_count > 0 and is_snapshot_based:
+        tier = 0
+    elif finding_count > 0:
+        tier = 1
+    else:
+        tier = 2
+    return (tier, -finding_count, entry.slug)
+
+
 class StaticGallery:
     """Read-only static store of precomputed popular upgrade reports (zero LLM calls)."""
 
@@ -50,7 +64,7 @@ class StaticGallery:
 
     def list_items(self) -> list[GallerySummaryItem]:
         items: list[GallerySummaryItem] = []
-        for entry in self._entries.values():
+        for entry in sorted(self._entries.values(), key=_gallery_sort_key):
             rep = entry.report
             items.append(
                 GallerySummaryItem(

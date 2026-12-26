@@ -1,7 +1,13 @@
 import { useState } from "react";
 import { Link } from "react-router-dom";
 import { resolveApiUrl } from "../lib/api";
-import { formatReportMarkdown, formatStepsChecklist, sortFindings } from "../lib/markdown";
+import {
+  formatReportMarkdown,
+  formatStepsChecklist,
+  SIGNALS_ONLY_REGRESSIONS_NOTE,
+  sortFindings,
+  splitSignalsOnlySources,
+} from "../lib/markdown";
 import type { Finding, UpgradeReport } from "../types/api";
 import { ImpactResultsPanel } from "./ImpactResultsPanel";
 import { SafeMarkdown, sanitizeExternalHref } from "./SafeMarkdown";
@@ -380,9 +386,15 @@ export function ReportView({
             id="regressions-heading"
             className="text-lg font-semibold text-slate-900 dark:text-slate-100"
           >
-            Post-Release Regressions ({report.regressions.length})
+            {isSignalsOnly && report.regressions.length === 0
+              ? "Post-Release Regressions"
+              : `Post-Release Regressions (${report.regressions.length})`}
           </h2>
-          {report.regressions.length === 0 ? (
+          {isSignalsOnly && report.regressions.length === 0 ? (
+            <p className="text-sm text-slate-600 dark:text-slate-400">
+              {SIGNALS_ONLY_REGRESSIONS_NOTE}
+            </p>
+          ) : report.regressions.length === 0 ? (
             <p className="text-sm text-slate-600 dark:text-slate-400">
               No post-release regressions reported.
             </p>
@@ -463,45 +475,110 @@ export function ReportView({
             Source Coverage
           </h2>
           <div className="space-y-2 text-xs">
-            <div>
-              <span className="font-semibold text-slate-700 dark:text-slate-300">
-                Sources found:
-              </span>
-              <div className="mt-1 flex flex-wrap gap-1.5">
-                {report.coverage.sources_found.length === 0 ? (
-                  <span className="text-slate-500">none</span>
-                ) : (
-                  report.coverage.sources_found.map((src) => (
-                    <span
-                      key={src}
-                      className="rounded-full border border-emerald-300 bg-emerald-50 px-2.5 py-0.5 font-mono text-emerald-900 dark:border-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-200"
-                    >
-                      {src}
-                    </span>
-                  ))
-                )}
-              </div>
-            </div>
+            {isSignalsOnly ? (
+              (() => {
+                const { analyzed, collectedUnread, notCollected } = splitSignalsOnlySources(
+                  report.coverage,
+                );
+                return (
+                  <>
+                    <div>
+                      <span className="font-semibold text-slate-700 dark:text-slate-300">
+                        Sources analyzed (deterministic):
+                      </span>
+                      <div className="mt-1 flex flex-wrap gap-1.5">
+                        {analyzed.map((src) => (
+                          <span
+                            key={src}
+                            className="rounded-full border border-emerald-300 bg-emerald-50 px-2.5 py-0.5 font-mono text-emerald-900 dark:border-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-200"
+                          >
+                            {src}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
 
-            <div>
-              <span className="font-semibold text-slate-700 dark:text-slate-300">
-                Sources missing:
-              </span>
-              <div className="mt-1 flex flex-wrap gap-1.5">
-                {report.coverage.sources_missing.length === 0 ? (
-                  <span className="text-slate-500">none</span>
-                ) : (
-                  report.coverage.sources_missing.map((src) => (
-                    <span
-                      key={src}
-                      className="rounded-full border border-slate-300 bg-slate-100 px-2.5 py-0.5 font-mono text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
-                    >
-                      {src}
-                    </span>
-                  ))
-                )}
-              </div>
-            </div>
+                    {collectedUnread.length > 0 && (
+                      <div>
+                        <span className="font-semibold text-slate-700 dark:text-slate-300">
+                          Collected, not analyzed (unread):
+                        </span>
+                        <div className="mt-1 flex flex-wrap gap-1.5">
+                          {collectedUnread.map((src) => (
+                            <span
+                              key={src}
+                              className="rounded-full border border-amber-300 bg-amber-50 px-2.5 py-0.5 font-mono text-amber-950 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-200"
+                            >
+                              {src}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {notCollected.length > 0 && (
+                      <div>
+                        <span className="font-semibold text-slate-700 dark:text-slate-300">
+                          Sources not collected:
+                        </span>
+                        <div className="mt-1 flex flex-wrap gap-1.5">
+                          {notCollected.map((src) => (
+                            <span
+                              key={src}
+                              className="rounded-full border border-slate-300 bg-slate-100 px-2.5 py-0.5 font-mono text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                            >
+                              {src}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </>
+                );
+              })()
+            ) : (
+              <>
+                <div>
+                  <span className="font-semibold text-slate-700 dark:text-slate-300">
+                    Sources found:
+                  </span>
+                  <div className="mt-1 flex flex-wrap gap-1.5">
+                    {report.coverage.sources_found.length === 0 ? (
+                      <span className="text-slate-500">none</span>
+                    ) : (
+                      report.coverage.sources_found.map((src) => (
+                        <span
+                          key={src}
+                          className="rounded-full border border-emerald-300 bg-emerald-50 px-2.5 py-0.5 font-mono text-emerald-900 dark:border-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-200"
+                        >
+                          {src}
+                        </span>
+                      ))
+                    )}
+                  </div>
+                </div>
+
+                <div>
+                  <span className="font-semibold text-slate-700 dark:text-slate-300">
+                    Sources missing:
+                  </span>
+                  <div className="mt-1 flex flex-wrap gap-1.5">
+                    {report.coverage.sources_missing.length === 0 ? (
+                      <span className="text-slate-500">none</span>
+                    ) : (
+                      report.coverage.sources_missing.map((src) => (
+                        <span
+                          key={src}
+                          className="rounded-full border border-slate-300 bg-slate-100 px-2.5 py-0.5 font-mono text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                        >
+                          {src}
+                        </span>
+                      ))
+                    )}
+                  </div>
+                </div>
+              </>
+            )}
 
             {report.coverage.is_low_coverage && report.coverage.low_coverage_reason && (
               <p className="rounded-md bg-slate-100 p-2 text-slate-800 dark:bg-slate-800 dark:text-slate-200">

@@ -17,6 +17,23 @@ SIGNALS_ONLY_NOT_ANALYZED_NOTE = (
     "(deterministic signals-only mode; no LLM synthesis ran)."
 )
 
+SIGNALS_ONLY_REGRESSIONS_NOTE = (
+    "Not analyzed (signals-only mode does not read post-release issues)."
+)
+
+SIGNALS_ONLY_UNREAD_SOURCES: frozenset[str] = frozenset({"releases", "changelog", "prs", "issues"})
+
+
+def split_signals_only_sources(coverage: Coverage) -> tuple[list[str], list[str], list[str]]:
+    """Split coverage into (analyzed, collected_unread, not_collected) for signals-only reports."""
+    analyzed = [
+        "pypi_metadata",
+        *[src for src in coverage.sources_found if src not in SIGNALS_ONLY_UNREAD_SOURCES],
+    ]
+    collected_unread = [src for src in coverage.sources_found if src in SIGNALS_ONLY_UNREAD_SOURCES]
+    not_collected = list(coverage.sources_missing)
+    return analyzed, collected_unread, not_collected
+
 
 def build_signals_only_report(
     *,

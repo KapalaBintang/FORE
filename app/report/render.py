@@ -1,5 +1,9 @@
 from app.guardrails.redaction import redact_output_text
 from app.report.schema import UpgradeReport
+from app.report.signals_only import (
+    SIGNALS_ONLY_REGRESSIONS_NOTE,
+    split_signals_only_sources,
+)
 
 _SEVERITY_RANK = {"high": 0, "medium": 1, "low": 2}
 _MAX_RENDERED_SUPPORTING_EVIDENCE = 5
@@ -88,7 +92,9 @@ def render_report_markdown(report: UpgradeReport) -> str:
             lines.append(f"- `{item.file_path}`: {item.description}{ev_part}")
 
     lines.extend(["", "## Regressions"])
-    if not report.regressions:
+    if report.mode == "signals-only" and not report.regressions:
+        lines.append(f"- {SIGNALS_ONLY_REGRESSIONS_NOTE}")
+    elif not report.regressions:
         lines.append("- None reported.")
     else:
         for reg in report.regressions:
@@ -102,10 +108,18 @@ def render_report_markdown(report: UpgradeReport) -> str:
             lines.append(f"- [ ] {step}")
 
     lines.extend(["", "## Coverage"])
-    found = ", ".join(report.coverage.sources_found) or "none"
-    missing = ", ".join(report.coverage.sources_missing) or "none"
-    lines.append(f"- **Sources found:** {found}")
-    lines.append(f"- **Sources missing:** {missing}")
+    if report.mode == "signals-only":
+        analyzed, collected_unread, not_collected = split_signals_only_sources(report.coverage)
+        lines.append(f"- **Sources analyzed (deterministic):** {', '.join(analyzed)}")
+        if collected_unread:
+            lines.append(f"- **Collected, not analyzed (unread):** {', '.join(collected_unread)}")
+        if not_collected:
+            lines.append(f"- **Sources not collected:** {', '.join(not_collected)}")
+    else:
+        found = ", ".join(report.coverage.sources_found) or "none"
+        missing = ", ".join(report.coverage.sources_missing) or "none"
+        lines.append(f"- **Sources found:** {found}")
+        lines.append(f"- **Sources missing:** {missing}")
     if report.coverage.is_low_coverage and report.coverage.low_coverage_reason:
         lines.append(f"- **Low coverage reason:** {report.coverage.low_coverage_reason}")
     if report.coverage.truncation_notes:

@@ -1,10 +1,30 @@
-import type { Finding, UpgradeReport } from "../types/api";
+import type { Coverage, Finding, UpgradeReport } from "../types/api";
 
 const SEVERITY_RANK: Record<string, number> = {
   high: 0,
   medium: 1,
   low: 2,
 };
+
+export const SIGNALS_ONLY_REGRESSIONS_NOTE =
+  "Not analyzed (signals-only mode does not read post-release issues).";
+
+const SIGNALS_ONLY_UNREAD_SOURCES = new Set(["releases", "changelog", "prs", "issues"]);
+
+export function splitSignalsOnlySources(coverage: Coverage): {
+  analyzed: string[];
+  collectedUnread: string[];
+  notCollected: string[];
+} {
+  return {
+    analyzed: [
+      "pypi_metadata",
+      ...coverage.sources_found.filter((src) => !SIGNALS_ONLY_UNREAD_SOURCES.has(src)),
+    ],
+    collectedUnread: coverage.sources_found.filter((src) => SIGNALS_ONLY_UNREAD_SOURCES.has(src)),
+    notCollected: [...coverage.sources_missing],
+  };
+}
 
 export function sortFindings(findings: Finding[]): Finding[] {
   return [...findings].sort((a, b) => {
@@ -72,7 +92,9 @@ export function formatReportMarkdown(report: UpgradeReport): string {
   }
 
   lines.push("", "## Regressions");
-  if (report.regressions.length === 0) {
+  if (report.mode === "signals-only" && report.regressions.length === 0) {
+    lines.push(`- ${SIGNALS_ONLY_REGRESSIONS_NOTE}`);
+  } else if (report.regressions.length === 0) {
     lines.push("- None reported.");
   } else {
     for (const reg of report.regressions) {
@@ -83,8 +105,19 @@ export function formatReportMarkdown(report: UpgradeReport): string {
   lines.push("", "## Recommended steps", formatStepsChecklist(report.recommended_steps));
 
   lines.push("", "## Coverage");
-  lines.push(`- **Sources found:** ${report.coverage.sources_found.join(", ") || "none"}`);
-  lines.push(`- **Sources missing:** ${report.coverage.sources_missing.join(", ") || "none"}`);
+  if (report.mode === "signals-only") {
+    const { analyzed, collectedUnread, notCollected } = splitSignalsOnlySources(report.coverage);
+    lines.push(`- **Sources analyzed (deterministic):** ${analyzed.join(", ")}`);
+    if (collectedUnread.length > 0) {
+      lines.push(`- **Collected, not analyzed (unread):** ${collectedUnread.join(", ")}`);
+    }
+    if (notCollected.length > 0) {
+      lines.push(`- **Sources not collected:** ${notCollected.join(", ")}`);
+    }
+  } else {
+    lines.push(`- **Sources found:** ${report.coverage.sources_found.join(", ") || "none"}`);
+    lines.push(`- **Sources missing:** ${report.coverage.sources_missing.join(", ") || "none"}`);
+  }
   if (report.coverage.is_low_coverage && report.coverage.low_coverage_reason) {
     lines.push(`- **Low coverage reason:** ${report.coverage.low_coverage_reason}`);
   }
