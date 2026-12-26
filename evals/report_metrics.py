@@ -4,12 +4,13 @@ import math
 import re
 from collections.abc import Mapping, Sequence
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from app.agent.context import estimate_tokens_conservative
 from app.agent.dedup import normalize_symbol
 from app.ingestion.models import IngestedCase
 from app.llm.base import ChatMessage, LLMClient
+from app.llm.exceptions import StructuredOutputError
 from app.report.schema import Finding, UpgradeReport, Verdict
 from app.retrieval.urls import normalize_url
 from evals.judges import (
@@ -68,6 +69,8 @@ class ReportCaseMetrics(BaseModel):
     symbol_recall: float | None = None
     supported_citations: int = 0
     total_findings_checked: int = 0
+    unjudged_citations: int = 0
+    unjudged_finding_ids: list[str] = Field(default_factory=list)
     citation_accuracy: float | None = None
     grounded_findings: int = 0
     groundedness_rate: float | None = None
@@ -100,6 +103,7 @@ class ReportSummaryMetrics(BaseModel):
     mean_symbol_recall: float | None = None
     hidden_finding_recall: float | None = None
     mean_citation_accuracy: float | None = None
+    total_unjudged_citations: int = 0
     mean_groundedness_rate: float | None = None
     mean_step_groundedness_rate: float | None = None
     verdict_match_rate: float | None = None
@@ -874,15 +878,15 @@ def prepare_citation_judge_batches(
     return batches, deterministic_verdicts
 
 
-def _run_batched_citation_check(
+def _run_batched_citation_check_detailed(
     findings: Sequence[Finding],
     evidence_by_url: Mapping[str, str],
     judge_llm: LLMClient,
     *,
     context_token_budget: int = 5000,
-) -> tuple[list[CitationVerdict], int]:
+) -> tuple[list[CitationVerdict], int, list[str]]:
     if not findings:
-        return [], 0
+        return [], 0, []
 
     batches, deterministic_verdicts = prepare_citation_judge_batches(
         findings,
@@ -891,29 +895,54 @@ def _run_batched_citation_check(
     )
 
     calls = 0
+    unjudged_set: set[str] = set()
     if batches:
         system_prompt = load_judge_prompt(CITATION_CHECK_PROMPT_VERSION)
-        for batch in batches:
+
+        def _judge_batch(batch: list[dict[str, object]]) -> None:
+            nonlocal calls
             messages = [
                 ChatMessage(role="system", content=system_prompt),
                 ChatMessage(role="user", content=json.dumps({"items": batch}, indent=2)),
             ]
-            response = judge_llm.chat(
-                messages,
-                response_schema=BatchedCitationCheckResult,
-                temperature=0.0,
-            )
             calls += 1
-            parsed = (
-                response.parsed
-                if isinstance(response.parsed, BatchedCitationCheckResult)
-                else BatchedCitationCheckResult.model_validate_json(response.text)
-            )
+            try:
+                response = judge_llm.chat(
+                    messages,
+                    response_schema=BatchedCitationCheckResult,
+                    temperature=0.0,
+                )
+                parsed = (
+                    response.parsed
+                    if isinstance(response.parsed, BatchedCitationCheckResult)
+                    else BatchedCitationCheckResult.model_validate_json(response.text)
+                )
+            except (StructuredOutputError, json.JSONDecodeError, ValidationError):
+                if len(batch) > 1:
+                    mid = len(batch) // 2
+                    _judge_batch(batch[:mid])
+                    _judge_batch(batch[mid:])
+                    return
+                fid = str(batch[0]["finding_id"])
+                unjudged_set.add(fid)
+                deterministic_verdicts[fid] = CitationVerdict(
+                    finding_id=fid,
+                    supported=False,
+                    justification="unjudged: structured output validation failed after retry.",
+                )
+                return
+
             for verdict in parsed.results:
                 deterministic_verdicts[verdict.finding_id] = verdict
 
+        for batch in batches:
+            _judge_batch(batch)
+
     ordered_verdicts: list[CitationVerdict] = []
+    ordered_unjudged: list[str] = []
     for finding in findings:
+        if finding.id in unjudged_set:
+            ordered_unjudged.append(finding.id)
         verdict = deterministic_verdicts.get(
             finding.id,
             CitationVerdict(
@@ -923,7 +952,23 @@ def _run_batched_citation_check(
             ),
         )
         ordered_verdicts.append(verdict)
-    return ordered_verdicts, calls
+    return ordered_verdicts, calls, ordered_unjudged
+
+
+def _run_batched_citation_check(
+    findings: Sequence[Finding],
+    evidence_by_url: Mapping[str, str],
+    judge_llm: LLMClient,
+    *,
+    context_token_budget: int = 5000,
+) -> tuple[list[CitationVerdict], int]:
+    verdicts, calls, _ = _run_batched_citation_check_detailed(
+        findings,
+        evidence_by_url,
+        judge_llm,
+        context_token_budget=context_token_budget,
+    )
+    return verdicts, calls
 
 
 def compute_case_symbol_recall(
@@ -953,22 +998,30 @@ def compute_case_symbol_recall(
 def compute_case_groundedness(
     report: UpgradeReport,
     citation_verdicts: Sequence[CitationVerdict],
+    *,
+    unjudged_finding_ids: Sequence[str] = (),
 ) -> tuple[int, float | None, int, float | None]:
     """Compute finding and recommended-step groundedness rates for one report."""
     verdict_by_id = {v.finding_id: v for v in citation_verdicts}
+    unjudged_set = set(unjudged_finding_ids)
     grounded_findings = 0
     symbol_not_found_count = 0
+    judged_count = 0
 
     for finding in report.findings:
         if finding.grounding == "symbol_not_found":
             symbol_not_found_count += 1
+            if finding.id not in unjudged_set:
+                judged_count += 1
             continue
+        if finding.id in unjudged_set:
+            continue
+        judged_count += 1
         verdict = verdict_by_id.get(finding.id)
         if verdict is not None and verdict.supported:
             grounded_findings += 1
 
-    reported_count = len(report.findings)
-    groundedness_rate = round(grounded_findings / reported_count, 4) if reported_count > 0 else None
+    groundedness_rate = round(grounded_findings / judged_count, 4) if judged_count > 0 else None
 
     checkable_steps = [
         s for s in report.step_grounding if s.grounding in ("grounded", "symbol_not_found")
@@ -991,7 +1044,7 @@ def evaluate_report_case(
     context_token_budget: int = 5000,
 ) -> ReportCaseMetrics:
     match_result, match_calls = _run_batched_finding_match(case, report, judge_llm)
-    citation_verdicts, citation_calls = _run_batched_citation_check(
+    citation_verdicts, citation_calls, unjudged_ids = _run_batched_citation_check_detailed(
         report.findings,
         evidence_by_url,
         judge_llm,
@@ -1022,14 +1075,17 @@ def evaluate_report_case(
         case, report
     )
 
-    supported_citations = sum(1 for v in citation_verdicts if v.supported)
-    citation_accuracy = (supported_citations / reported_count) if reported_count > 0 else None
+    unjudged_set = set(unjudged_ids)
+    judged_verdicts = [v for v in citation_verdicts if v.finding_id not in unjudged_set]
+    judged_count = len(judged_verdicts)
+    supported_citations = sum(1 for v in judged_verdicts if v.supported)
+    citation_accuracy = (supported_citations / judged_count) if judged_count > 0 else None
     (
         grounded_findings,
         groundedness_rate,
         symbol_not_found_count,
         step_groundedness_rate,
-    ) = compute_case_groundedness(report, citation_verdicts)
+    ) = compute_case_groundedness(report, citation_verdicts, unjudged_finding_ids=unjudged_ids)
 
     control_pass: bool | None = None
     if case.category == "minor_control":
@@ -1057,7 +1113,9 @@ def evaluate_report_case(
         matched_symbol_count=matched_symbol_count,
         symbol_recall=symbol_recall,
         supported_citations=supported_citations,
-        total_findings_checked=reported_count,
+        total_findings_checked=judged_count,
+        unjudged_citations=len(unjudged_ids),
+        unjudged_finding_ids=unjudged_ids,
         citation_accuracy=(round(citation_accuracy, 4) if citation_accuracy is not None else None),
         grounded_findings=grounded_findings,
         groundedness_rate=groundedness_rate,
@@ -1126,6 +1184,7 @@ def aggregate_report_metrics(results: Sequence[ReportCaseMetrics]) -> ReportSumm
         mean_symbol_recall=_mean_or_none(symbol_recalls),
         hidden_finding_recall=_mean_or_none(hidden_recalls),
         mean_citation_accuracy=_mean_or_none(citations),
+        total_unjudged_citations=sum(r.unjudged_citations for r in results),
         mean_groundedness_rate=_mean_or_none(grounded_rates),
         mean_step_groundedness_rate=_mean_or_none(step_grounded_rates),
         verdict_match_rate=_mean_or_none(verdicts),

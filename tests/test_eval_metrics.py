@@ -754,3 +754,153 @@ def test_citation_judge_batches_many_findings_without_shrinking_budget_to_120_to
             # Each snippet must preserve substantially more than the old 120-token (~300-char) cap.
             assert len(snip) > 600
     assert len(seen_ids) == 30
+
+
+def test_citation_check_splits_batch_on_structured_output_error_and_excludes_unjudged() -> None:
+    import json
+
+    from app.llm.exceptions import StructuredOutputError
+    from evals.report_metrics import BatchedCitationCheckResult
+
+    class _FlakyBatchJudgeLLM:
+        """Fails StructuredOutputError on batch size >= 2 and on finding F3 even alone."""
+
+        def __init__(self) -> None:
+            self.seen_batches: list[list[str]] = []
+            self.seen_prompts: list[str] = []
+
+        def chat(
+            self,
+            messages: Sequence[ChatMessage | dict[str, Any]],
+            *,
+            tools: Sequence[dict[str, Any]] | None = None,
+            response_schema: type[BaseModel] | None = None,
+            temperature: float = 0.0,
+        ) -> LLMResponse:
+            _ = (tools, temperature)
+            user_msg = messages[-1]
+            content = user_msg.content if isinstance(user_msg, ChatMessage) else user_msg["content"]
+            payload = json.loads(content)
+
+            if response_schema is BatchedFindingMatchResult:
+                parsed: BaseModel = BatchedFindingMatchResult(
+                    gold_matches=[
+                        GoldMatchDecision(
+                            gold_index=0,
+                            matched=True,
+                            matched_finding_id="F1",
+                            justification="match",
+                        )
+                    ],
+                    reported_matches=[
+                        ReportedFindingDecision(
+                            finding_id="F1",
+                            matched=True,
+                            matched_gold_index=0,
+                            justification="match",
+                        )
+                    ],
+                )
+                return LLMResponse(
+                    text=parsed.model_dump_json(),
+                    usage=LLMUsage(prompt_tokens=50, completion_tokens=20),
+                    model="fake/judge:free",
+                    latency=0.01,
+                    cache_hit=False,
+                    parsed=parsed,
+                )
+
+            fids = [item["finding_id"] for item in payload["items"]]
+            self.seen_batches.append(fids)
+            self.seen_prompts.append(content)
+            # Fail when batch has >2 items, OR when F3 is in the batch (including alone).
+            if len(fids) > 2 or "F3" in fids:
+                raise StructuredOutputError(
+                    "Structured output validation failed after retry: Expecting value",
+                    requests_made=2,
+                )
+
+            results = [
+                CitationVerdict(
+                    finding_id=fid,
+                    supported=(fid != "F2"),
+                    justification="ok" if fid != "F2" else "unsupported",
+                )
+                for fid in fids
+            ]
+            parsed_cit = BatchedCitationCheckResult(results=results)
+            return LLMResponse(
+                text=parsed_cit.model_dump_json(),
+                usage=LLMUsage(prompt_tokens=60, completion_tokens=25),
+                model="fake/judge:free",
+                latency=0.01,
+                cache_hit=False,
+                parsed=parsed_cit,
+            )
+
+    case = EvalCase(
+        id="c-split",
+        package="demo",
+        from_version="1.0.0",
+        to_version="2.0.0",
+        category="major",
+        gold_findings=[
+            GoldFinding(
+                description="Change 1",
+                category="api_removed",
+                gold_source_urls=["https://github.com/org/demo/pull/1"],
+            )
+        ],
+        expected_verdict="high",
+    )
+    ev_map = {
+        f"https://github.com/org/demo/pull/{i}": f"PR #{i}: details for finding F{i}."
+        for i in range(1, 5)
+    }
+    report = UpgradeReport(
+        package="demo",
+        from_version="1.0.0",
+        to_version="2.0.0",
+        mode="baseline-b",
+        verdict="high",
+        summary="Changes found.",
+        findings=[
+            Finding(
+                id=f"F{i}",
+                category="api_removed",
+                severity="high",
+                description=f"Finding F{i} description.",
+                evidence=[f"https://github.com/org/demo/pull/{i}"],
+                grounding="grounded",
+            )
+            for i in range(1, 5)
+        ],
+        coverage=Coverage(sources_found=["mapped_tags", "releases", "changelog", "compare"]),
+    )
+
+    judge = _FlakyBatchJudgeLLM()
+    metrics = evaluate_report_case(case, report, ev_map, judge)
+
+    # 4-item batch failed -> split into [F1, F2] (ok) and [F3, F4] (fails -> F3 unjudged, F4 ok).
+    assert judge.seen_batches == [
+        ["F1", "F2", "F3", "F4"],
+        ["F1", "F2"],
+        ["F3", "F4"],
+        ["F3"],
+        ["F4"],
+    ]
+    assert metrics.unjudged_citations == 1
+    assert metrics.unjudged_finding_ids == ["F3"]
+    # 3 judged findings: F1 (supported), F2 (unsupported), F4 (supported); F3 excluded!
+    assert metrics.total_findings_checked == 3
+    assert metrics.supported_citations == 2
+    assert metrics.citation_accuracy == round(2 / 3, 4)
+    assert metrics.grounded_findings == 2
+    assert metrics.groundedness_rate == round(2 / 3, 4)
+
+    agg = aggregate_report_metrics([metrics])
+    assert agg.total_unjudged_citations == 1
+
+    # CitationVerdict schema stays unchanged so successful batch prompts/cache keys stay identical.
+    cit_schema_props = set(CitationVerdict.model_json_schema()["properties"])
+    assert cit_schema_props == {"finding_id", "supported", "justification"}
