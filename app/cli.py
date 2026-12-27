@@ -239,6 +239,121 @@ def quickcheck(
         typer.echo(render_quickcheck_text(result))
 
 
+async def _execute_scan(
+    settings: Settings,
+    *,
+    project_path: Path,
+    to_specs: list[str],
+    requirements_file: Path | None,
+    max_packages: int,
+    max_requests: int | None,
+    max_files: int | None,
+    use_cache: bool,
+) -> Any:
+    from app.quickcheck import QuickcheckLimits, default_quickcheck_limits
+    from app.scan import run_project_scan
+
+    token = settings.github_token.get_secret_value() if settings.github_token else None
+    defaults = default_quickcheck_limits(has_github_token=bool(token and token.strip()))
+    limits = QuickcheckLimits(
+        max_github_requests=max_requests
+        if max_requests is not None
+        else defaults.max_github_requests,
+        max_files=max_files if max_files is not None else defaults.max_files,
+        max_bytes_per_file=settings.snapshot_max_bytes_per_file,
+        max_total_bytes=settings.snapshot_max_total_bytes,
+    )
+    return await run_project_scan(
+        project_path,
+        to_specs=to_specs,
+        requirements_file=requirements_file,
+        max_packages=max_packages,
+        github_token=token,
+        limits=limits,
+        use_cache=use_cache,
+        python_versions=settings.python_versions,
+    )
+
+
+@app.command()
+def scan(
+    path: Annotated[
+        Path,
+        typer.Argument(help="Local project directory containing Python source files."),
+    ] = Path("."),
+    to: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--to",
+            help="Target PACKAGE==VERSION to check against pinned FROM (repeatable).",
+        ),
+    ] = None,
+    requirements: Annotated[
+        Path | None,
+        typer.Option(
+            "--requirements",
+            help="Explicit requirements.txt or pyproject.toml file to read pinned FROM versions.",
+        ),
+    ] = None,
+    max_packages: Annotated[
+        int,
+        typer.Option("--max-packages", min=1, help="Maximum number of packages to check per run."),
+    ] = 5,
+    max_requests: Annotated[
+        int | None,
+        typer.Option(
+            "--max-requests",
+            min=1,
+            help="Maximum GitHub API requests per package (default 30 anonymous / 100 with token).",
+        ),
+    ] = None,
+    max_files: Annotated[
+        int | None,
+        typer.Option(
+            "--max-files",
+            min=1,
+            help="Maximum changed public .py files per package (default 15 / 30 with token).",
+        ),
+    ] = None,
+    output_format: Annotated[
+        Literal["text", "markdown", "json"],
+        typer.Option("--format", help="Output format: text (default), markdown, or json."),
+    ] = "text",
+    no_cache: Annotated[
+        bool,
+        typer.Option(
+            "--no-cache", help="Disable local disk cache for fetched public GitHub files."
+        ),
+    ] = False,
+) -> None:
+    """Scan a local Python project for upgrade risks (source code never leaves the machine)."""
+    from app.scan import render_scan_markdown, render_scan_text
+
+    settings = get_settings()
+    try:
+        result = asyncio.run(
+            _execute_scan(
+                settings,
+                project_path=path,
+                to_specs=list(to or []),
+                requirements_file=requirements,
+                max_packages=max_packages,
+                max_requests=max_requests,
+                max_files=max_files,
+                use_cache=not no_cache,
+            )
+        )
+    except Exception as exc:
+        _handle_cli_error(exc, (IngestionError, ImpactScanError, ValueError))
+
+    if output_format == "json":
+        typer.echo(result.model_dump_json(indent=2))
+    elif output_format == "markdown":
+        typer.echo(render_scan_markdown(result))
+    else:
+        typer.echo(render_scan_text(result))
+
+
 async def _execute_ingest(
     settings: Settings,
     package: str,
