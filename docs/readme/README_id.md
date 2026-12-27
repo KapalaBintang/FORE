@@ -88,7 +88,7 @@ jobs:
 
 ## Contoh
 
-Kedua contoh di bawah ini merupakan hasil eksekusi nyata di virtual environment bersih tanpa `.env` dan tanpa `GITHUB_TOKEN`.
+Kedua contoh di bawah ini merupakan hasil eksekusi nyata tanpa panggilan LLM (Contoh 1 dijalankan dengan `GITHUB_TOKEN` untuk cakupan AST GitHub penuh; Contoh 2 dijalankan secara anonim tanpa token).
 
 ### 1. Memindai proyek lokal sebelum upgrade `httpx` (`0.27.0` -> `0.28.0`)
 
@@ -96,8 +96,8 @@ Kedua contoh di bawah ini merupakan hasil eksekusi nyata di virtual environment 
 repo-analyst scan examples/sample-httpx-app --to httpx==0.28.0
 ```
 
-- **Hasil:** `Verdict: HIGH (signals-only)` — menandai `client.py:5 [httpx.Client.__init__] call passes affected keyword argument 'proxies'` (1 baris terdampak ditemukan, 7 temuan lain dipisah pada `No usage found`; 32 permintaan dalam 24.15 detik; peringatan cakupan parsial muncul di atas setelah menyentuh batas anonim 30 permintaan).
-- **Sumber rujukan:** [`httpx/_client.py#L1363` (0.27.0)](https://github.com/encode/httpx/blob/0.27.0/httpx/_client.py#L1363) -> [`httpx/_client.py#L1355` (0.28.0)](https://github.com/encode/httpx/blob/0.28.0/httpx/_client.py#L1355).
+- **Hasil:** `Verdict: HIGH (signals-only)` — menandai `client.py:5 [httpx.Client.__init__] call passes affected keyword argument 'proxies'` (`Affected code lines (1)`, `7` temuan lain dipisah pada `No usage found`; cakupan AST penuh dalam `40` permintaan — `2` PyPI, `38` GitHub — selama `36.23` detik).
+- **Sumber rujukan:** [`httpx/_client.py#L1363` (0.27.0)](https://github.com/encode/httpx/blob/0.27.0/httpx/_client.py#L1363) -> [`httpx/_client.py#L1355` (0.28.0)](https://github.com/encode/httpx/blob/0.28.0/httpx/_client.py#L1355), dan [`httpx/_client.py#L618` (0.27.0)](https://github.com/encode/httpx/blob/0.27.0/httpx/_client.py#L618) -> [`httpx/_client.py#L641` (0.28.0)](https://github.com/encode/httpx/blob/0.28.0/httpx/_client.py#L641).
 
 ### 2. Pemeriksaan cepat paket (`iniconfig` `1.1.1` -> `2.0.0`)
 

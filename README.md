@@ -88,7 +88,7 @@ jobs:
 
 ## Examples
 
-Both examples below are real runs executed in a clean virtual environment with no `.env` and no `GITHUB_TOKEN`.
+Both examples below are real runs executed with zero LLM calls (Example 1 ran with `GITHUB_TOKEN` for full GitHub AST coverage; Example 2 ran anonymously with no token).
 
 ### 1. Scan a local project before upgrading `httpx` (`0.27.0` -> `0.28.0`)
 
@@ -96,8 +96,8 @@ Both examples below are real runs executed in a clean virtual environment with n
 repo-analyst scan examples/sample-httpx-app --to httpx==0.28.0
 ```
 
-- **Result:** `Verdict: HIGH (signals-only)` — flagged `client.py:5 [httpx.Client.__init__] call passes affected keyword argument 'proxies'` (1 affected line found, 7 unaffected findings separated under `No usage found`; 32 requests in 24.15s; top partial-coverage warning shown after hitting the anonymous 30-request cap).
-- **Cited sources:** [`httpx/_client.py#L1363` (0.27.0)](https://github.com/encode/httpx/blob/0.27.0/httpx/_client.py#L1363) -> [`httpx/_client.py#L1355` (0.28.0)](https://github.com/encode/httpx/blob/0.28.0/httpx/_client.py#L1355).
+- **Result:** `Verdict: HIGH (signals-only)` — flagged `client.py:5 [httpx.Client.__init__] call passes affected keyword argument 'proxies'` (`Affected code lines (1)`, `7` unaffected findings separated under `No usage found`; full AST coverage in `40` requests — `2` PyPI, `38` GitHub — in `36.23s`).
+- **Cited sources:** [`httpx/_client.py#L1363` (0.27.0)](https://github.com/encode/httpx/blob/0.27.0/httpx/_client.py#L1363) -> [`httpx/_client.py#L1355` (0.28.0)](https://github.com/encode/httpx/blob/0.28.0/httpx/_client.py#L1355), and [`httpx/_client.py#L618` (0.27.0)](https://github.com/encode/httpx/blob/0.27.0/httpx/_client.py#L618) -> [`httpx/_client.py#L641` (0.28.0)](https://github.com/encode/httpx/blob/0.28.0/httpx/_client.py#L641).
 
 ### 2. Quickcheck a package upgrade (`iniconfig` `1.1.1` -> `2.0.0`)
 
