@@ -62,7 +62,7 @@ export function ModelPicker({
       <div>
         <label
           htmlFor="settings-model-input"
-          className="block text-sm font-medium text-slate-900 dark:text-slate-100"
+          className="block text-sm font-medium text-[#0A0A0A] dark:text-white"
         >
           Model ID
         </label>
@@ -77,10 +77,10 @@ export function ModelPicker({
               ? "Leave blank for server default or pick a free model below"
               : "Required for non-OpenRouter providers")
           }
-          className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+          className="mt-1 block w-full rounded-xl border border-black/15 bg-white px-3 py-2 text-sm text-[#0A0A0A] placeholder:text-black/35 dark:border-white/15 dark:bg-[#0D0D0D] dark:text-white dark:placeholder:text-white/35"
           aria-describedby="settings-model-help"
         />
-        <p id="settings-model-help" className="mt-1 text-xs text-slate-600 dark:text-slate-400">
+        <p id="settings-model-help" className="mt-1 text-xs text-black/60 dark:text-white/60">
           {isOpenRouter
             ? "Pick a free model below or enter any OpenRouter model ID. The openrouter/free auto-router is rejected for reproducibility."
             : `Enter a model ID supported by ${providerSpec?.label ?? provider} (e.g. ${
@@ -88,26 +88,26 @@ export function ModelPicker({
               }).`}
         </p>
         {isAutoRouter && (
-          <p role="alert" className="mt-1 text-xs font-medium text-red-700 dark:text-red-400">
+          <p role="alert" className="mt-1 text-xs font-medium text-[#E8651A]">
             <code>openrouter/free</code> is rejected by the API. Choose an explicit model ID instead.
           </p>
         )}
       </div>
 
       {isOpenRouter && (
-        <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-900/60">
+        <div className="rounded-xl border border-black/10 bg-[#FAF9F6] p-3.5 dark:border-white/12 dark:bg-[#0D0D0D]">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-700 dark:text-slate-300">
+            <h3 className="text-xs font-semibold uppercase tracking-wide text-black/70 dark:text-white/70">
               OpenRouter free models (from GET /v1/models)
             </h3>
             {stale && (
-              <span className="rounded bg-amber-100 px-2 py-0.5 text-xs font-medium text-amber-800 dark:bg-amber-950 dark:text-amber-200">
+              <span className="rounded-full bg-[#E8651A]/15 px-2.5 py-0.5 text-xs font-medium text-[#E8651A]">
                 Stale cache
               </span>
             )}
           </div>
 
-          <div className="mt-2 flex flex-wrap items-center gap-3">
+          <div className="mt-2.5 flex flex-wrap items-center gap-3">
             <label htmlFor="model-filter" className="sr-only">
               Filter models
             </label>
@@ -117,21 +117,21 @@ export function ModelPicker({
               value={filterText}
               onChange={(e) => setFilterText(e.target.value)}
               placeholder="Filter free models..."
-              className="min-w-0 flex-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              className="min-w-0 flex-1 rounded-full border border-black/15 bg-white px-3 py-1.5 text-xs text-[#0A0A0A] dark:border-white/15 dark:bg-[#141414] dark:text-white"
             />
-            <label className="inline-flex items-center gap-1.5 text-xs text-slate-700 dark:text-slate-300">
+            <label className="inline-flex items-center gap-1.5 text-xs text-black/75 dark:text-white/75">
               <input
                 type="checkbox"
                 checked={toolsOnly}
                 onChange={(e) => setToolsOnly(e.target.checked)}
-                className="rounded border-slate-300 text-sky-600"
+                className="rounded border-black/30 accent-[#E8651A]"
               />
               Tool support only
             </label>
           </div>
 
           {isLoading && (
-            <p className="mt-3 text-xs text-slate-600 dark:text-slate-400" role="status">
+            <p className="mt-3 text-xs text-black/60 dark:text-white/60" role="status">
               Loading free models from <code>/v1/models</code>...
             </p>
           )}
@@ -139,14 +139,14 @@ export function ModelPicker({
           {errorMessage && (
             <div
               role="alert"
-              className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-100"
+              className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#E8651A] bg-[#E8651A]/10 px-3 py-2 text-xs text-[#0A0A0A] dark:text-white"
             >
               <span>Could not load model list ({errorMessage}). You can still type a model ID above.</span>
               {onRetry && (
                 <button
                   type="button"
                   onClick={onRetry}
-                  className="rounded border border-amber-600 px-2 py-0.5 font-medium hover:bg-amber-100 dark:hover:bg-amber-900"
+                  className="rounded-full border border-[#E8651A] px-2.5 py-0.5 font-medium text-[#E8651A] hover:bg-[#E8651A] hover:text-white"
                 >
                   Retry
                 </button>
@@ -155,7 +155,7 @@ export function ModelPicker({
           )}
 
           {!isLoading && !errorMessage && filteredModels.length === 0 && (
-            <p className="mt-3 text-xs text-slate-600 dark:text-slate-400">
+            <p className="mt-3 text-xs text-black/60 dark:text-white/60">
               No models match your filter.
             </p>
           )}
@@ -173,28 +173,28 @@ export function ModelPicker({
                       type="button"
                       onClick={() => onSelectModel(model.id)}
                       aria-pressed={isSelected}
-                      className={`flex w-full flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2 text-left text-xs transition ${
+                      className={`flex w-full flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 text-left text-xs transition ${
                         isSelected
-                          ? "border-sky-600 bg-sky-50 text-sky-950 dark:border-sky-400 dark:bg-sky-950/60 dark:text-sky-100"
-                          : "border-slate-200 bg-white text-slate-800 hover:border-slate-300 hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-200 dark:hover:border-slate-700"
+                          ? "border-[#E8651A] bg-[#E8651A]/10 text-[#0A0A0A] dark:bg-[#E8651A]/20 dark:text-white"
+                          : "border-black/10 bg-white text-[#0A0A0A] hover:border-black/30 dark:border-white/12 dark:bg-[#141414] dark:text-white dark:hover:border-white/30"
                       }`}
                     >
                       <span className="break-all font-mono font-medium">{model.id}</span>
                       <span className="flex shrink-0 flex-wrap items-center gap-1.5">
-                        <span className="rounded bg-slate-200 px-1.5 py-0.5 text-[11px] font-medium text-slate-800 dark:bg-slate-800 dark:text-slate-200">
+                        <span className="rounded-full bg-black/6 px-2 py-0.5 text-[11px] font-medium text-black/80 dark:bg-white/10 dark:text-white/80">
                           {formatContextLength(model.context_length)}
                         </span>
                         <span
-                          className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${
+                          className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
                             model.supports_tools
-                              ? "bg-emerald-100 text-emerald-900 dark:bg-emerald-950 dark:text-emerald-200"
-                              : "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400"
+                              ? "bg-[#0A0A0A] text-white dark:bg-white dark:text-[#0A0A0A]"
+                              : "bg-black/5 text-black/50 dark:bg-white/8 dark:text-white/50"
                           }`}
                         >
                           {model.supports_tools ? "Tools" : "No tools"}
                         </span>
                         {model.supports_structured_output && (
-                          <span className="rounded bg-sky-100 px-1.5 py-0.5 text-[11px] font-medium text-sky-900 dark:bg-sky-950 dark:text-sky-200">
+                          <span className="rounded-full bg-[#E8651A]/15 px-2 py-0.5 text-[11px] font-medium text-[#E8651A]">
                             JSON
                           </span>
                         )}

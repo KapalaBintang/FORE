@@ -39,7 +39,7 @@ interface SafeMarkdownProps {
 export function SafeMarkdown({ content, className }: SafeMarkdownProps) {
   return (
     <div
-      className={`space-y-2 text-sm leading-relaxed text-slate-800 dark:text-slate-200 ${
+      className={`space-y-2 text-sm leading-relaxed text-black/80 dark:text-white/85 ${
         className ?? ""
       }`}
     >
@@ -50,31 +50,31 @@ export function SafeMarkdown({ content, className }: SafeMarkdownProps) {
           a: ({ href, children }) => {
             const safe = sanitizeExternalHref(href);
             if (!safe) {
-              return <span className="text-slate-600 dark:text-slate-400">{children}</span>;
+              return <span className="text-black/60 dark:text-white/60">{children}</span>;
             }
             return (
               <a
                 href={safe}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="break-all font-medium text-sky-700 underline decoration-sky-400/70 underline-offset-2 hover:text-sky-900 dark:text-sky-400 dark:hover:text-sky-200"
+                className="break-all font-medium text-[#E8651A] underline decoration-[#E8651A]/60 underline-offset-2 hover:text-[#C85210] dark:hover:text-[#FF8B42]"
               >
                 {children}
               </a>
             );
           },
           img: ({ alt }) => (
-            <span className="inline-block rounded bg-slate-100 px-1.5 py-0.5 text-xs text-slate-600 dark:bg-slate-800 dark:text-slate-400">
+            <span className="inline-block rounded bg-black/5 px-1.5 py-0.5 text-xs text-black/60 dark:bg-white/10 dark:text-white/60">
               [remote image blocked{alt ? `: ${alt}` : ""}]
             </span>
           ),
           code: ({ children }) => (
-            <code className="rounded bg-slate-100 px-1 py-0.5 text-xs text-slate-900 dark:bg-slate-800 dark:text-slate-100">
+            <code className="rounded bg-black/6 px-1 py-0.5 text-xs text-[#0A0A0A] dark:bg-white/10 dark:text-white">
               {children}
             </code>
           ),
           pre: ({ children }) => (
-            <pre className="overflow-x-auto rounded-lg bg-slate-100 p-3 text-xs text-slate-900 dark:bg-slate-900 dark:text-slate-100">
+            <pre className="overflow-x-auto rounded-xl bg-black/5 p-3 text-xs text-[#0A0A0A] dark:bg-white/8 dark:text-white">
               {children}
             </pre>
           ),

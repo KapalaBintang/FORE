@@ -3,9 +3,9 @@ import { applyThemePreference, loadThemePreference, type ThemePreference } from 
 
 const ORDER: ThemePreference[] = ["system", "light", "dark"];
 const LABELS: Record<ThemePreference, string> = {
-  system: "Theme: Auto",
-  light: "Theme: Light",
-  dark: "Theme: Dark",
+  system: "Auto",
+  light: "Light",
+  dark: "Dark",
 };
 
 export function ThemeToggle() {
@@ -33,7 +33,7 @@ export function ThemeToggle() {
       type="button"
       onClick={cycle}
       aria-label={`Switch color theme (currently ${pref})`}
-      className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+      className="rounded-full border border-black/15 bg-white px-3 py-1.5 text-xs font-medium text-[#0A0A0A] transition hover:border-[#E8651A] hover:text-[#E8651A] dark:border-white/20 dark:bg-[#141414] dark:text-white dark:hover:border-[#E8651A] dark:hover:text-[#E8651A]"
     >
       {LABELS[pref]}
     </button>

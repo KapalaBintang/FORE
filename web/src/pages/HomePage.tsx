@@ -1,8 +1,9 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { useState, type FormEvent } from "react";
+import { useRef, useState, type FormEvent } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { ErrorBanner } from "../components/ErrorBanner";
 import { ImpactScanForm, type SourceSnippet } from "../components/ImpactScanForm";
+import { LandingHero } from "../components/LandingHero";
 import { useKeySettings } from "../context/KeyContext";
 import { createReportJob, fetchHealth } from "../lib/api";
 
@@ -45,9 +46,29 @@ const EXAMPLE_CASES: ExampleCase[] = [
   },
 ];
 
+const THREE_MODES = [
+  {
+    num: "01",
+    title: "Browser BYOK & Gallery",
+    body: "Browse 16 precomputed reports or run deterministic signals with zero key. Add your own key in memory for full agentic synthesis.",
+  },
+  {
+    num: "02",
+    title: "Self-Host on Localhost",
+    body: "Run API, built UI, and Postgres on 127.0.0.1 with one command. Keep keys in .env and point to local OpenAI-compatible models.",
+  },
+  {
+    num: "03",
+    title: "Agent Skill + MCP",
+    body: "Connect 11 read-only MCP tools and SKILL.md directly to your own coding agent — zero LLM keys shared with any server.",
+  },
+];
+
 export function HomePage() {
   const navigate = useNavigate();
   const { hasApiKey, settings, getRequestHeaders } = useKeySettings();
+  const formSectionRef = useRef<HTMLElement | null>(null);
+  const pkgInputRef = useRef<HTMLInputElement | null>(null);
 
   const [pkg, setPkg] = useState("");
   const [fromVersion, setFromVersion] = useState("");
@@ -121,245 +142,292 @@ export function HomePage() {
     setFormError(null);
   };
 
+  const scrollToCheckForm = () => {
+    formSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    pkgInputRef.current?.focus();
+  };
+
   return (
-    <div className="space-y-8">
-      <section className="space-y-2">
-        <h1 className="text-3xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
-          Check Python Package Upgrade Risk
-        </h1>
-        <p className="max-w-3xl text-sm text-slate-600 dark:text-slate-400">
-          Analyze PyPI metadata, public AST diffs, GitHub releases, changelogs, merged PRs, and
-          post-release issues to surface cited breaking changes before you bump a dependency.
-        </p>
+    <div className="space-y-12">
+      <LandingHero
+        onStartCheck={scrollToCheckForm}
+        galleryCount={healthQuery.data?.gallery_count ?? 16}
+      />
+
+      {/* Editorial 3-Mode Feature Row */}
+      <section aria-label="Ways to run Upgrade Risk Analyst" className="grid gap-4 md:grid-cols-3">
+        {THREE_MODES.map((item) => (
+          <div
+            key={item.num}
+            className="rounded-2xl border border-black/10 bg-white p-5 shadow-xs dark:border-white/12 dark:bg-[#141414]"
+          >
+            <span className="font-mono text-xs font-bold text-[#E8651A]">{item.num}</span>
+            <h2 className="mt-2 font-editorial text-xl font-normal text-[#0A0A0A] dark:text-white">
+              {item.title}
+            </h2>
+            <p className="mt-1.5 text-xs leading-relaxed text-black/65 dark:text-white/65">
+              {item.body}
+            </p>
+          </div>
+        ))}
       </section>
 
-      {!hasApiKey && (
-        <div
-          role="note"
-          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-950 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-100"
-        >
-          <div className="max-w-2xl">
-            <p className="font-semibold">Running without an LLM key (deterministic signals only)</p>
-            <p className="mt-1 text-xs">
-              You can still run checks right now — the server will compute deterministic PyPI
-              metadata and AST public API diffs with zero LLM calls (changelog, PR, and issue text
-              will not be analyzed). For full agentic reports, add your own key or browse the
-              precomputed gallery.
+      {/* Interactive Check Section */}
+      <section
+        id="check-form"
+        ref={formSectionRef}
+        aria-labelledby="check-form-heading"
+        className="space-y-6 scroll-mt-24"
+      >
+        <div className="flex flex-wrap items-end justify-between gap-3">
+          <div>
+            <p className="font-mono text-xs font-semibold uppercase tracking-widest text-[#E8651A]">
+              Live Analysis
             </p>
-          </div>
-          <div className="flex flex-wrap gap-2">
-            <Link
-              to="/settings"
-              className="rounded-lg bg-amber-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-800 dark:bg-amber-500 dark:text-slate-950 dark:hover:bg-amber-400"
+            <h2
+              id="check-form-heading"
+              className="mt-1 font-editorial text-3xl font-normal text-[#0A0A0A] sm:text-4xl dark:text-white"
             >
-              Add API Key
-            </Link>
-            <Link
-              to="/gallery"
-              className="rounded-lg border border-amber-400 bg-white px-3 py-1.5 text-xs font-semibold text-amber-950 hover:bg-amber-100 dark:border-amber-700 dark:bg-slate-900 dark:text-amber-100"
-            >
-              Browse Gallery
-            </Link>
+              Check a Python package upgrade
+            </h2>
           </div>
+          <p className="max-w-md text-xs text-black/60 dark:text-white/60">
+            Enter a PyPI package and two versions, or pick an example case to run immediately.
+          </p>
         </div>
-      )}
 
-      <div className="grid gap-6 lg:grid-cols-3">
-        <form
-          onSubmit={handleSubmit}
-          noValidate
-          className="space-y-5 rounded-xl border border-slate-200 bg-white p-5 shadow-xs lg:col-span-2 dark:border-slate-800 dark:bg-slate-900"
-        >
-          <div className="grid gap-4 sm:grid-cols-3">
-            <div>
-              <label
-                htmlFor="check-package"
-                className="block text-sm font-medium text-slate-900 dark:text-slate-100"
-              >
-                Package (PyPI)
-              </label>
-              <input
-                id="check-package"
-                type="text"
-                required
-                value={pkg}
-                onChange={(e) => setPkg(e.target.value)}
-                placeholder="httpx"
-                className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-              />
+        {!hasApiKey && (
+          <div
+            role="note"
+            className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#E8651A]/45 bg-[#E8651A]/8 p-4 text-sm text-[#0A0A0A] dark:border-[#E8651A]/55 dark:bg-[#E8651A]/14 dark:text-white"
+          >
+            <div className="max-w-2xl">
+              <p className="font-semibold">
+                Running without an LLM key (deterministic signals only)
+              </p>
+              <p className="mt-1 text-xs text-black/75 dark:text-white/80">
+                You can still run checks right now — the server will compute deterministic PyPI
+                metadata and AST public API diffs with zero LLM calls (changelog, PR, and issue
+                text will not be analyzed). For full agentic reports, add your own key or browse
+                the precomputed gallery.
+              </p>
             </div>
-
-            <div>
-              <label
-                htmlFor="check-from"
-                className="block text-sm font-medium text-slate-900 dark:text-slate-100"
+            <div className="flex flex-wrap gap-2">
+              <Link
+                to="/settings"
+                className="rounded-full bg-[#0A0A0A] px-4 py-1.5 text-xs font-semibold text-white transition hover:bg-[#E8651A] dark:bg-white dark:text-[#0A0A0A] dark:hover:bg-[#E8651A] dark:hover:text-white"
               >
-                From version
-              </label>
-              <input
-                id="check-from"
-                type="text"
-                required
-                value={fromVersion}
-                onChange={(e) => setFromVersion(e.target.value)}
-                placeholder="0.27.0"
-                className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-sm text-slate-900 placeholder:text-slate-400 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-              />
-            </div>
-
-            <div>
-              <label
-                htmlFor="check-to"
-                className="block text-sm font-medium text-slate-900 dark:text-slate-100"
+                Add API Key
+              </Link>
+              <Link
+                to="/gallery"
+                className="rounded-full border border-black/20 bg-white px-4 py-1.5 text-xs font-semibold text-[#0A0A0A] transition hover:border-[#E8651A] hover:text-[#E8651A] dark:border-white/20 dark:bg-[#141414] dark:text-white"
               >
-                To version
-              </label>
-              <input
-                id="check-to"
-                type="text"
-                required
-                value={toVersion}
-                onChange={(e) => setToVersion(e.target.value)}
-                placeholder="0.28.0"
-                className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-sm text-slate-900 placeholder:text-slate-400 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-              />
+                Browse Gallery
+              </Link>
             </div>
           </div>
+        )}
 
-          <div className="grid gap-4 sm:grid-cols-2">
-            <div>
-              <label
-                htmlFor="check-repo"
-                className="block text-sm font-medium text-slate-900 dark:text-slate-100"
-              >
-                GitHub repo override (optional)
-              </label>
-              <input
-                id="check-repo"
-                type="text"
-                value={repo}
-                onChange={(e) => setRepo(e.target.value)}
-                placeholder="owner/repo (auto-detected from PyPI)"
-                className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 placeholder:text-slate-400 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-              />
-            </div>
-
-            <div className="flex items-end pb-2">
-              <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-700 dark:text-slate-300">
+        <div className="grid gap-6 lg:grid-cols-3">
+          <form
+            onSubmit={handleSubmit}
+            noValidate
+            className="space-y-5 rounded-2xl border border-black/10 bg-white p-6 shadow-xs lg:col-span-2 dark:border-white/12 dark:bg-[#141414]"
+          >
+            <div className="grid gap-4 sm:grid-cols-3">
+              <div>
+                <label
+                  htmlFor="check-package"
+                  className="block text-sm font-medium text-[#0A0A0A] dark:text-white"
+                >
+                  Package (PyPI)
+                </label>
                 <input
-                  type="checkbox"
-                  checked={signalsEnabled}
-                  onChange={(e) => setSignalsEnabled(e.target.checked)}
-                  className="rounded border-slate-300"
-                />
-                Include deterministic PyPI metadata &amp; AST API signals
-              </label>
-            </div>
-          </div>
-
-          <div className="border-t border-slate-200 pt-4 dark:border-slate-800">
-            <button
-              type="button"
-              onClick={() => setShowImpact((v) => !v)}
-              aria-expanded={showImpact}
-              className="text-sm font-medium text-sky-700 hover:text-sky-900 dark:text-sky-400 dark:hover:text-sky-200"
-            >
-              {showImpact
-                ? "- Hide optional impact scan (requirements / Python source)"
-                : "+ Add optional impact scan (paste requirements.txt or Python source)"}
-            </button>
-            {showImpact && (
-              <div className="mt-3">
-                <ImpactScanForm
-                  requirementsText={requirementsText}
-                  onRequirementsChange={setRequirementsText}
-                  sourceSnippets={sourceSnippets}
-                  onSourceSnippetsChange={setSourceSnippets}
-                  storeImpact={storeImpact}
-                  onStoreImpactChange={setStoreImpact}
+                  ref={pkgInputRef}
+                  id="check-package"
+                  type="text"
+                  required
+                  value={pkg}
+                  onChange={(e) => setPkg(e.target.value)}
+                  placeholder="httpx"
+                  className="mt-1 block w-full rounded-xl border border-black/15 bg-[#FAF9F6] px-3 py-2 text-sm text-[#0A0A0A] placeholder:text-black/35 dark:border-white/15 dark:bg-[#0D0D0D] dark:text-white dark:placeholder:text-white/35"
                 />
               </div>
-            )}
-          </div>
 
-          {formError && (
-            <p
-              role="alert"
-              className="rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-xs font-medium text-red-900 dark:border-red-900 dark:bg-red-950/60 dark:text-red-200"
-            >
-              {formError}
-            </p>
-          )}
+              <div>
+                <label
+                  htmlFor="check-from"
+                  className="block text-sm font-medium text-[#0A0A0A] dark:text-white"
+                >
+                  From version
+                </label>
+                <input
+                  id="check-from"
+                  type="text"
+                  required
+                  value={fromVersion}
+                  onChange={(e) => setFromVersion(e.target.value)}
+                  placeholder="0.27.0"
+                  className="mt-1 block w-full rounded-xl border border-black/15 bg-[#FAF9F6] px-3 py-2 font-mono text-sm text-[#0A0A0A] placeholder:text-black/35 dark:border-white/15 dark:bg-[#0D0D0D] dark:text-white dark:placeholder:text-white/35"
+                />
+              </div>
 
-          {submitMutation.isError && (
-            <ErrorBanner
-              error={submitMutation.error}
-              onRetry={() => submitMutation.mutate()}
-            />
-          )}
+              <div>
+                <label
+                  htmlFor="check-to"
+                  className="block text-sm font-medium text-[#0A0A0A] dark:text-white"
+                >
+                  To version
+                </label>
+                <input
+                  id="check-to"
+                  type="text"
+                  required
+                  value={toVersion}
+                  onChange={(e) => setToVersion(e.target.value)}
+                  placeholder="0.28.0"
+                  className="mt-1 block w-full rounded-xl border border-black/15 bg-[#FAF9F6] px-3 py-2 font-mono text-sm text-[#0A0A0A] placeholder:text-black/35 dark:border-white/15 dark:bg-[#0D0D0D] dark:text-white dark:placeholder:text-white/35"
+                />
+              </div>
+            </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-            <p className="text-xs text-slate-600 dark:text-slate-400">
-              Mode:{" "}
-              <strong className="text-slate-900 dark:text-slate-100">
-                {hasApiKey
-                  ? `Full BYOK agent (${settings.provider}${settings.model ? ` · ${settings.model}` : ""})`
-                  : "Deterministic signals-only"}
-              </strong>
-            </p>
-            <button
-              type="submit"
-              disabled={submitMutation.isPending}
-              className="rounded-lg bg-sky-700 px-5 py-2.5 text-sm font-semibold text-white hover:bg-sky-800 disabled:opacity-60 dark:bg-sky-500 dark:text-slate-950 dark:hover:bg-sky-400"
-            >
-              {submitMutation.isPending ? "Submitting..." : "Run Upgrade Check"}
-            </button>
-          </div>
-        </form>
+            <div className="grid gap-4 sm:grid-cols-2">
+              <div>
+                <label
+                  htmlFor="check-repo"
+                  className="block text-sm font-medium text-[#0A0A0A] dark:text-white"
+                >
+                  GitHub repo override (optional)
+                </label>
+                <input
+                  id="check-repo"
+                  type="text"
+                  value={repo}
+                  onChange={(e) => setRepo(e.target.value)}
+                  placeholder="owner/repo (auto-detected from PyPI)"
+                  className="mt-1 block w-full rounded-xl border border-black/15 bg-[#FAF9F6] px-3 py-2 font-mono text-xs text-[#0A0A0A] placeholder:text-black/35 dark:border-white/15 dark:bg-[#0D0D0D] dark:text-white dark:placeholder:text-white/35"
+                />
+              </div>
 
-        <aside
-          aria-labelledby="examples-heading"
-          className="space-y-3 rounded-xl border border-slate-200 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900"
-        >
-          <h2
-            id="examples-heading"
-            className="text-base font-semibold text-slate-900 dark:text-slate-100"
-          >
-            Example Cases
-          </h2>
-          <p className="text-xs text-slate-600 dark:text-slate-400">
-            Pre-fill the form to run a live check, or jump straight to a precomputed gallery report.
-          </p>
-          <ul className="space-y-2.5">
-            {EXAMPLE_CASES.map((ex) => (
-              <li
-                key={ex.slug}
-                className="rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950"
+              <div className="flex items-end pb-2">
+                <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-black/75 dark:text-white/75">
+                  <input
+                    type="checkbox"
+                    checked={signalsEnabled}
+                    onChange={(e) => setSignalsEnabled(e.target.checked)}
+                    className="rounded border-black/30 accent-[#E8651A]"
+                  />
+                  Include deterministic PyPI metadata &amp; AST API signals
+                </label>
+              </div>
+            </div>
+
+            <div className="border-t border-black/8 pt-4 dark:border-white/10">
+              <button
+                type="button"
+                onClick={() => setShowImpact((v) => !v)}
+                aria-expanded={showImpact}
+                className="text-sm font-medium text-[#E8651A] hover:text-[#C85210] dark:hover:text-[#FF8B42]"
               >
-                <div className="font-mono text-xs font-semibold text-slate-900 dark:text-slate-100">
-                  {ex.package} {ex.from} -&gt; {ex.to}
+                {showImpact
+                  ? "- Hide optional impact scan (requirements / Python source)"
+                  : "+ Add optional impact scan (paste requirements.txt or Python source)"}
+              </button>
+              {showImpact && (
+                <div className="mt-3">
+                  <ImpactScanForm
+                    requirementsText={requirementsText}
+                    onRequirementsChange={setRequirementsText}
+                    sourceSnippets={sourceSnippets}
+                    onSourceSnippetsChange={setSourceSnippets}
+                    storeImpact={storeImpact}
+                    onStoreImpactChange={setStoreImpact}
+                  />
                 </div>
-                <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">{ex.blurb}</p>
-                <div className="mt-2 flex flex-wrap gap-2">
-                  <button
-                    type="button"
-                    onClick={() => fillExample(ex)}
-                    className="rounded border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-800 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
-                  >
-                    Fill form
-                  </button>
-                  <Link
-                    to={`/gallery/${encodeURIComponent(ex.slug)}`}
-                    className="rounded border border-sky-300 bg-sky-50 px-2 py-1 text-[11px] font-medium text-sky-900 hover:bg-sky-100 dark:border-sky-800 dark:bg-sky-950/60 dark:text-sky-200"
-                  >
-                    View gallery report
-                  </Link>
-                </div>
-              </li>
-            ))}
-          </ul>
-        </aside>
-      </div>
+              )}
+            </div>
+
+            {formError && (
+              <p
+                role="alert"
+                className="rounded-xl border border-[#E8651A] bg-[#E8651A]/10 px-3.5 py-2 text-xs font-medium text-[#0A0A0A] dark:text-white"
+              >
+                {formError}
+              </p>
+            )}
+
+            {submitMutation.isError && (
+              <ErrorBanner
+                error={submitMutation.error}
+                onRetry={() => submitMutation.mutate()}
+              />
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+              <p className="text-xs text-black/60 dark:text-white/60">
+                Mode:{" "}
+                <strong className="text-[#0A0A0A] dark:text-white">
+                  {hasApiKey
+                    ? `Full BYOK agent (${settings.provider}${settings.model ? ` · ${settings.model}` : ""})`
+                    : "Deterministic signals-only"}
+                </strong>
+              </p>
+              <button
+                type="submit"
+                disabled={submitMutation.isPending}
+                className="rounded-full bg-[#0A0A0A] px-6 py-2.5 text-sm font-semibold text-white transition hover:bg-[#E8651A] disabled:opacity-60 dark:bg-white dark:text-[#0A0A0A] dark:hover:bg-[#E8651A] dark:hover:text-white"
+              >
+                {submitMutation.isPending ? "Submitting..." : "Run Upgrade Check"}
+              </button>
+            </div>
+          </form>
+
+          <aside
+            aria-labelledby="examples-heading"
+            className="space-y-3 rounded-2xl border border-black/10 bg-white p-5 shadow-xs dark:border-white/12 dark:bg-[#141414]"
+          >
+            <h3
+              id="examples-heading"
+              className="font-editorial text-xl font-normal text-[#0A0A0A] dark:text-white"
+            >
+              Example Cases
+            </h3>
+            <p className="text-xs text-black/60 dark:text-white/60">
+              Pre-fill the form to run a live check, or jump straight to a precomputed gallery
+              report.
+            </p>
+            <ul className="space-y-2.5">
+              {EXAMPLE_CASES.map((ex) => (
+                <li
+                  key={ex.slug}
+                  className="rounded-xl border border-black/10 bg-[#FAF9F6] p-3 dark:border-white/12 dark:bg-[#0D0D0D]"
+                >
+                  <div className="font-mono text-xs font-semibold text-[#0A0A0A] dark:text-white">
+                    {ex.package} {ex.from} -&gt; {ex.to}
+                  </div>
+                  <p className="mt-1 text-xs text-black/60 dark:text-white/60">{ex.blurb}</p>
+                  <div className="mt-2.5 flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() => fillExample(ex)}
+                      className="rounded-full border border-black/15 bg-white px-2.5 py-1 text-[11px] font-medium text-[#0A0A0A] transition hover:border-[#E8651A] hover:text-[#E8651A] dark:border-white/15 dark:bg-[#141414] dark:text-white"
+                    >
+                      Fill form
+                    </button>
+                    <Link
+                      to={`/gallery/${encodeURIComponent(ex.slug)}`}
+                      className="rounded-full bg-[#0A0A0A] px-2.5 py-1 text-[11px] font-medium text-white transition hover:bg-[#E8651A] dark:bg-white dark:text-[#0A0A0A] dark:hover:bg-[#E8651A] dark:hover:text-white"
+                    >
+                      View gallery report
+                    </Link>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          </aside>
+        </div>
+      </section>
     </div>
   );
 }

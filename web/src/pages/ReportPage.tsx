@@ -36,6 +36,9 @@ export function ReportPage() {
       if (status === "completed" || status === "failed") {
         return false;
       }
+      if (streamStatus === "completed" || streamStatus === "failed") {
+        return 200;
+      }
       return pollFallback ? 2000 : false;
     },
     retry: 1,
@@ -77,7 +80,7 @@ export function ReportPage() {
     return (
       <div className="space-y-4">
         <ErrorBanner error="Missing report ID." />
-        <Link to="/" className="text-sm font-medium text-sky-700 underline dark:text-sky-400">
+        <Link to="/" className="text-sm font-medium text-[#E8651A] underline">
           Back to Home
         </Link>
       </div>
@@ -88,7 +91,7 @@ export function ReportPage() {
     return (
       <div className="space-y-4">
         <ErrorBanner error={jobQuery.error} onRetry={() => void jobQuery.refetch()} />
-        <Link to="/" className="text-sm font-medium text-sky-700 underline dark:text-sky-400">
+        <Link to="/" className="text-sm font-medium text-[#E8651A] underline">
           Back to Home
         </Link>
       </div>
@@ -105,7 +108,7 @@ export function ReportPage() {
           error={effectiveError ?? "The analysis job failed."}
           onRetry={() => void jobQuery.refetch()}
         />
-        <Link to="/" className="text-sm font-medium text-sky-700 underline dark:text-sky-400">
+        <Link to="/" className="text-sm font-medium text-[#E8651A] underline">
           Start a new check
         </Link>
       </div>
@@ -133,37 +136,37 @@ export function ReportPage() {
     <section
       aria-live="polite"
       aria-busy="true"
-      className="mx-auto max-w-3xl space-y-5 rounded-xl border border-slate-200 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-slate-900"
+      className="mx-auto max-w-3xl space-y-5 rounded-2xl border border-black/10 bg-white p-6 shadow-xs dark:border-white/12 dark:bg-[#141414]"
     >
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-xl font-bold text-slate-900 dark:text-slate-100">
-            Analyzing <code>{titlePkg}</code>
+          <h1 className="font-editorial text-2xl font-normal text-[#0A0A0A] dark:text-white">
+            Analyzing <code className="font-mono text-xl font-semibold">{titlePkg}</code>
             {titleFrom && titleTo ? ` ${titleFrom} -> ${titleTo}` : ""}
           </h1>
-          <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">
+          <p className="mt-1 text-xs text-black/60 dark:text-white/60">
             Job <code>{id}</code> · Mode: <code>{jobData?.mode ?? streamMode}</code> · Status:{" "}
-            <strong className="uppercase">{effectiveStatus}</strong>
+            <strong className="uppercase text-[#E8651A]">{effectiveStatus}</strong>
           </p>
         </div>
         <span
           aria-hidden="true"
-          className="inline-block h-5 w-5 animate-spin rounded-full border-2 border-sky-600 border-t-transparent dark:border-sky-400"
+          className="inline-block h-5 w-5 animate-spin rounded-full border-2 border-[#E8651A] border-t-transparent"
         />
       </div>
 
       {(jobData?.notice ?? navState?.created?.notice) && (
-        <p className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-950 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-100">
+        <p className="rounded-xl border border-[#E8651A]/40 bg-[#E8651A]/8 px-3.5 py-2 text-xs text-[#0A0A0A] dark:text-white">
           {jobData?.notice ?? navState?.created?.notice}
         </p>
       )}
 
       <div>
-        <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+        <h2 className="text-sm font-semibold text-[#0A0A0A] dark:text-white">
           Live Progress (SSE)
         </h2>
         {nodes.length === 0 ? (
-          <p className="mt-2 text-xs text-slate-600 dark:text-slate-400">
+          <p className="mt-2 text-xs text-black/60 dark:text-white/60">
             Waiting for the first pipeline stage...
             {pollFallback ? " (Polling fallback active)" : ""}
           </p>
@@ -172,13 +175,13 @@ export function ReportPage() {
             {nodes.map((step, idx) => (
               <li
                 key={`${step.node}-${idx}`}
-                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs dark:border-slate-800 dark:bg-slate-950"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-black/10 bg-[#FAF9F6] px-3.5 py-2 text-xs dark:border-white/12 dark:bg-[#0D0D0D]"
               >
-                <span className="font-mono font-medium text-slate-900 dark:text-slate-100">
+                <span className="font-mono font-medium text-[#0A0A0A] dark:text-white">
                   {step.node}
                 </span>
-                <span className="flex items-center gap-3 text-slate-600 dark:text-slate-400">
-                  <span className="rounded bg-slate-200 px-1.5 py-0.5 font-medium uppercase text-slate-800 dark:bg-slate-800 dark:text-slate-200">
+                <span className="flex items-center gap-3 text-black/60 dark:text-white/60">
+                  <span className="rounded-full bg-[#0A0A0A] px-2 py-0.5 font-medium uppercase text-white dark:bg-white dark:text-[#0A0A0A]">
                     {step.status}
                   </span>
                   <span>{step.elapsed_s.toFixed(1)}s</span>

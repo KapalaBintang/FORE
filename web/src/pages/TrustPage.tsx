@@ -4,28 +4,35 @@ export function TrustPage() {
   return (
     <div className="mx-auto max-w-3xl space-y-6">
       <div>
-        <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
+        <p className="font-mono text-xs font-semibold uppercase tracking-widest text-[#E8651A]">
+          Security &amp; Privacy
+        </p>
+        <h1 className="mt-1 font-editorial text-4xl font-normal text-[#0A0A0A] dark:text-white">
           How Your Key and Code Are Handled
         </h1>
-        <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
+        <p className="mt-1.5 text-sm text-black/65 dark:text-white/65">
           Sending an API key to any remote server is a trust decision. Here is the exact lifecycle
           of your credentials and pasted code — and how to self-host so your keys never leave your
           own machine.
         </p>
       </div>
 
-      <section className="space-y-2 rounded-xl border border-slate-200 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900">
-        <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
-          1. In Your Browser
+      <section className="space-y-2 rounded-2xl border border-black/10 bg-white p-6 shadow-xs dark:border-white/12 dark:bg-[#141414]">
+        <h2 className="text-lg font-semibold text-[#0A0A0A] dark:text-white">
+          <span className="mr-2 font-mono text-sm text-[#E8651A]">01</span>In Your Browser
         </h2>
-        <ul className="list-disc space-y-1.5 pl-5 text-sm text-slate-700 dark:text-slate-300">
+        <ul className="list-disc space-y-1.5 pl-5 text-sm text-black/75 dark:text-white/75">
           <li>
             <strong>Memory only by default:</strong> Keys live strictly in tab memory and disappear
             on refresh or tab close.
           </li>
           <li>
             <strong>Optional sessionStorage:</strong> Only used if you explicitly choose tab-session
-            storage in <Link to="/settings" className="text-sky-700 underline dark:text-sky-400">Settings</Link>.
+            storage in{" "}
+            <Link to="/settings" className="text-[#E8651A] underline">
+              Settings
+            </Link>
+            .
           </li>
           <li>
             <strong>Explicit localStorage opt-in:</strong> Never enabled by default; requires
@@ -33,9 +40,10 @@ export function TrustPage() {
           </li>
           <li>
             <strong>Never in URLs or logs:</strong> Keys are sent exclusively in HTTP headers (
-            <code>X-LLM-Api-Key</code>, <code>X-GitHub-Token</code>) on <code>POST /v1/reports</code>.
-            The API rejects any query parameter named <code>api_key</code>, <code>token</code>, or{" "}
-            <code>secret</code> with <code>400 secret_in_query</code>.
+            <code>X-LLM-Api-Key</code>, <code>X-GitHub-Token</code>) on{" "}
+            <code>POST /v1/reports</code>. The API rejects any query parameter named{" "}
+            <code>api_key</code>, <code>token</code>, or <code>secret</code> with{" "}
+            <code>400 secret_in_query</code>.
           </li>
           <li>
             <strong>No analytics or third-party scripts:</strong> Zero trackers, zero third-party
@@ -44,11 +52,11 @@ export function TrustPage() {
         </ul>
       </section>
 
-      <section className="space-y-2 rounded-xl border border-slate-200 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900">
-        <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
-          2. On the API Server
+      <section className="space-y-2 rounded-2xl border border-black/10 bg-white p-6 shadow-xs dark:border-white/12 dark:bg-[#141414]">
+        <h2 className="text-lg font-semibold text-[#0A0A0A] dark:text-white">
+          <span className="mr-2 font-mono text-sm text-[#E8651A]">02</span>On the API Server
         </h2>
-        <ul className="list-disc space-y-1.5 pl-5 text-sm text-slate-700 dark:text-slate-300">
+        <ul className="list-disc space-y-1.5 pl-5 text-sm text-black/75 dark:text-white/75">
           <li>
             <strong>Ephemeral RAM-only handling:</strong> Your key is held in memory strictly for
             the single report job and cleared in a <code>finally:</code> block.
@@ -72,11 +80,12 @@ export function TrustPage() {
         </ul>
       </section>
 
-      <section className="space-y-2 rounded-xl border border-slate-200 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900">
-        <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
-          3. Pasted Requirements and Python Source Code
+      <section className="space-y-2 rounded-2xl border border-black/10 bg-white p-6 shadow-xs dark:border-white/12 dark:bg-[#141414]">
+        <h2 className="text-lg font-semibold text-[#0A0A0A] dark:text-white">
+          <span className="mr-2 font-mono text-sm text-[#E8651A]">03</span>Pasted Requirements and
+          Python Source Code
         </h2>
-        <ul className="list-disc space-y-1.5 pl-5 text-sm text-slate-700 dark:text-slate-300">
+        <ul className="list-disc space-y-1.5 pl-5 text-sm text-black/75 dark:text-white/75">
           <li>
             Impact scanning uses deterministic Python AST parsing in memory <em>after</em> the
             agent graph finishes.
@@ -93,19 +102,20 @@ export function TrustPage() {
         </ul>
       </section>
 
-      <section className="space-y-2 rounded-xl border border-slate-200 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900">
-        <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
-          4. Don&apos;t Want to Send Keys Over the Network? Self-Host Instead
+      <section className="space-y-2 rounded-2xl border border-black/10 bg-white p-6 shadow-xs dark:border-white/12 dark:bg-[#141414]">
+        <h2 className="text-lg font-semibold text-[#0A0A0A] dark:text-white">
+          <span className="mr-2 font-mono text-sm text-[#E8651A]">04</span>Don&apos;t Want to Send
+          Keys Over the Network? Self-Host Instead
         </h2>
-        <p className="text-sm text-slate-700 dark:text-slate-300">
+        <p className="text-sm text-black/75 dark:text-white/75">
           Run the API and built frontend locally with your key in <code>.env</code>:
         </p>
-        <pre className="overflow-x-auto rounded-lg bg-slate-100 p-3 text-xs text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+        <pre className="overflow-x-auto rounded-xl bg-[#0A0A0A] p-3.5 text-xs text-white dark:bg-[#080808]">
           {`SELF_HOST=true uv run repo-analyst serve --host 127.0.0.1 --port 8000`}
         </pre>
-        <p className="text-xs text-slate-600 dark:text-slate-400">
+        <p className="text-xs text-black/60 dark:text-white/60">
           Or run without any LLM key at all: browse the{" "}
-          <Link to="/gallery" className="text-sky-700 underline dark:text-sky-400">
+          <Link to="/gallery" className="text-[#E8651A] underline">
             precomputed Gallery
           </Link>{" "}
           or submit deterministic signals-only checks.

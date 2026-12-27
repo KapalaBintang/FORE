@@ -14,40 +14,53 @@ export function Layout({ children }: { children: ReactNode }) {
   const { hasApiKey, settings } = useKeySettings();
 
   return (
-    <div className="flex min-h-screen flex-col bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+    <div className="flex min-h-screen flex-col bg-[#FAF9F6] text-[#0A0A0A] dark:bg-[#0A0A0A] dark:text-white">
       <a
         href="#main-content"
-        className="sr-only focus:not-sr-only focus:fixed focus:left-3 focus:top-3 focus:z-50 focus:rounded-lg focus:bg-sky-700 focus:px-3 py-2 focus:text-sm focus:font-semibold focus:text-white"
+        className="sr-only focus:not-sr-only focus:fixed focus:left-3 focus:top-3 focus:z-50 focus:rounded-full focus:bg-[#E8651A] focus:px-4 focus:py-2 focus:text-sm focus:font-semibold focus:text-white"
       >
         Skip to main content
       </a>
 
-      <header className="border-b border-slate-200 bg-white/95 backdrop-blur-xs dark:border-slate-800 dark:bg-slate-900/95">
-        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6">
+      <header className="sticky top-0 z-30 border-b border-black/8 bg-[#FAF9F6]/90 backdrop-blur-md dark:border-white/10 dark:bg-[#0A0A0A]/90">
+        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 px-4 py-3.5 sm:px-6">
+          {/* Mindly-inspired clean wordmark with #E8651A flame spark */}
           <Link
             to="/"
-            className="flex items-center gap-2 font-semibold tracking-tight text-slate-900 dark:text-slate-100"
+            className="flex items-center gap-2 text-lg font-bold tracking-tight text-[#0A0A0A] dark:text-white"
           >
             <span
               aria-hidden="true"
-              className="inline-flex h-7 w-7 items-center justify-center rounded-md bg-slate-900 text-xs font-bold text-sky-400 dark:bg-sky-500/20 dark:text-sky-300"
+              className="inline-flex h-7 w-7 items-center justify-center rounded-full bg-[#0A0A0A] text-[#E8651A] dark:bg-white dark:text-[#0A0A0A]"
             >
-              UR
+              <svg viewBox="0 0 20 20" className="h-4 w-4" fill="none">
+                <path
+                  d="M10 2.5C11.8 5 14 6.7 14 9.3C14 11.5 12.2 13 10 13C7.8 13 6 11.5 6 9.3C6 7.5 7.2 6.2 8.1 5.3C8.1 6.5 8.8 7.2 9.4 7.4C9.2 5.7 9.4 4 10 2.5Z"
+                  fill="#E8651A"
+                />
+                <path d="M8.5 13.8H11.5L11 18H9L8.5 13.8Z" fill="currentColor" />
+              </svg>
             </span>
-            <span>Upgrade Risk Analyst</span>
+            <span>
+              FORE<span className="text-[#E8651A]">°</span>
+            </span>
           </Link>
 
-          <nav aria-label="Primary navigation" className="flex flex-wrap items-center gap-1 sm:gap-2">
+          {/* Centered Floating Pill Nav (Mindly style) */}
+          <nav
+            aria-label="Primary navigation"
+            className="flex flex-wrap items-center gap-1 rounded-full border border-black/10 bg-white/85 p-1 shadow-xs dark:border-white/12 dark:bg-[#141414]/90"
+          >
             {NAV_ITEMS.map((item) => (
               <NavLink
                 key={item.to}
                 to={item.to}
                 end={item.end}
                 className={({ isActive }) =>
-                  `rounded-lg px-3 py-1.5 text-sm font-medium transition ${
+                  `rounded-full px-3.5 py-1.5 text-xs font-medium transition sm:text-sm ${
                     isActive
-                      ? "bg-sky-100 text-sky-900 dark:bg-sky-950 dark:text-sky-200"
-                      : "text-slate-700 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white"
+                      ? "bg-[#0A0A0A] text-white shadow-xs dark:bg-white dark:text-[#0A0A0A]"
+                      : "text-black/70 hover:text-[#0A0A0A] dark:text-white/70 dark:hover:text-white"
                   }`
                 }
               >
@@ -56,13 +69,14 @@ export function Layout({ children }: { children: ReactNode }) {
             ))}
           </nav>
 
+          {/* Right Status Pill + Theme Toggle */}
           <div className="flex items-center gap-2">
             <Link
               to="/settings"
-              className={`rounded-full border px-2.5 py-1 text-xs font-medium ${
+              className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition ${
                 hasApiKey
-                  ? "border-emerald-300 bg-emerald-50 text-emerald-900 dark:border-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-200"
-                  : "border-slate-300 bg-slate-100 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                  ? "bg-[#E8651A] text-white hover:bg-[#C85210]"
+                  : "bg-[#0A0A0A] text-white hover:bg-[#E8651A] dark:bg-white dark:text-[#0A0A0A] dark:hover:bg-[#E8651A] dark:hover:text-white"
               }`}
               title="Manage API key settings"
             >
@@ -73,24 +87,27 @@ export function Layout({ children }: { children: ReactNode }) {
         </div>
       </header>
 
-      <main id="main-content" className="mx-auto w-full max-w-6xl flex-1 px-4 py-6 sm:px-6 sm:py-8">
+      <main id="main-content" className="mx-auto w-full max-w-6xl flex-1 px-4 py-6 sm:px-6 sm:py-10">
         {children}
       </main>
 
-      <footer className="border-t border-slate-200 bg-white py-5 text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
+      <footer className="border-t border-black/8 bg-white py-6 text-xs text-black/60 dark:border-white/10 dark:bg-[#0D0D0D] dark:text-white/60">
         <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 px-4 sm:px-6">
-          <p>
-            Upgrade Risk Analyst — Read-only cited upgrade risk analysis for Python packages. No
-            analytics, no third-party scripts.
+          <p className="flex items-center gap-2">
+            <span className="inline-block h-2 w-2 rounded-full bg-[#E8651A]" aria-hidden="true" />
+            <span>
+              FORE — Upgrade Risk Analyst. Read-only cited analysis for Python packages. No
+              analytics, no third-party scripts.
+            </span>
           </p>
-          <div className="flex items-center gap-4">
-            <Link to="/gallery" className="hover:underline">
+          <div className="flex items-center gap-4 font-medium text-[#0A0A0A] dark:text-white">
+            <Link to="/gallery" className="hover:text-[#E8651A]">
               Gallery
             </Link>
-            <Link to="/settings" className="hover:underline">
+            <Link to="/settings" className="hover:text-[#E8651A]">
               BYOK Settings
             </Link>
-            <Link to="/trust" className="hover:underline">
+            <Link to="/trust" className="hover:text-[#E8651A]">
               How your key is handled
             </Link>
           </div>

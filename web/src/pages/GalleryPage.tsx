@@ -25,7 +25,8 @@ export function GalleryPage() {
         return false;
       }
       if (q) {
-        const hay = `${item.package} ${item.from_version} ${item.to_version} ${item.summary}`.toLowerCase();
+        const hay =
+          `${item.package} ${item.from_version} ${item.to_version} ${item.summary}`.toLowerCase();
         if (!hay.includes(q)) {
           return false;
         }
@@ -38,10 +39,13 @@ export function GalleryPage() {
     <div className="space-y-6">
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
+          <p className="font-mono text-xs font-semibold uppercase tracking-widest text-[#E8651A]">
+            Zero LLM Calls
+          </p>
+          <h1 className="mt-1 font-editorial text-4xl font-normal text-[#0A0A0A] dark:text-white">
             Precomputed Upgrade Gallery
           </h1>
-          <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
+          <p className="mt-1.5 max-w-2xl text-sm text-black/65 dark:text-white/65">
             Browse popular Python library upgrades with zero LLM calls. Signals-only gallery
             entries analyze PyPI metadata and public AST diffs only — add your own key in Settings
             for full changelog, PR, and issue synthesis.
@@ -49,7 +53,7 @@ export function GalleryPage() {
         </div>
         <Link
           to="/"
-          className="rounded-lg bg-sky-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-sky-800 dark:bg-sky-500 dark:text-slate-950"
+          className="rounded-full bg-[#0A0A0A] px-4 py-2 text-xs font-semibold text-white transition hover:bg-[#E8651A] dark:bg-white dark:text-[#0A0A0A] dark:hover:bg-[#E8651A] dark:hover:text-white"
         >
           Run custom check
         </Link>
@@ -65,7 +69,7 @@ export function GalleryPage() {
           value={search}
           onChange={(e) => setSearch(e.target.value)}
           placeholder="Search packages (e.g. httpx, flask, django)..."
-          className="min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+          className="min-w-0 flex-1 rounded-full border border-black/15 bg-white px-4 py-2 text-sm text-[#0A0A0A] placeholder:text-black/40 dark:border-white/15 dark:bg-[#141414] dark:text-white dark:placeholder:text-white/40"
         />
 
         <label htmlFor="gallery-verdict-filter" className="sr-only">
@@ -75,7 +79,7 @@ export function GalleryPage() {
           id="gallery-verdict-filter"
           value={verdictFilter}
           onChange={(e) => setVerdictFilter(e.target.value as "all" | Verdict)}
-          className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+          className="rounded-full border border-black/15 bg-white px-4 py-2 text-sm text-[#0A0A0A] dark:border-white/15 dark:bg-[#141414] dark:text-white"
         >
           <option value="all">All verdicts</option>
           <option value="high">High</option>
@@ -86,7 +90,7 @@ export function GalleryPage() {
       </div>
 
       {galleryQuery.isLoading && (
-        <p role="status" className="text-sm text-slate-600 dark:text-slate-400">
+        <p role="status" className="text-sm text-black/60 dark:text-white/60">
           Loading precomputed gallery...
         </p>
       )}
@@ -96,7 +100,7 @@ export function GalleryPage() {
       )}
 
       {!galleryQuery.isLoading && !galleryQuery.isError && filteredItems.length === 0 && (
-        <p className="rounded-xl border border-slate-200 bg-white p-6 text-sm text-slate-600 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
+        <p className="rounded-2xl border border-black/10 bg-white p-6 text-sm text-black/60 dark:border-white/12 dark:bg-[#141414] dark:text-white/60">
           No gallery reports match your filter.
         </p>
       )}
@@ -106,35 +110,35 @@ export function GalleryPage() {
           {filteredItems.map((item) => (
             <article
               key={item.slug}
-              className="flex flex-col justify-between space-y-3 rounded-xl border border-slate-200 bg-white p-5 shadow-xs transition hover:border-sky-300 dark:border-slate-800 dark:bg-slate-900 dark:hover:border-sky-700"
+              className="flex flex-col justify-between space-y-3 rounded-2xl border border-black/10 bg-white p-5 shadow-xs transition hover:border-[#E8651A] dark:border-white/12 dark:bg-[#141414] dark:hover:border-[#E8651A]"
             >
               <div className="space-y-2">
                 <div className="flex flex-wrap items-start justify-between gap-2">
-                  <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                  <h2 className="text-base font-semibold text-[#0A0A0A] dark:text-white">
                     <Link
                       to={`/gallery/${encodeURIComponent(item.slug)}`}
-                      className="hover:underline"
+                      className="hover:text-[#E8651A]"
                     >
                       <code>{item.package}</code>{" "}
-                      <span className="font-mono text-sm font-normal text-slate-600 dark:text-slate-400">
+                      <span className="font-mono text-sm font-normal text-black/60 dark:text-white/60">
                         {item.from_version} -&gt; {item.to_version}
                       </span>
                     </Link>
                   </h2>
                   <VerdictBadge verdict={item.verdict} mode={item.mode} />
                 </div>
-                <p className="line-clamp-3 text-xs leading-relaxed text-slate-700 dark:text-slate-300">
+                <p className="line-clamp-3 text-xs leading-relaxed text-black/70 dark:text-white/70">
                   {item.summary}
                 </p>
               </div>
 
-              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3 text-xs text-slate-600 dark:border-slate-800 dark:text-slate-400">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-black/8 pt-3 text-xs text-black/60 dark:border-white/10 dark:text-white/60">
                 <span>
                   {item.finding_count} finding(s) · {item.generated_at.slice(0, 10)}
                 </span>
                 <Link
                   to={`/gallery/${encodeURIComponent(item.slug)}`}
-                  className="font-semibold text-sky-700 hover:underline dark:text-sky-400"
+                  className="font-semibold text-[#E8651A] hover:underline"
                 >
                   Inspect report -&gt;
                 </Link>
