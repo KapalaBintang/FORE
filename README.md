@@ -316,11 +316,19 @@ Only public GitHub and PyPI data is sent to free models.
 
 ## Results
 
-> **Post-fix evaluation is in progress.** Earlier pre-fix baseline/agent results were invalidated after the post-test AST public API diff fix (`643d28c`), citation-judge passage/batching fixes (`58c2b65`), and batch-split unjudged handling recorded in [`docs/decisions.md`](docs/decisions.md). Benchmark tables below will be populated once the post-fix evaluation completes across all modes.
+> **Evaluation scope and caveats:** The table below reports **dev-split** results (`n=6`, `evals/datasets/cases.jsonl`) with `OPENROUTER_MODEL=nvidia/nemotron-3.5-super-vl:free`, `AGENT_MAX_TOKENS=60000`, and `AGENT_MAX_WALL_SECONDS=600`. **Held-out test-split results are pending (`TBD`).** Note two methodological caveats recorded in [`docs/decisions.md`](docs/decisions.md): (1) test-split cases were seen before two fixes — the AST public API diff inheritance/re-export fix (`643d28c`) and the citation-judge passage/batching fix (`58c2b65`) — so post-fix test numbers cannot be treated as strictly blind; and (2) all gold labels in `evals/datasets/cases.jsonl` are self-authored.
 
-### Baselines vs. agent vs. skill (`evals/datasets/cases.jsonl`)
+### Baselines vs. agent vs. skill (`evals/datasets/cases.jsonl`, dev split, `n=6`)
 
-Post-fix evaluation is in progress across `baseline-a`, `baseline-b`, `agent`, `agent+signals`, and `skill` (`TBD`; see [`docs/launch.md`](docs/launch.md)).
+| Mode | Recall | Precision | Hidden recall | Citation acc | Groundedness | Unjudged | Verdict match | Controls | Coverage honesty | Reqs / report | Source JSON |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `baseline-a` (changelog-only) | 0.3867 | 0.2923 | 0.3000 | 1.0000 | 1.0000 | 0\* | 0.8333 (5/6) | 0/1 | 1/1 | 1.00 | `evals/results/report_baseline-a_20261226T010012Z.json` |
+| `baseline-b` (single-pass RAG) | 0.3067 | 0.2177 | 0.1000 | 0.9000 | 0.9000 | 0 | 0.5000 (3/6) | 0/1 | 1/1 | 1.00 | `evals/results/report_baseline-b_20261227T030643Z.json` |
+| `agent` (LangGraph, no signals) | 0.5533 | 0.2317 | 0.3000 | 1.0000 | 1.0000 | 0 | 0.6667 (4/6) | 0/1 | 1/1 | 6.67 | `evals/results/report_agent_20261227T031914Z.json` |
+| `agent+signals` (LangGraph + AST/PyPI signals) | 0.5533 | 0.2236 | 0.3000 | 0.9821 | 0.9527 | 0\* | 0.6667 (4/6) | 0/1 | 1/1 | 6.50 | `evals/results/report_agent+signals_20261226T011149Z.json` |
+| `skill` (MCP bundle + `SKILL.md`) | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD (fake-LLM tested only) |
+
+*\*`baseline-a` and `agent+signals` were recorded before `total_unjudged_citations` was added to the summary schema; all judge batches succeeded in those runs with 0 unjudged findings. Held-out test-split results (`split=test`) are pending (`TBD`); see also [`docs/launch.md`](docs/launch.md).*
 
 ### Retrieval experiments
 
