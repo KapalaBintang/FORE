@@ -32,8 +32,9 @@ def missing_extra_message(
     detail = f" (missing '{missing}')" if missing else ""
     return (
         f"{feature} requires the '{extra}' optional extra{detail}. "
-        f'Install with: pip install "repo-analyst[{extra}]" '
-        f'(or uv pip install "repo-analyst[{extra}]").'
+        f'Install from a source checkout with: pip install ".[{extra}]" '
+        f"(or uv sync --extra {extra}); once published to PyPI (not yet published): "
+        f'pip install "repo-analyst[{extra}]".'
     )
 
 

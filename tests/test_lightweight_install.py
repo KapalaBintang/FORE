@@ -120,7 +120,8 @@ res = runner.invoke(app, {cli_args!r})
 assert res.exit_code != 0, f"Expected failure, got {{res.exit_code}}: {{res.output}}"
 out = (res.output or "").lower()
 assert "{expected_extra}" in out, f"Missing '{expected_extra}' in: {{res.output}}"
-assert "repo-analyst[" in out, f"Expected install hint in error output: {{res.output}}"
+assert ".[{expected_extra}]" in out, f"Expected source-checkout install hint in: {{res.output}}"
+assert "not yet published" in out, f"Expected PyPI notice in: {{res.output}}"
 """
     env = dict(os.environ)
     env["LANGFUSE_ENABLED"] = "false"

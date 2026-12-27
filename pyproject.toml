@@ -1,6 +1,6 @@
 [project]
 name = "repo-analyst"
-version = "0.1.0"
+version = "0.13.0"
 description = "Agentic RAG assistant that produces cited upgrade risk reports for Python packages."
 readme = "README.md"
 requires-python = ">=3.12"
