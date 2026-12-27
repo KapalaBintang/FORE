@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import os
 import time
 from collections.abc import Sequence
 from datetime import UTC, datetime
+from pathlib import Path
 
 import httpx
 from pydantic import BaseModel, Field
@@ -35,9 +39,9 @@ from app.report.signals_only import (
     build_signals_only_report,
     split_signals_only_sources,
 )
-from app.signals.api_diff import diff_public_api
+from app.signals.api_diff import diff_public_api, extract_module_api
 from app.signals.metadata_diff import diff_package_metadata
-from app.signals.symbol_map import discover_reexport_target_paths
+from app.signals.symbol_map import build_public_symbol_map, discover_reexport_target_paths
 
 DEFAULT_PYTHON_VERSIONS: tuple[str, ...] = (
     "3.7",
@@ -60,10 +64,18 @@ class QuickcheckLimits(BaseModel):
     max_tags: int = Field(default=200, ge=10)
 
 
+def default_quickcheck_limits(*, has_github_token: bool) -> QuickcheckLimits:
+    """Return higher default GitHub budgets when GITHUB_TOKEN is configured."""
+    if has_github_token:
+        return QuickcheckLimits(max_github_requests=100, max_files=30)
+    return QuickcheckLimits(max_github_requests=30, max_files=15)
+
+
 class QuickcheckResult(BaseModel):
     report: UpgradeReport
     pypi_requests: int = Field(default=0, ge=0)
     github_requests: int = Field(default=0, ge=0)
+    github_cache_hits: int = Field(default=0, ge=0)
     total_requests: int = Field(default=0, ge=0)
     elapsed_seconds: float = Field(default=0.0, ge=0.0)
     rate_limited: bool = False
@@ -74,6 +86,73 @@ class QuickcheckResult(BaseModel):
     files_analyzed: int = Field(default=0, ge=0)
 
 
+def default_quickcheck_cache_dir() -> Path:
+    """Return the user-level disk cache directory for public GitHub file contents."""
+    override = os.environ.get("REPO_ANALYST_CACHE_DIR", "").strip()
+    if override:
+        return Path(override) / "quickcheck"
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA", "").strip()
+        if base:
+            return Path(base) / "repo-analyst" / "quickcheck"
+    return Path.home() / ".cache" / "repo-analyst" / "quickcheck"
+
+
+class _GitHubFileDiskCache:
+    """Simple disk cache for public GitHub files keyed by owner/repo + ref + path."""
+
+    def __init__(self, root: Path | None) -> None:
+        self._root = root
+        self.hits: int = 0
+
+    def _entry_path(self, owner: str, repo: str, ref: str, path: str) -> Path | None:
+        if self._root is None:
+            return None
+        key = hashlib.sha256(f"{owner}/{repo}@{ref}:{path}".encode()).hexdigest()
+        return self._root / "files" / key[:2] / f"{key}.json"
+
+    def get(
+        self, owner: str, repo: str, ref: str, path: str
+    ) -> tuple[bool, tuple[str, str] | None]:
+        entry = self._entry_path(owner, repo, ref, path)
+        if entry is None or not entry.is_file():
+            return False, None
+        try:
+            payload = json.loads(entry.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False, None
+        self.hits += 1
+        if not payload.get("found"):
+            return True, None
+        content = payload.get("content")
+        url = payload.get("url")
+        if isinstance(content, str) and isinstance(url, str):
+            return True, (content, url)
+        return False, None
+
+    def put(
+        self,
+        owner: str,
+        repo: str,
+        ref: str,
+        path: str,
+        value: tuple[str, str] | None,
+    ) -> None:
+        entry = self._entry_path(owner, repo, ref, path)
+        if entry is None:
+            return
+        try:
+            entry.parent.mkdir(parents=True, exist_ok=True)
+            data = (
+                {"found": True, "content": value[0], "url": value[1]}
+                if value is not None
+                else {"found": False}
+            )
+            entry.write_text(json.dumps(data), encoding="utf-8")
+        except OSError:
+            pass
+
+
 def _is_rate_limit_error(exc: GitHubAPIError) -> bool:
     if isinstance(exc, GitHubRequestBudgetExceeded):
         return False
@@ -82,24 +161,40 @@ def _is_rate_limit_error(exc: GitHubAPIError) -> bool:
     return exc.status_code == 403 and "rate limit" in str(exc).lower()
 
 
+def _github_token_hint(*, has_token: bool) -> str:
+    if has_token:
+        return "Pass --max-requests to raise the per-run cap."
+    return (
+        "Set GITHUB_TOKEN to raise the 60 req/hr unauthenticated limit "
+        "and unlock a higher default request budget."
+    )
+
+
 async def _fetch_bounded_py_files(
     case: IngestedCase,
     github: GitHubClient,
     *,
     caps: SnapshotFileCaps,
+    disk_cache: _GitHubFileDiskCache,
+    has_github_token: bool,
     max_reexport_depth: int = 5,
 ) -> tuple[list[SnapshotFileContent], bool, bool, bool, str | None]:
-    """Fetch changed public .py pairs while gracefully keeping partial results on cap/rate limit."""
+    """Fetch changed public .py pairs while reusing disk cache and skipping wasted 404s."""
     state = case.sync_state
     comp = case.compare_result
     if comp is None or not (state.repo_owner and state.repo_name):
         return [], False, False, False, None
 
-    changed_pkg_py = {
-        f.filename.strip().strip("/").replace("\\", "/")
-        for f in comp.files
-        if is_package_python_path(f.filename)
-    }
+    owner = state.repo_owner or ""
+    repo = state.repo_name or ""
+
+    file_status: dict[str, str] = {}
+    changed_pkg_py: set[str] = set()
+    for f in comp.files:
+        norm = f.filename.strip().strip("/").replace("\\", "/")
+        if is_package_python_path(norm):
+            changed_pkg_py.add(norm)
+            file_status[norm] = (f.status or "modified").lower()
     if not changed_pkg_py:
         return [], False, False, False, None
 
@@ -107,23 +202,26 @@ async def _fetch_bounded_py_files(
     public_init_paths = discover_public_init_paths(sorted(changed_pkg_py))
     raw_cache: dict[str, tuple[str | None, str | None, str | None, str | None]] = {}
 
+    async def _fetch_one(path: str, ref: str) -> tuple[str, str] | None:
+        cached, value = disk_cache.get(owner, repo, ref, path)
+        if cached:
+            return value
+        value = await github.get_file_at_tag(
+            owner,
+            repo,
+            path,
+            ref=ref,
+            max_bytes=caps.max_bytes_per_file,
+        )
+        disk_cache.put(owner, repo, ref, path, value)
+        return value
+
     async def _fetch_pair(path: str) -> tuple[str | None, str | None, str | None, str | None]:
         if path in raw_cache:
             return raw_cache[path]
-        from_pair = await github.get_file_at_tag(
-            state.repo_owner or "",
-            state.repo_name or "",
-            path,
-            ref=comp.base_tag,
-            max_bytes=caps.max_bytes_per_file,
-        )
-        to_pair = await github.get_file_at_tag(
-            state.repo_owner or "",
-            state.repo_name or "",
-            path,
-            ref=comp.head_tag,
-            max_bytes=caps.max_bytes_per_file,
-        )
+        status = file_status.get(path, "modified")
+        from_pair = None if status == "added" else await _fetch_one(path, comp.base_tag)
+        to_pair = None if status == "removed" else await _fetch_one(path, comp.head_tag)
         from_text, from_url = from_pair if from_pair is not None else (None, None)
         to_text, to_url = to_pair if to_pair is not None else (None, None)
         result = (from_text, from_url, to_text, to_url)
@@ -138,6 +236,7 @@ async def _fetch_bounded_py_files(
     rate_limited = False
     budget_hit = False
     stop_note: str | None = None
+    token_hint = _github_token_hint(has_token=has_github_token)
 
     while queue:
         init_path, depth = queue.pop(0)
@@ -150,16 +249,15 @@ async def _fetch_bounded_py_files(
             budget_hit = True
             stop_note = (
                 f"Stopped fetching files after reaching the GitHub request budget "
-                f"({github.requests_made} requests); AST diff is partial."
+                f"({github.requests_made} requests); AST diff is partial. {token_hint}"
             )
             break
         except GitHubAPIError as exc:
             if _is_rate_limit_error(exc):
                 rate_limited = True
                 stop_note = (
-                    "GitHub API rate limit reached while fetching Python source files "
-                    "(set GITHUB_TOKEN to raise the 60 req/hr unauthenticated limit); "
-                    "AST diff is partial."
+                    "GitHub API rate limit reached while fetching Python source files; "
+                    f"AST diff is partial. {token_hint}"
                 )
                 break
             raise
@@ -223,7 +321,7 @@ async def _fetch_bounded_py_files(
             skipped += 1
             stop_note = (
                 f"Stopped fetching files after reaching the GitHub request budget "
-                f"({github.requests_made} requests); AST diff is partial."
+                f"({github.requests_made} requests); AST diff is partial. {token_hint}"
             )
             continue
         except GitHubAPIError as exc:
@@ -232,9 +330,8 @@ async def _fetch_bounded_py_files(
                 truncated = True
                 skipped += 1
                 stop_note = (
-                    "GitHub API rate limit reached while fetching Python source files "
-                    "(set GITHUB_TOKEN to raise the 60 req/hr unauthenticated limit); "
-                    "AST diff is partial."
+                    "GitHub API rate limit reached while fetching Python source files; "
+                    f"AST diff is partial. {token_hint}"
                 )
                 continue
             raise
@@ -272,6 +369,88 @@ async def _fetch_bounded_py_files(
     return fetched, truncated or rate_limited or budget_hit, rate_limited, budget_hit, note
 
 
+def _build_symbol_line_index(
+    fetched_files: Sequence[SnapshotFileContent],
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Map public symbol names (including Class.method) to line-anchored old/new GitHub URLs."""
+    from_files: dict[str, str] = {}
+    to_files: dict[str, str] = {}
+    from_urls: dict[str, str] = {}
+    to_urls: dict[str, str] = {}
+    for fc in fetched_files:
+        norm = fc.path.strip().strip("/").replace("\\", "/")
+        if fc.from_content is not None and fc.from_url:
+            from_files[norm] = fc.from_content
+            from_urls[norm] = fc.from_url
+        if fc.to_content is not None and fc.to_url:
+            to_files[norm] = fc.to_content
+            to_urls[norm] = fc.to_url
+
+    def _side_index(files: dict[str, str], urls: dict[str, str]) -> dict[str, str]:
+        apis = {}
+        for p, src in files.items():
+            try:
+                apis[p] = extract_module_api(src)
+            except SyntaxError:
+                continue
+        sym_map = build_public_symbol_map(files)
+        index: dict[str, str] = {}
+
+        for pub_name, target in sym_map.symbols.items():
+            api = apis.get(target.defining_path)
+            base_url = urls.get(target.defining_path)
+            if api is None or not base_url:
+                continue
+            fn = api.functions.get(target.defining_symbol)
+            if fn is not None and fn.lineno:
+                index[pub_name] = f"{base_url}#L{fn.lineno}"
+                continue
+            cls = api.classes.get(target.defining_symbol)
+            if cls is not None:
+                if cls.lineno:
+                    index[pub_name] = f"{base_url}#L{cls.lineno}"
+                for meth_name, meth in cls.methods.items():
+                    if meth.lineno:
+                        index[f"{pub_name}.{meth_name}"] = f"{base_url}#L{meth.lineno}"
+        return index
+
+    return _side_index(from_files, from_urls), _side_index(to_files, to_urls)
+
+
+def _enrich_removed_param_citations(
+    findings: Sequence[Finding],
+    fetched_files: Sequence[SnapshotFileContent],
+) -> list[Finding]:
+    """Ensure removed-parameter findings cite both old and new versions with line anchors."""
+    if not fetched_files or not any(f.change_kind == "param_removed" for f in findings):
+        return list(findings)
+
+    old_index, new_index = _build_symbol_line_index(fetched_files)
+    enriched: list[Finding] = []
+    for finding in findings:
+        if finding.change_kind != "param_removed":
+            enriched.append(finding)
+            continue
+
+        paired_urls: list[str] = []
+        seen: set[str] = set()
+        for sym in finding.affected_symbols:
+            old_anchor = old_index.get(sym)
+            new_anchor = new_index.get(sym)
+            for candidate in (old_anchor, new_anchor):
+                if candidate and candidate not in seen:
+                    seen.add(candidate)
+                    paired_urls.append(candidate)
+
+        for existing in finding.evidence:
+            if existing not in seen:
+                seen.add(existing)
+                paired_urls.append(existing)
+
+        enriched.append(finding.model_copy(update={"evidence": paired_urls}))
+    return enriched
+
+
 async def run_quickcheck(
     package: str,
     from_version: str,
@@ -280,13 +459,16 @@ async def run_quickcheck(
     repo_override: str | None = None,
     github_token: str | None = None,
     limits: QuickcheckLimits | None = None,
+    cache_dir: Path | None = None,
+    use_cache: bool = True,
     python_versions: Sequence[str] = DEFAULT_PYTHON_VERSIONS,
     pypi_http_client: httpx.AsyncClient | None = None,
     github_http_client: httpx.AsyncClient | None = None,
 ) -> QuickcheckResult:
     """Run deterministic PyPI metadata + static AST API quickcheck with zero DB and zero LLM."""
     started = time.perf_counter()
-    resolved_limits = limits or QuickcheckLimits()
+    has_token = bool(github_token and github_token.strip())
+    resolved_limits = limits or default_quickcheck_limits(has_github_token=has_token)
 
     try:
         pkg = DEFAULT_POLICY.validate_package_name(package)
@@ -298,6 +480,15 @@ async def run_quickcheck(
         raise InvalidInputError("Both FROM and TO versions are required.")
     if from_v == to_v:
         raise InvalidInputError("FROM and TO versions must be different.")
+
+    # When callers inject a mocked GitHub client without an explicit cache_dir, keep tests isolated.
+    effective_cache_dir: Path | None = None
+    if use_cache:
+        if cache_dir is not None:
+            effective_cache_dir = cache_dir
+        elif github_http_client is None:
+            effective_cache_dir = default_quickcheck_cache_dir()
+    disk_cache = _GitHubFileDiskCache(effective_cache_dir)
 
     window = f"{from_v}..{to_v}"
     store = InMemoryIngestionStore()
@@ -315,7 +506,7 @@ async def run_quickcheck(
 
     pypi = PyPIClient(http_client=pypi_http_client)
     github = GitHubClient(
-        token=github_token,
+        token=github_token if has_token else None,
         http_client=github_http_client,
         max_retries=0 if github_http_client is not None else 1,
         max_rate_limit_wait=0.0,
@@ -405,15 +596,26 @@ async def run_quickcheck(
                                     files_rate_limited,
                                     files_budget_hit,
                                     file_note,
-                                ) = await _fetch_bounded_py_files(case, github, caps=caps)
+                                ) = await _fetch_bounded_py_files(
+                                    case,
+                                    github,
+                                    caps=caps,
+                                    disk_cache=disk_cache,
+                                    has_github_token=has_token,
+                                )
                                 if files_rate_limited:
                                     rate_limited = True
                                     extra_not_found.append(
-                                        "GitHub API rate limit reached; set GITHUB_TOKEN for "
-                                        "higher limits (60 req/hr unauthenticated)."
+                                        "GitHub API rate limit reached; "
+                                        f"{_github_token_hint(has_token=has_token)}"
                                     )
                                 if files_budget_hit:
                                     request_budget_hit = True
+                                    if not has_token:
+                                        extra_not_found.append(
+                                            "Partial AST coverage due to anonymous GitHub "
+                                            "request cap; set GITHUB_TOKEN for higher limits."
+                                        )
                                 if file_note:
                                     truncation_notes.append(file_note)
                                 api_batch = diff_public_api(
@@ -421,7 +623,10 @@ async def run_quickcheck(
                                     version_window=window,
                                     compare_result=compare_result,
                                 )
-                                findings.extend(api_batch.findings)
+                                enriched_api = _enrich_removed_param_citations(
+                                    api_batch.findings, fetched_files
+                                )
+                                findings.extend(enriched_api)
                     else:
                         extra_not_found.append(
                             f"Could not map versions {from_v!r} / {to_v!r} to GitHub tags in "
@@ -432,7 +637,8 @@ async def run_quickcheck(
                     truncation_notes.append(str(exc))
                     extra_not_found.append(
                         f"GitHub request budget ({resolved_limits.max_github_requests}) reached "
-                        "before completing GitHub comparison; showing partial results."
+                        f"before completing GitHub comparison. "
+                        f"{_github_token_hint(has_token=has_token)}"
                     )
                 except GitHubAPIError as exc:
                     if _is_rate_limit_error(exc):
@@ -441,8 +647,8 @@ async def run_quickcheck(
                             "GitHub API rate limit exceeded; AST diff skipped or partial."
                         )
                         extra_not_found.append(
-                            "GitHub API rate limit reached; set GITHUB_TOKEN to raise the "
-                            "60 req/hr unauthenticated limit and rerun."
+                            "GitHub API rate limit reached; "
+                            f"{_github_token_hint(has_token=has_token)}"
                         )
                     else:
                         truncation_notes.append(
@@ -481,6 +687,7 @@ async def run_quickcheck(
         report=report,
         pypi_requests=pypi_reqs,
         github_requests=gh_reqs,
+        github_cache_hits=disk_cache.hits,
         total_requests=pypi_reqs + gh_reqs,
         elapsed_seconds=elapsed,
         rate_limited=rate_limited,
@@ -519,7 +726,8 @@ def render_quickcheck_text(result: QuickcheckResult) -> str:
             )
             if finding.affected_symbols:
                 lines.append(f"    Symbols: {', '.join(finding.affected_symbols)}")
-            for ev_url in finding.evidence[:3]:
+            max_sources = 4 if finding.change_kind == "param_removed" else 3
+            for ev_url in finding.evidence[:max_sources]:
                 lines.append(f"    Source: {ev_url}")
     else:
         lines.append(
@@ -542,9 +750,12 @@ def render_quickcheck_text(result: QuickcheckResult) -> str:
         for item in report.not_found:
             lines.append(f"  - {item}")
     lines.append("")
+    cache_part = (
+        f" (cache hits: {result.github_cache_hits})" if result.github_cache_hits > 0 else ""
+    )
     lines.append(
         f"Requests: {result.total_requests} "
-        f"(PyPI: {result.pypi_requests}, GitHub: {result.github_requests}) | "
+        f"(PyPI: {result.pypi_requests}, GitHub: {result.github_requests}{cache_part}) | "
         f"Files analyzed: {result.files_analyzed} | Elapsed: {result.elapsed_seconds:.2f}s"
     )
     return "\n".join(lines)

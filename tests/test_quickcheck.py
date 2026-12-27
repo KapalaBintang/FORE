@@ -451,3 +451,279 @@ def test_quickcheck_cli_supports_text_markdown_and_json_formats(
     assert parsed.verdict == "high"
     assert parsed.mode == "signals-only"
     assert len(parsed.findings) == 1
+
+
+@pytest.mark.asyncio
+async def test_quickcheck_disk_cache_avoids_repeat_github_file_fetches(tmp_path) -> None:
+    from app.quickcheck import QuickcheckLimits, run_quickcheck
+
+    pypi_routes = {
+        "/pypi/demo/1.0.0/json": (200, _make_pypi_payload(pkg="demo", version="1.0.0")),
+        "/pypi/demo/2.0.0/json": (200, _make_pypi_payload(pkg="demo", version="2.0.0")),
+    }
+    github_routes = {
+        "/repos/org/demo/tags": (200, [{"name": "v2.0.0"}, {"name": "v1.0.0"}], {}),
+        "/repos/org/demo/compare/v1.0.0...v2.0.0": (
+            200,
+            {
+                "html_url": "https://github.com/org/demo/compare/v1.0.0...v2.0.0",
+                "total_commits": 1,
+                "commits": [],
+                "files": [{"filename": "demo/__init__.py", "status": "modified"}],
+            },
+            {},
+        ),
+        "/repos/org/demo/contents/demo/__init__.py?ref=v1.0.0": (
+            200,
+            {
+                "type": "file",
+                "encoding": "base64",
+                "content": _b64("def connect(url, proxies=None):\n    pass\n"),
+                "html_url": "https://github.com/org/demo/blob/v1.0.0/demo/__init__.py",
+            },
+            {},
+        ),
+        "/repos/org/demo/contents/demo/__init__.py?ref=v2.0.0": (
+            200,
+            {
+                "type": "file",
+                "encoding": "base64",
+                "content": _b64("def connect(url):\n    pass\n"),
+                "html_url": "https://github.com/org/demo/blob/v2.0.0/demo/__init__.py",
+            },
+            {},
+        ),
+    }
+
+    cache_dir = tmp_path / "qc_cache"
+    pypi1, gh1 = _make_mock_clients(pypi_routes=pypi_routes, github_routes=github_routes)
+    async with pypi1, gh1:
+        res1 = await run_quickcheck(
+            "demo",
+            "1.0.0",
+            "2.0.0",
+            limits=QuickcheckLimits(max_github_requests=20, max_files=10),
+            cache_dir=cache_dir,
+            pypi_http_client=pypi1,
+            github_http_client=gh1,
+        )
+
+    pypi2, gh2 = _make_mock_clients(pypi_routes=pypi_routes, github_routes=github_routes)
+    async with pypi2, gh2:
+        res2 = await run_quickcheck(
+            "demo",
+            "1.0.0",
+            "2.0.0",
+            limits=QuickcheckLimits(max_github_requests=20, max_files=10),
+            cache_dir=cache_dir,
+            pypi_http_client=pypi2,
+            github_http_client=gh2,
+        )
+
+    assert res1.github_requests == 4
+    assert res2.github_requests < res1.github_requests
+    assert res2.github_requests == 2
+    assert len(res2.report.findings) == len(res1.report.findings)
+
+
+@pytest.mark.asyncio
+async def test_quickcheck_skips_wasted_fetches_for_added_and_removed_files(tmp_path) -> None:
+    from app.quickcheck import run_quickcheck
+
+    seen_github_urls: list[str] = []
+
+    def _pypi_handler(request: httpx.Request) -> httpx.Response:
+        ver = "1.0.0" if "1.0.0" in request.url.path else "2.0.0"
+        return httpx.Response(
+            200, json=_make_pypi_payload(pkg="demo", version=ver), request=request
+        )
+
+    def _gh_handler(request: httpx.Request) -> httpx.Response:
+        full = f"{request.url.path}?{request.url.query.decode('ascii')}"
+        seen_github_urls.append(full)
+        if request.url.path == "/repos/org/demo/tags":
+            return httpx.Response(
+                200, json=[{"name": "v2.0.0"}, {"name": "v1.0.0"}], request=request
+            )
+        if request.url.path == "/repos/org/demo/compare/v1.0.0...v2.0.0":
+            return httpx.Response(
+                200,
+                json={
+                    "html_url": "https://github.com/org/demo/compare/v1.0.0...v2.0.0",
+                    "total_commits": 2,
+                    "commits": [],
+                    "files": [
+                        {"filename": "demo/new_mod.py", "status": "added"},
+                        {"filename": "demo/old_mod.py", "status": "removed"},
+                    ],
+                },
+                request=request,
+            )
+        if "new_mod.py" in request.url.path and "ref=v2.0.0" in full:
+            return httpx.Response(
+                200,
+                json={
+                    "type": "file",
+                    "encoding": "base64",
+                    "content": _b64("def fresh():\n    pass\n"),
+                    "html_url": "https://github.com/org/demo/blob/v2.0.0/demo/new_mod.py",
+                },
+                request=request,
+            )
+        if "old_mod.py" in request.url.path and "ref=v1.0.0" in full:
+            return httpx.Response(
+                200,
+                json={
+                    "type": "file",
+                    "encoding": "base64",
+                    "content": _b64("def legacy():\n    pass\n"),
+                    "html_url": "https://github.com/org/demo/blob/v1.0.0/demo/old_mod.py",
+                },
+                request=request,
+            )
+        return httpx.Response(404, json={"message": "not found"}, request=request)
+
+    pypi_http = httpx.AsyncClient(
+        base_url="https://pypi.org", transport=httpx.MockTransport(_pypi_handler)
+    )
+    gh_http = httpx.AsyncClient(
+        base_url="https://api.github.com", transport=httpx.MockTransport(_gh_handler)
+    )
+    async with pypi_http, gh_http:
+        await run_quickcheck(
+            "demo",
+            "1.0.0",
+            "2.0.0",
+            cache_dir=tmp_path / "no_prev_cache",
+            pypi_http_client=pypi_http,
+            github_http_client=gh_http,
+        )
+
+    assert not any("new_mod.py" in u and "ref=v1.0.0" in u for u in seen_github_urls)
+    assert not any("old_mod.py" in u and "ref=v2.0.0" in u for u in seen_github_urls)
+
+
+@pytest.mark.asyncio
+async def test_quickcheck_higher_budget_with_token_and_hint_when_partial_without_token(
+    tmp_path,
+) -> None:
+    from app.quickcheck import QuickcheckLimits, default_quickcheck_limits, run_quickcheck
+
+    anon = default_quickcheck_limits(has_github_token=False)
+    authed = default_quickcheck_limits(has_github_token=True)
+    assert authed.max_github_requests > anon.max_github_requests
+    assert authed.max_files >= anon.max_files
+
+    pypi_routes = {
+        "/pypi/demo/1.0.0/json": (200, _make_pypi_payload(pkg="demo", version="1.0.0")),
+        "/pypi/demo/2.0.0/json": (200, _make_pypi_payload(pkg="demo", version="2.0.0")),
+    }
+    files = [{"filename": f"demo/m{i}.py", "status": "modified"} for i in range(6)]
+    github_routes: dict[str, tuple[int, Any, dict[str, str]]] = {
+        "/repos/org/demo/tags": (200, [{"name": "v2.0.0"}, {"name": "v1.0.0"}], {}),
+        "/repos/org/demo/compare/v1.0.0...v2.0.0": (
+            200,
+            {
+                "html_url": "https://github.com/org/demo/compare/v1.0.0...v2.0.0",
+                "total_commits": 1,
+                "commits": [],
+                "files": files,
+            },
+            {},
+        ),
+    }
+    pypi_http, gh_http = _make_mock_clients(pypi_routes=pypi_routes, github_routes=github_routes)
+    async with pypi_http, gh_http:
+        res = await run_quickcheck(
+            "demo",
+            "1.0.0",
+            "2.0.0",
+            github_token=None,
+            limits=QuickcheckLimits(max_github_requests=4, max_files=10),
+            cache_dir=tmp_path / "cache",
+            pypi_http_client=pypi_http,
+            github_http_client=gh_http,
+        )
+
+    assert res.request_budget_hit is True
+    combined_notes = " ".join([*res.report.coverage.truncation_notes, *res.report.not_found])
+    assert "GITHUB_TOKEN" in combined_notes
+
+
+@pytest.mark.asyncio
+async def test_quickcheck_removed_param_cites_both_old_and_new_with_line_anchors(tmp_path) -> None:
+    from app.quickcheck import render_quickcheck_text, run_quickcheck
+
+    old_init = (
+        "# header\n"
+        "def get(url, proxies=None):\n"
+        "    return url\n\n"
+        "def post(url, proxies=None):\n"
+        "    return url\n"
+    )
+    new_init = (
+        "# header\n"
+        "# extra comment\n"
+        "# another line\n"
+        "def get(url):\n"
+        "    return url\n\n"
+        "def post(url):\n"
+        "    return url\n"
+    )
+    pypi_routes = {
+        "/pypi/demo/1.0.0/json": (200, _make_pypi_payload(pkg="demo", version="1.0.0")),
+        "/pypi/demo/2.0.0/json": (200, _make_pypi_payload(pkg="demo", version="2.0.0")),
+    }
+    github_routes = {
+        "/repos/org/demo/tags": (200, [{"name": "v2.0.0"}, {"name": "v1.0.0"}], {}),
+        "/repos/org/demo/compare/v1.0.0...v2.0.0": (
+            200,
+            {
+                "html_url": "https://github.com/org/demo/compare/v1.0.0...v2.0.0",
+                "total_commits": 1,
+                "commits": [],
+                "files": [{"filename": "demo/__init__.py", "status": "modified"}],
+            },
+            {},
+        ),
+        "/repos/org/demo/contents/demo/__init__.py?ref=v1.0.0": (
+            200,
+            {
+                "type": "file",
+                "encoding": "base64",
+                "content": _b64(old_init),
+                "html_url": "https://github.com/org/demo/blob/v1.0.0/demo/__init__.py",
+            },
+            {},
+        ),
+        "/repos/org/demo/contents/demo/__init__.py?ref=v2.0.0": (
+            200,
+            {
+                "type": "file",
+                "encoding": "base64",
+                "content": _b64(new_init),
+                "html_url": "https://github.com/org/demo/blob/v2.0.0/demo/__init__.py",
+            },
+            {},
+        ),
+    }
+
+    pypi_http, gh_http = _make_mock_clients(pypi_routes=pypi_routes, github_routes=github_routes)
+    async with pypi_http, gh_http:
+        res = await run_quickcheck(
+            "demo",
+            "1.0.0",
+            "2.0.0",
+            cache_dir=tmp_path / "cache",
+            pypi_http_client=pypi_http,
+            github_http_client=gh_http,
+        )
+
+    param_findings = [f for f in res.report.findings if f.change_kind == "param_removed"]
+    assert len(param_findings) == 1
+    ev = param_findings[0].evidence
+    assert any("blob/v1.0.0/demo/__init__.py#L2" in u for u in ev), ev
+    assert any("blob/v2.0.0/demo/__init__.py#L4" in u for u in ev), ev
+    rendered = render_quickcheck_text(res)
+    assert "blob/v1.0.0/demo/__init__.py#L2" in rendered
+    assert "blob/v2.0.0/demo/__init__.py#L4" in rendered

@@ -147,15 +147,19 @@ async def _execute_quickcheck(
     from_version: str,
     to_version: str,
     repo_override: str | None,
-    max_requests: int,
-    max_files: int,
+    max_requests: int | None,
+    max_files: int | None,
+    use_cache: bool = True,
 ) -> Any:
-    from app.quickcheck import QuickcheckLimits, run_quickcheck
+    from app.quickcheck import QuickcheckLimits, default_quickcheck_limits, run_quickcheck
 
     token = settings.github_token.get_secret_value() if settings.github_token else None
+    defaults = default_quickcheck_limits(has_github_token=bool(token and token.strip()))
     limits = QuickcheckLimits(
-        max_github_requests=max_requests,
-        max_files=max_files,
+        max_github_requests=max_requests
+        if max_requests is not None
+        else defaults.max_github_requests,
+        max_files=max_files if max_files is not None else defaults.max_files,
         max_bytes_per_file=settings.snapshot_max_bytes_per_file,
         max_total_bytes=settings.snapshot_max_total_bytes,
     )
@@ -166,6 +170,7 @@ async def _execute_quickcheck(
         repo_override=repo_override,
         github_token=token,
         limits=limits,
+        use_cache=use_cache,
         python_versions=settings.python_versions,
     )
 
@@ -184,13 +189,27 @@ def quickcheck(
         typer.Option("--format", help="Output format: text (default), markdown, or json."),
     ] = "text",
     max_requests: Annotated[
-        int,
-        typer.Option("--max-requests", min=1, help="Maximum GitHub API requests to make."),
-    ] = 30,
+        int | None,
+        typer.Option(
+            "--max-requests",
+            min=1,
+            help="Maximum GitHub API requests (defaults to 30 anonymous / 100 with GITHUB_TOKEN).",
+        ),
+    ] = None,
     max_files: Annotated[
-        int,
-        typer.Option("--max-files", min=1, help="Maximum changed public .py files to analyze."),
-    ] = 15,
+        int | None,
+        typer.Option(
+            "--max-files",
+            min=1,
+            help="Maximum changed public .py files (defaults to 15 anonymous / 30 with token).",
+        ),
+    ] = None,
+    no_cache: Annotated[
+        bool,
+        typer.Option(
+            "--no-cache", help="Disable local disk cache for fetched public GitHub files."
+        ),
+    ] = False,
 ) -> None:
     """Check deterministic PyPI + AST upgrade risks with no database, LLM, or API key."""
     from app.quickcheck import render_quickcheck_text
@@ -206,6 +225,7 @@ def quickcheck(
                 repo_override=repo,
                 max_requests=max_requests,
                 max_files=max_files,
+                use_cache=not no_cache,
             )
         )
     except Exception as exc:
