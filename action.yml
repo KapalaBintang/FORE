@@ -31,13 +31,16 @@ runs:
       shell: bash
       env:
         ACTION_PATH: ${{ github.action_path }}
+        PIP_CONFIG_FILE: /dev/null
       run: |
-        python -m pip install --no-cache-dir --quiet "$ACTION_PATH"
+        cd "${RUNNER_TEMP:-/tmp}"
+        python -I -m pip install --no-cache-dir --quiet "$ACTION_PATH"
 
     - name: Scan dependency upgrades and post PR summary
       shell: bash
       env:
         GITHUB_TOKEN: ${{ github.token }}
+        GITHUB_WORKSPACE: ${{ github.workspace }}
         BASE_SHA: ${{ github.event.pull_request.base.sha }}
         HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -47,4 +50,7 @@ runs:
         INPUT_MAX_FILES: ${{ inputs.max-files }}
         LANGFUSE_ENABLED: "false"
       run: |
-        python -m app.action
+        REPO_ROOT="$(pwd)"
+        export ACTION_REPO_ROOT="$REPO_ROOT"
+        cd "${RUNNER_TEMP:-/tmp}"
+        python -I -m app.action

@@ -5,13 +5,15 @@ import logging
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
-from typing import Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from pydantic import BaseModel, Field
 
-from app.config import Settings
 from app.obs.pricing import CostEstimate, ModelPrice, estimate_generation_cost, load_price_table
 from app.obs.redact import collect_settings_secrets, make_langfuse_mask_fn, redact_payload
+
+if TYPE_CHECKING:
+    from app.config import Settings
 
 logger = logging.getLogger(__name__)
 

@@ -5,10 +5,11 @@ import logging
 import re
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
-from app.config import Settings
+if TYPE_CHECKING:
+    from app.config import Settings
 
 REDACTED = "[REDACTED]"
 CONTENT_OMITTED = "[CONTENT_OMITTED]"

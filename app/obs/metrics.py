@@ -5,12 +5,13 @@ import math
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 from pydantic import BaseModel, Field
 
-from app.config import Settings
+if TYPE_CHECKING:
+    from app.config import Settings
 
 
 class ReportMetricSample(BaseModel):

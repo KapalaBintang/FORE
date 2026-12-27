@@ -125,7 +125,14 @@ def _validate_sha(sha: str, label: str) -> str:
 
 def _git_run(repo_dir: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["git", *args],
+        [
+            "git",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            *args,
+        ],
         cwd=str(repo_dir),
         capture_output=True,
         text=True,
@@ -493,8 +500,22 @@ def _parse_int_env(name: str, default: int, *, minimum: int = 1) -> int:
         return default
 
 
+def _resolve_repo_dir() -> Path:
+    raw_working_dir = (os.environ.get("INPUT_WORKING_DIRECTORY", ".") or ".").strip() or "."
+    raw_path = Path(raw_working_dir)
+    if raw_path.is_absolute():
+        return raw_path
+    repo_root = (
+        os.environ.get("ACTION_REPO_ROOT", "").strip()
+        or os.environ.get("GITHUB_WORKSPACE", "").strip()
+    )
+    if repo_root:
+        return Path(repo_root) / raw_path
+    return raw_path
+
+
 async def _run_from_env() -> int:
-    repo_dir = Path(os.environ.get("INPUT_WORKING_DIRECTORY", ".") or ".")
+    repo_dir = _resolve_repo_dir()
     base_sha = os.environ.get("BASE_SHA", "").strip()
     head_sha = os.environ.get("HEAD_SHA", "").strip()
     if not base_sha or not head_sha:
@@ -507,14 +528,19 @@ async def _run_from_env() -> int:
     max_requests = _parse_int_env("INPUT_MAX_REQUESTS", defaults.max_github_requests)
     max_files = _parse_int_env("INPUT_MAX_FILES", defaults.max_files)
 
-    result = await run_action_on_repo(
-        repo_dir,
-        base_sha=base_sha,
-        head_sha=head_sha,
-        max_packages=max_packages,
-        github_token=token,
-        limits=QuickcheckLimits(max_github_requests=max_requests, max_files=max_files),
-    )
+    try:
+        result = await run_action_on_repo(
+            repo_dir,
+            base_sha=base_sha,
+            head_sha=head_sha,
+            max_packages=max_packages,
+            github_token=token,
+            limits=QuickcheckLimits(max_github_requests=max_requests, max_files=max_files),
+        )
+    except (RuntimeError, ValueError) as exc:
+        safe_err = redact_text(str(exc), secrets=[token] if token else [])
+        print(f"Error: {safe_err}", file=sys.stderr)
+        return 1
     comment_md = render_pr_comment(result)
 
     summary_env = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()

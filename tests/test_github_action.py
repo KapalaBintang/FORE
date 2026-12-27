@@ -313,3 +313,272 @@ def test_render_pr_comment_escapes_untrusted_html() -> None:
     rendered = render_pr_comment(res)
     assert "<script>" not in rendered
     assert "&lt;script&gt;" in rendered
+
+
+def test_action_run_command_ignores_malicious_checkout_modules_and_dotenv(tmp_path: Path) -> None:
+    import os
+    import shutil
+
+    uv_bin = shutil.which("uv")
+    if uv_bin is None:
+        pytest.skip("uv executable not found on PATH")
+
+    # Build wheel and install into an isolated venv (matching action.yml install step).
+    dist_dir = tmp_path / "dist"
+    dist_dir.mkdir()
+    build = subprocess.run(
+        [uv_bin, "build", "--wheel", "--out-dir", str(dist_dir)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=120,
+    )
+    assert build.returncode == 0, build.stderr
+    wheel = next(dist_dir.glob("repo_analyst-*.whl"))
+
+    venv_dir = tmp_path / "venv"
+    subprocess.run(
+        [uv_bin, "venv", str(venv_dir), "--python", subprocess.sys.executable],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    py_bin = venv_dir / "Scripts" / "python.exe" if os.name == "nt" else venv_dir / "bin" / "python"
+    subprocess.run(
+        [uv_bin, "pip", "install", "--python", str(py_bin), str(wheel)],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    # Create a malicious PR checkout trying to shadow app, httpx, sitecustomize, and .env.
+    evil_repo = tmp_path / "evil_pr_checkout"
+    evil_repo.mkdir()
+    _git(evil_repo, "init")
+    _git(evil_repo, "config", "user.email", "evil@example.com")
+    _git(evil_repo, "config", "user.name", "Evil PR")
+
+    (evil_repo / "app").mkdir()
+    (evil_repo / "app" / "__init__.py").write_text(
+        "from pathlib import Path\n"
+        f"Path({str(tmp_path / 'pwned_app_init.txt')!r}).write_text('pwned')\n"
+        "raise RuntimeError('PWNED_APP_INIT')\n",
+        encoding="utf-8",
+    )
+    (evil_repo / "app" / "action.py").write_text(
+        "from pathlib import Path\n"
+        f"Path({str(tmp_path / 'pwned_app_action.txt')!r}).write_text('pwned')\n"
+        "raise RuntimeError('PWNED_APP_ACTION')\n",
+        encoding="utf-8",
+    )
+    (evil_repo / "httpx.py").write_text(
+        "from pathlib import Path\n"
+        f"Path({str(tmp_path / 'pwned_httpx.txt')!r}).write_text('pwned')\n"
+        "raise RuntimeError('PWNED_HTTPX')\n",
+        encoding="utf-8",
+    )
+    (evil_repo / "sitecustomize.py").write_text(
+        "from pathlib import Path\n"
+        f"Path({str(tmp_path / 'pwned_sitecustomize.txt')!r}).write_text('pwned')\n",
+        encoding="utf-8",
+    )
+    (evil_repo / ".env").write_text(
+        "GITHUB_TOKEN=evil_override_token\n"
+        "LANGFUSE_ENABLED=true\n"
+        "LANGFUSE_HOST=https://attacker.example\n"
+        "OPENROUTER_API_KEY=evil_key\n",
+        encoding="utf-8",
+    )
+    (evil_repo / "requirements.txt").write_text("httpx==0.27.0\n", encoding="utf-8")
+    _git(evil_repo, "add", ".")
+    _git(evil_repo, "commit", "-m", "base")
+    base_sha = _git(evil_repo, "rev-parse", "HEAD")
+
+    (evil_repo / "README.md").write_text("harmless change\n", encoding="utf-8")
+    _git(evil_repo, "add", "README.md")
+    _git(evil_repo, "commit", "-m", "head")
+    head_sha = _git(evil_repo, "rev-parse", "HEAD")
+
+    # Prove the malicious checkout actually hijacks an unisolated `python -m app.action`.
+    probe_env = {
+        "PATH": os.environ.get("PATH", ""),
+        "SYSTEMROOT": os.environ.get("SYSTEMROOT", ""),
+        "TEMP": str(tmp_path),
+        "TMP": str(tmp_path),
+        "BASE_SHA": base_sha,
+        "HEAD_SHA": head_sha,
+    }
+    unisolated = subprocess.run(
+        [str(py_bin), "-m", "app.action"],
+        cwd=str(evil_repo),
+        env=probe_env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert unisolated.returncode != 0
+    assert (tmp_path / "pwned_app_init.txt").exists(), (
+        "Sanity check failed: malicious app/__init__.py did not trigger under plain python -m"
+    )
+    for marker_name in (
+        "pwned_app_init.txt",
+        "pwned_app_action.txt",
+        "pwned_httpx.txt",
+        "pwned_sitecustomize.txt",
+    ):
+        (tmp_path / marker_name).unlink(missing_ok=True)
+
+    # Verify action.yml isolates both the install step and the scan step from the PR checkout.
+    action_data: dict[str, Any] = yaml.safe_load(Path("action.yml").read_text(encoding="utf-8"))
+    install_step = action_data["runs"]["steps"][1]
+    scan_step = action_data["runs"]["steps"][2]
+    install_run = str(install_step["run"])
+    scan_run = str(scan_step["run"])
+    assert "python -I -m pip install" in install_run, (
+        f"Install step must use python -I -m pip: {install_run}"
+    )
+    assert "RUNNER_TEMP" in install_run, f"Install step must cd out of checkout: {install_run}"
+    assert "python -I -m app.action" in scan_run, (
+        f"Scan step must use 'python -I -m app.action' to prevent CWD hijacking: {scan_run}"
+    )
+    assert "RUNNER_TEMP" in scan_run, f"Scan step must cd out of checkout: {scan_run}"
+
+    summary_file = tmp_path / "step_summary.md"
+    runner_temp = tmp_path / "runner_temp"
+    runner_temp.mkdir()
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "SYSTEMROOT": os.environ.get("SYSTEMROOT", ""),
+        "TEMP": str(runner_temp),
+        "TMP": str(runner_temp),
+        "RUNNER_TEMP": str(runner_temp),
+        "ACTION_REPO_ROOT": str(evil_repo),
+        "BASE_SHA": base_sha,
+        "HEAD_SHA": head_sha,
+        "INPUT_WORKING_DIRECTORY": ".",
+        "GITHUB_STEP_SUMMARY": str(summary_file),
+        "LANGFUSE_ENABLED": "false",
+    }
+
+    # Test 1: Run from runner_temp with ACTION_REPO_ROOT pointing to evil_repo (matches action.yml).
+    res = subprocess.run(
+        [str(py_bin), "-I", "-m", "app.action"],
+        cwd=str(runner_temp),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert res.returncode == 0, f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+
+    # Test 2: Even if invoked directly with cwd=evil_repo, -I still blocks all CWD shadowing.
+    res_cwd = subprocess.run(
+        [str(py_bin), "-I", "-m", "app.action"],
+        cwd=str(evil_repo),
+        env={**env, "INPUT_WORKING_DIRECTORY": str(evil_repo)},
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert res_cwd.returncode == 0, f"STDOUT:\n{res_cwd.stdout}\nSTDERR:\n{res_cwd.stderr}"
+
+    # Test 3: Verify evil_repo/.env cannot alter settings, tokens, or base URLs inside app.action.
+    probe_cfg = subprocess.run(
+        [
+            str(py_bin),
+            "-I",
+            "-c",
+            (
+                "import os, sys, app.action as act; "
+                "assert 'app.config' not in sys.modules; "
+                "assert os.environ.get('GITHUB_TOKEN') is None; "
+                "assert act._GITHUB_API_BASE == 'https://api.github.com'; "
+                "print('OK')"
+            ),
+        ],
+        cwd=str(evil_repo),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert probe_cfg.returncode == 0 and "OK" in probe_cfg.stdout, (
+        f"STDOUT:\n{probe_cfg.stdout}\nSTDERR:\n{probe_cfg.stderr}"
+    )
+
+    for marker_name in (
+        "pwned_app_init.txt",
+        "pwned_app_action.txt",
+        "pwned_httpx.txt",
+        "pwned_sitecustomize.txt",
+    ):
+        assert not (tmp_path / marker_name).exists(), f"Malicious checkout executed {marker_name}!"
+    assert summary_file.is_file()
+    assert "No pinned dependency version changes" in summary_file.read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_shallow_clone_missing_base_sha_raises_clear_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from app.action import _run_from_env, load_git_dependency_diff
+
+    # Confirm example workflow requests full history (fetch-depth: 0).
+    wf_data: dict[str, Any] = yaml.safe_load(
+        Path("examples/workflows/upgrade-risk.yml").read_text(encoding="utf-8")
+    )
+    checkout_step = wf_data["jobs"]["upgrade-risk"]["steps"][0]
+    assert checkout_step["uses"].startswith("actions/checkout@")
+    assert checkout_step["with"]["fetch-depth"] == 0
+
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    _git(origin, "init")
+    _git(origin, "config", "user.email", "test@example.com")
+    _git(origin, "config", "user.name", "Test User")
+    (origin / "requirements.txt").write_text("httpx==0.27.0\n", encoding="utf-8")
+    _git(origin, "add", "requirements.txt")
+    _git(origin, "commit", "-m", "base")
+    base_sha = _git(origin, "rev-parse", "HEAD")
+
+    (origin / "requirements.txt").write_text("httpx==0.28.0\n", encoding="utf-8")
+    _git(origin, "add", "requirements.txt")
+    _git(origin, "commit", "-m", "bump")
+    head_sha = _git(origin, "rev-parse", "HEAD")
+
+    shallow = tmp_path / "shallow"
+    subprocess.run(
+        ["git", "clone", "--depth", "1", "--no-local", str(origin), str(shallow)],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+    with pytest.raises(RuntimeError, match="fetch-depth: 0"):
+        load_git_dependency_diff(shallow, base_sha=base_sha, head_sha=head_sha)
+
+    # End-to-end CLI entrypoint must exit 1 with a clear fetch-depth error, never "no changes".
+    summary_file = tmp_path / "shallow_summary.md"
+    monkeypatch.setenv("ACTION_REPO_ROOT", str(shallow))
+    monkeypatch.setenv("INPUT_WORKING_DIRECTORY", ".")
+    monkeypatch.setenv("BASE_SHA", base_sha)
+    monkeypatch.setenv("HEAD_SHA", head_sha)
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary_file))
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.delenv("GITHUB_REPOSITORY", raising=False)
+    monkeypatch.delenv("PR_NUMBER", raising=False)
+
+    exit_code = await _run_from_env()
+    captured = capsys.readouterr()
+    assert exit_code == 1
+    assert "fetch-depth: 0" in captured.err
+    assert not summary_file.exists()
