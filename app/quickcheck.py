@@ -753,14 +753,61 @@ async def run_quickcheck(
     )
 
 
+def is_partial_coverage(result: QuickcheckResult) -> bool:
+    """Return True when GitHub rate limit or request cap cut quickcheck analysis short."""
+    return bool(result.rate_limited or result.request_budget_hit)
+
+
+def partial_coverage_reason(result: QuickcheckResult) -> str | None:
+    """Describe why quickcheck coverage is partial, or None when complete."""
+    reasons: list[str] = []
+    if result.rate_limited:
+        reasons.append("GitHub API rate limit reached")
+    if result.request_budget_hit:
+        reasons.append("GitHub request cap reached")
+    return " and ".join(reasons) if reasons else None
+
+
+def partial_coverage_warning(result: QuickcheckResult) -> str | None:
+    """Return a top-level warning banner when quickcheck hit rate limit or request cap."""
+    reason = partial_coverage_reason(result)
+    if reason is None:
+        return None
+    return (
+        f"WARNING: PARTIAL COVERAGE ({reason}) — GitHub AST diff is incomplete; "
+        "do not treat missing findings as clean. Set GITHUB_TOKEN or raise --max-requests."
+    )
+
+
+def render_quickcheck_markdown(result: QuickcheckResult) -> str:
+    """Render a QuickcheckResult as Markdown, placing any partial-coverage warning at the top."""
+    from app.report.render import render_report_markdown
+
+    rendered = render_report_markdown(result.report)
+    warning = partial_coverage_warning(result)
+    if not warning:
+        return rendered
+    lines = rendered.splitlines()
+    if lines and lines[0].startswith("#"):
+        return "\n".join([lines[0], "", f"> **{warning}**", *lines[1:]])
+    return f"> **{warning}**\n\n{rendered}"
+
+
 def render_quickcheck_text(result: QuickcheckResult) -> str:
     """Render a QuickcheckResult as clean, readable terminal text."""
     report = result.report
+    warning = partial_coverage_warning(result)
     lines: list[str] = [
         f"Upgrade Risk Quickcheck: {report.package} {report.from_version} -> {report.to_version}",
-        f"Verdict: {report.verdict.upper()} (signals-only)",
-        f"Note: {SIGNALS_ONLY_NOT_ANALYZED_NOTE}",
     ]
+    if warning:
+        lines.append(warning)
+    lines.extend(
+        [
+            f"Verdict: {report.verdict.upper()} (signals-only)",
+            f"Note: {SIGNALS_ONLY_NOT_ANALYZED_NOTE}",
+        ]
+    )
     if result.repo:
         tag_part = (
             f" ({result.from_tag} -> {result.to_tag})"
@@ -771,7 +818,12 @@ def render_quickcheck_text(result: QuickcheckResult) -> str:
     lines.append("")
 
     if report.findings:
-        lines.append(f"Findings ({len(report.findings)}):")
+        header = (
+            f"Findings ({len(report.findings)} found so far - analysis incomplete):"
+            if is_partial_coverage(result)
+            else f"Findings ({len(report.findings)}):"
+        )
+        lines.append(header)
         severity_rank = {"high": 0, "medium": 1, "low": 2}
         ordered = sorted(report.findings, key=lambda f: (severity_rank.get(f.severity, 9), f.id))
         for finding in ordered:
@@ -783,6 +835,15 @@ def render_quickcheck_text(result: QuickcheckResult) -> str:
             max_sources = 4 if finding.change_kind == "param_removed" else 3
             for ev_url in finding.evidence[:max_sources]:
                 lines.append(f"    Source: {ev_url}")
+    elif is_partial_coverage(result):
+        lines.append(
+            "Findings (0 found so far - analysis incomplete): "
+            "GitHub AST diff was cut short by rate limit or request cap; do not treat as clean."
+        )
+        lines.append(
+            "  Because coverage is incomplete and changelog/PR/issue text were not analyzed, "
+            "verdict stays UNKNOWN."
+        )
     else:
         lines.append(
             "Findings (0): No deterministic PyPI metadata or static AST public API breaks detected."

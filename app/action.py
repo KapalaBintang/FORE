@@ -29,9 +29,11 @@ from app.obs.redact import redact_text
 from app.quickcheck import (
     QuickcheckLimits,
     default_quickcheck_limits,
+    is_partial_coverage,
+    partial_coverage_reason,
     run_quickcheck,
 )
-from app.scan import PackageScanEntry, ProjectScanResult
+from app.scan import PackageScanEntry, ProjectScanResult, scan_partial_coverage_warning
 
 COMMENT_MARKER = "<!-- repo-analyst-upgrade-risk-comment -->"
 _MAX_COMMENT_CHARS = 60_000
@@ -291,14 +293,22 @@ def _safe_url(url: str) -> str:
 
 def render_pr_comment(result: ProjectScanResult) -> str:
     """Render an untrusted-safe, updatable PR comment + job summary in Markdown."""
+    top_warning = scan_partial_coverage_warning(result)
     lines: list[str] = [
         COMMENT_MARKER,
         "## Upgrade Risk Report (Deterministic Signals + Local AST Scan)",
         "",
-        f"> **Signals-only:** {_escape_untrusted(result.not_analyzed_note)}",
-        f"> **Static AST limit:** {_escape_untrusted(result.limits_note)}",
-        "",
     ]
+    if top_warning:
+        lines.append(f"> **{_escape_untrusted(top_warning)}**")
+        lines.append("")
+    lines.extend(
+        [
+            f"> **Signals-only:** {_escape_untrusted(result.not_analyzed_note)}",
+            f"> **Static AST limit:** {_escape_untrusted(result.limits_note)}",
+            "",
+        ]
+    )
 
     if not result.packages and not result.skipped_packages:
         lines.append("No pinned dependency version changes were detected in this pull request.")
@@ -317,19 +327,32 @@ def render_pr_comment(result: ProjectScanResult) -> str:
         report = qc.report
         impact = entry.impact
         findings_by_id = {f.id: f for f in report.findings}
+        partial = is_partial_coverage(qc)
+        partial_reason = partial_coverage_reason(qc)
         from_v = _escape_untrusted(entry.from_version or "?")
         to_v = _escape_untrusted(entry.to_version or "?")
 
         lines.append(f"### `{pkg}` `{from_v}` -> `{to_v}` — Verdict: **{report.verdict.upper()}**")
         lines.append("")
+        if partial and partial_reason:
+            lines.append(
+                f"> **Partial coverage ({_escape_untrusted(partial_reason)}):** "
+                "GitHub AST diff is incomplete."
+            )
+            lines.append("")
 
         affected_hits = [
             *impact.affects_project,
             *impact.uses_affected_symbol,
             *impact.check_manually,
         ]
-        lines.append(f"**Affected code lines ({len(affected_hits)}):**")
         if affected_hits:
+            count_label = (
+                f"{len(affected_hits)} found so far - analysis incomplete"
+                if partial
+                else str(len(affected_hits))
+            )
+            lines.append(f"**Affected code lines ({count_label}):**")
             for hit in affected_hits[:30]:
                 path_safe = _escape_untrusted(hit.file_path)
                 sym_safe = _escape_untrusted(hit.symbol)
@@ -345,7 +368,14 @@ def render_pr_comment(result: ProjectScanResult) -> str:
                     if links:
                         sources = " (" + ", ".join(links) + ")"
                 lines.append(f"- `{path_safe}:{hit.line}` (`{sym_safe}`): {reason_safe}{sources}")
+        elif partial:
+            lines.append("**Affected code lines (0 found so far - analysis incomplete):**")
+            lines.append(
+                "- 0 found so far - analysis incomplete "
+                "(GitHub rate limit or request cap cut AST diff short; do not treat as clean)."
+            )
         else:
+            lines.append("**Affected code lines (0):**")
             lines.append("- None detected by static AST scan.")
         lines.append("")
 

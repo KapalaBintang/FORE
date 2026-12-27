@@ -582,3 +582,68 @@ async def test_shallow_clone_missing_base_sha_raises_clear_error(
     assert exit_code == 1
     assert "fetch-depth: 0" in captured.err
     assert not summary_file.exists()
+
+
+@pytest.mark.parametrize("reason", ["rate_limited", "request_budget_hit"])
+def test_action_pr_comment_partial_coverage_warns_at_top_and_never_reads_clean(
+    reason: str,
+) -> None:
+    from app.action import render_pr_comment
+    from app.impact.models import ImpactResult, ImpactScanCoverage
+    from app.quickcheck import QuickcheckResult
+    from app.report.schema import Coverage
+    from app.report.signals_only import build_signals_only_report
+    from app.scan import PackageScanEntry, ProjectScanResult
+
+    report = build_signals_only_report(
+        package="httpx",
+        from_version="0.27.0",
+        to_version="0.28.0",
+        findings=[],
+        coverage=Coverage(
+            sources_found=[],
+            sources_missing=["compare", "releases", "changelog", "prs", "issues"],
+            truncation_notes=["GitHub API rate limit exceeded; AST diff skipped or partial."],
+            low_coverage=True,
+        ),
+    )
+    qc = QuickcheckResult(
+        report=report,
+        pypi_requests=2,
+        github_requests=2,
+        total_requests=4,
+        elapsed_seconds=1.1,
+        rate_limited=(reason == "rate_limited"),
+        request_budget_hit=(reason == "request_budget_hit"),
+        repo="encode/httpx",
+    )
+    impact = ImpactResult(
+        target=".",
+        coverage=ImpactScanCoverage(files_scanned=1),
+    )
+    scan_res = ProjectScanResult(
+        project_path=".",
+        requirements_sources=["requirements.txt"],
+        max_packages=5,
+        packages=[
+            PackageScanEntry(
+                package="httpx",
+                source_file="requirements.txt",
+                specifier="==0.27.0",
+                from_version="0.27.0",
+                to_version="0.28.0",
+                to_version_source="explicit",
+                status="checked",
+                quickcheck=qc,
+                impact=impact,
+            )
+        ],
+    )
+
+    comment = render_pr_comment(scan_res)
+    top_lines = [line for line in comment.splitlines() if line.strip()][:4]
+    assert any("partial coverage" in line.lower() for line in top_lines), top_lines
+    assert comment.lower().index("partial coverage") < comment.lower().index("### `httpx`")
+    assert "0 found so far - analysis incomplete" in comment.lower()
+    assert "none detected by static ast scan" not in comment.lower()
+    assert "affected code lines (0)" not in comment.lower()

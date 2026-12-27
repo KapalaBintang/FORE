@@ -212,7 +212,7 @@ def quickcheck(
     ] = False,
 ) -> None:
     """Check deterministic PyPI + AST upgrade risks with no database, LLM, or API key."""
-    from app.quickcheck import render_quickcheck_text
+    from app.quickcheck import render_quickcheck_markdown, render_quickcheck_text
 
     settings = get_settings()
     try:
@@ -234,7 +234,7 @@ def quickcheck(
     if output_format == "json":
         typer.echo(result.report.model_dump_json(indent=2))
     elif output_format == "markdown":
-        typer.echo(render_report_markdown(result.report))
+        typer.echo(render_quickcheck_markdown(result))
     else:
         typer.echo(render_quickcheck_text(result))
 
