@@ -140,6 +140,85 @@ def version() -> None:
     typer.echo(f"repo-analyst {__version__}")
 
 
+async def _execute_quickcheck(
+    settings: Settings,
+    *,
+    package: str,
+    from_version: str,
+    to_version: str,
+    repo_override: str | None,
+    max_requests: int,
+    max_files: int,
+) -> Any:
+    from app.quickcheck import QuickcheckLimits, run_quickcheck
+
+    token = settings.github_token.get_secret_value() if settings.github_token else None
+    limits = QuickcheckLimits(
+        max_github_requests=max_requests,
+        max_files=max_files,
+        max_bytes_per_file=settings.snapshot_max_bytes_per_file,
+        max_total_bytes=settings.snapshot_max_total_bytes,
+    )
+    return await run_quickcheck(
+        package,
+        from_version,
+        to_version,
+        repo_override=repo_override,
+        github_token=token,
+        limits=limits,
+        python_versions=settings.python_versions,
+    )
+
+
+@app.command()
+def quickcheck(
+    package: Annotated[str, typer.Argument(help="PyPI package name.")],
+    from_version: Annotated[str, typer.Argument(help="Current installed version.")],
+    to_version: Annotated[str, typer.Argument(help="Target version to upgrade to.")],
+    repo: Annotated[
+        str | None,
+        typer.Option("--repo", help="Optional GitHub repository override (owner/name)."),
+    ] = None,
+    output_format: Annotated[
+        Literal["text", "markdown", "json"],
+        typer.Option("--format", help="Output format: text (default), markdown, or json."),
+    ] = "text",
+    max_requests: Annotated[
+        int,
+        typer.Option("--max-requests", min=1, help="Maximum GitHub API requests to make."),
+    ] = 30,
+    max_files: Annotated[
+        int,
+        typer.Option("--max-files", min=1, help="Maximum changed public .py files to analyze."),
+    ] = 15,
+) -> None:
+    """Check deterministic PyPI + AST upgrade risks with no database, LLM, or API key."""
+    from app.quickcheck import render_quickcheck_text
+
+    settings = get_settings()
+    try:
+        result = asyncio.run(
+            _execute_quickcheck(
+                settings,
+                package=package,
+                from_version=from_version,
+                to_version=to_version,
+                repo_override=repo,
+                max_requests=max_requests,
+                max_files=max_files,
+            )
+        )
+    except Exception as exc:
+        _handle_cli_error(exc, (IngestionError, ValueError))
+
+    if output_format == "json":
+        typer.echo(result.report.model_dump_json(indent=2))
+    elif output_format == "markdown":
+        typer.echo(render_report_markdown(result.report))
+    else:
+        typer.echo(render_quickcheck_text(result))
+
+
 async def _execute_ingest(
     settings: Settings,
     package: str,

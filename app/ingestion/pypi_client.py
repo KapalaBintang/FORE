@@ -62,6 +62,7 @@ class PyPIClient:
         timeout: float = 20.0,
     ) -> None:
         self._owns_client = http_client is None
+        self.requests_made: int = 0
         self._client = http_client or httpx.AsyncClient(
             base_url=PYPI_BASE_URL,
             timeout=timeout,
@@ -88,6 +89,7 @@ class PyPIClient:
             DEFAULT_POLICY.check_http_request("GET", url, allowed_hosts=frozenset({"pypi.org"}))
         except PolicyViolationError as exc:
             raise IngestionError(exc.detail) from exc
+        self.requests_made += 1
         response = await self._client.get(url)
         if response.status_code == 404:
             raise PackageNotFoundError(f"Package {pkg!r} was not found on PyPI.")
@@ -105,6 +107,7 @@ class PyPIClient:
             DEFAULT_POLICY.check_http_request("GET", url, allowed_hosts=frozenset({"pypi.org"}))
         except PolicyViolationError as exc:
             raise IngestionError(exc.detail) from exc
+        self.requests_made += 1
         response = await self._client.get(url)
         if response.status_code == 404:
             raise VersionNotFoundError(
