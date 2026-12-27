@@ -44,14 +44,13 @@ def test_wheel_builds_cleanly_and_runs_entry_points_in_clean_venv(tmp_path: Path
     assert len(wheels) == 1
     wheel_path = wheels[0]
 
-    # Verify wheel contains app + evals and excludes secrets/results/ci_smoke.
+    # Verify wheel contains app and excludes evals/tests/secrets/results/ci_smoke.
     with zipfile.ZipFile(wheel_path) as zf:
         names = zf.namelist()
     assert any(n.startswith("app/") for n in names)
-    assert any(n.startswith("evals/") for n in names)
+    assert not any(n.startswith("evals/") for n in names)
+    assert not any(n.startswith("tests/") for n in names)
     assert not any(n == ".env" or n.endswith("/.env") for n in names)
-    assert not any(n.startswith("evals/results/") for n in names)
-    assert not any(n.startswith("evals/ci_smoke/") for n in names)
 
     # Install the wheel into an isolated clean venv and invoke console entry points.
     clean_venv = tmp_path / "clean-venv"
