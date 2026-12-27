@@ -1,0 +1,315 @@
+from __future__ import annotations
+
+import base64
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+import yaml
+
+
+def _b64(text: str) -> str:
+    return base64.b64encode(text.encode("utf-8")).decode("ascii")
+
+
+def _git(cwd: Path, *args: str) -> str:
+    res = subprocess.run(
+        ["git", *args],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return res.stdout.strip()
+
+
+def test_diff_dependency_texts_detects_pinned_upgrades_and_unpinned_changes() -> None:
+    from app.action import diff_dependency_texts
+
+    old_files = {
+        "requirements.txt": ("httpx==0.27.0\npytest==8.3.0\nrequests>=2.31.0\nremovedpkg==1.0.0\n"),
+        "pyproject.toml": ('[project]\nname = "demo"\ndependencies = ["click==7.1.2"]\n'),
+    }
+    new_files = {
+        "requirements.txt": ("httpx==0.28.0\npytest==8.3.0\nrequests>=2.32.0\nnewpkg==1.0.0\n"),
+        "pyproject.toml": ('[project]\nname = "demo"\ndependencies = ["click==8.0.0"]\n'),
+    }
+
+    upgrades, unpinned = diff_dependency_texts(old_files, new_files)
+    by_pkg = {u.package: u for u in upgrades}
+    assert set(by_pkg) == {"httpx", "click"}
+    assert by_pkg["httpx"].from_version == "0.27.0"
+    assert by_pkg["httpx"].to_version == "0.28.0"
+    assert by_pkg["httpx"].source_file == "requirements.txt"
+    assert by_pkg["click"].from_version == "7.1.2"
+    assert by_pkg["click"].to_version == "8.0.0"
+    assert by_pkg["click"].source_file == "pyproject.toml"
+
+    assert any(u.package == "requests" for u in unpinned)
+
+
+@pytest.mark.asyncio
+async def test_action_scans_checked_out_git_repo_and_renders_safe_pr_comment(
+    tmp_path: Path,
+) -> None:
+    from app.action import COMMENT_MARKER, render_pr_comment, run_action_on_repo
+
+    repo = tmp_path / "pr_repo"
+    repo.mkdir()
+    _git(repo, "init")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test User")
+
+    (repo / "requirements.txt").write_text("httpx==0.27.0\n", encoding="utf-8")
+    (repo / "client.py").write_text(
+        "import httpx\n\ndef make_client():\n"
+        "    return httpx.Client(proxies={'http://': 'http://x'})\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", "requirements.txt", "client.py")
+    _git(repo, "commit", "-m", "base")
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    (repo / "requirements.txt").write_text("httpx==0.28.0\n", encoding="utf-8")
+    _git(repo, "add", "requirements.txt")
+    _git(repo, "commit", "-m", "bump httpx")
+    head_sha = _git(repo, "rev-parse", "HEAD")
+
+    def _pypi_handler(request: httpx.Request) -> httpx.Response:
+        ver = "0.27.0" if "0.27.0" in request.url.path else "0.28.0"
+        return httpx.Response(
+            200,
+            json={
+                "info": {
+                    "name": "httpx",
+                    "version": ver,
+                    "requires_python": ">=3.8",
+                    "requires_dist": [],
+                    "project_urls": {"Source": "https://github.com/encode/httpx"},
+                },
+                "urls": [{"upload_time_iso_8601": "2024-01-01T00:00:00Z"}],
+            },
+            request=request,
+        )
+
+    old_src = "class Client:\n    def __init__(self, proxies=None):\n        pass\n"
+    new_src = "# comment\nclass Client:\n    def __init__(self, proxy=None):\n        pass\n"
+
+    def _gh_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        query = request.url.query.decode("ascii")
+        if path == "/repos/encode/httpx/tags":
+            return httpx.Response(
+                200, json=[{"name": "0.28.0"}, {"name": "0.27.0"}], request=request
+            )
+        if path == "/repos/encode/httpx/compare/0.27.0...0.28.0":
+            return httpx.Response(
+                200,
+                json={
+                    "html_url": "https://github.com/encode/httpx/compare/0.27.0...0.28.0",
+                    "total_commits": 1,
+                    "commits": [],
+                    "files": [{"filename": "httpx/__init__.py", "status": "modified"}],
+                },
+                request=request,
+            )
+        if path == "/repos/encode/httpx/contents/httpx/__init__.py" and "ref=0.27.0" in query:
+            return httpx.Response(
+                200,
+                json={
+                    "type": "file",
+                    "encoding": "base64",
+                    "content": _b64(old_src),
+                    "html_url": "https://github.com/encode/httpx/blob/0.27.0/httpx/__init__.py",
+                },
+                request=request,
+            )
+        if path == "/repos/encode/httpx/contents/httpx/__init__.py" and "ref=0.28.0" in query:
+            return httpx.Response(
+                200,
+                json={
+                    "type": "file",
+                    "encoding": "base64",
+                    "content": _b64(new_src),
+                    "html_url": "https://github.com/encode/httpx/blob/0.28.0/httpx/__init__.py",
+                },
+                request=request,
+            )
+        return httpx.Response(404, json={"message": "not found"}, request=request)
+
+    pypi_http = httpx.AsyncClient(
+        base_url="https://pypi.org", transport=httpx.MockTransport(_pypi_handler)
+    )
+    gh_http = httpx.AsyncClient(
+        base_url="https://api.github.com", transport=httpx.MockTransport(_gh_handler)
+    )
+    async with pypi_http, gh_http:
+        result = await run_action_on_repo(
+            repo,
+            base_sha=base_sha,
+            head_sha=head_sha,
+            max_packages=5,
+            use_cache=False,
+            pypi_http_client=pypi_http,
+            github_http_client=gh_http,
+        )
+
+    assert len(result.packages) == 1
+    assert result.packages[0].status == "checked"
+    comment = render_pr_comment(result)
+    assert COMMENT_MARKER in comment
+    assert "client.py:4" in comment
+    assert "httpx/__init__.py" in comment
+    assert "not analyzed" in comment.lower()
+    assert "dynamic" in comment.lower()
+    assert "<script" not in comment.lower()
+
+
+@pytest.mark.asyncio
+async def test_post_or_update_pr_comment_creates_updates_and_handles_fork_403(
+    tmp_path: Path,
+) -> None:
+    from app.action import COMMENT_MARKER, post_or_update_pr_comment, write_job_summary
+
+    summary_file = tmp_path / "summary.md"
+    body = f"{COMMENT_MARKER}\n## Upgrade Risk Report\nSafe body"
+    write_job_summary(summary_file, body)
+    assert summary_file.read_text(encoding="utf-8").strip() == body.strip()
+
+    # 1. Create new comment when none exists
+    calls_create: list[tuple[str, str]] = []
+
+    def _create_handler(request: httpx.Request) -> httpx.Response:
+        calls_create.append((request.method, request.url.path))
+        if request.method == "GET":
+            return httpx.Response(200, json=[], request=request)
+        if request.method == "POST":
+            return httpx.Response(201, json={"id": 101}, request=request)
+        return httpx.Response(500, request=request)
+
+    async with httpx.AsyncClient(
+        base_url="https://api.github.com", transport=httpx.MockTransport(_create_handler)
+    ) as client:
+        outcome = await post_or_update_pr_comment(
+            repository="owner/repo",
+            pr_number=42,
+            body=body,
+            token="ghs_fake_secret_token_value",
+            http_client=client,
+        )
+    assert outcome.status == "created"
+    assert ("POST", "/repos/owner/repo/issues/42/comments") in calls_create
+
+    # 2. Update existing marker comment via PATCH
+    calls_update: list[tuple[str, str]] = []
+
+    def _update_handler(request: httpx.Request) -> httpx.Response:
+        calls_update.append((request.method, request.url.path))
+        if request.method == "GET":
+            return httpx.Response(
+                200,
+                json=[{"id": 777, "body": f"{COMMENT_MARKER}\nold content"}],
+                request=request,
+            )
+        if request.method == "PATCH":
+            return httpx.Response(200, json={"id": 777}, request=request)
+        return httpx.Response(500, request=request)
+
+    async with httpx.AsyncClient(
+        base_url="https://api.github.com", transport=httpx.MockTransport(_update_handler)
+    ) as client:
+        outcome = await post_or_update_pr_comment(
+            repository="owner/repo",
+            pr_number=42,
+            body=body,
+            token="ghs_fake_secret_token_value",
+            http_client=client,
+        )
+    assert outcome.status == "updated"
+    assert ("PATCH", "/repos/owner/repo/issues/comments/777") in calls_update
+
+    # 3. Fork PR 403 falls back cleanly without leaking token
+    def _fork_403_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json=[], request=request)
+        return httpx.Response(
+            403,
+            json={"message": "Resource not accessible by integration"},
+            request=request,
+        )
+
+    async with httpx.AsyncClient(
+        base_url="https://api.github.com", transport=httpx.MockTransport(_fork_403_handler)
+    ) as client:
+        outcome = await post_or_update_pr_comment(
+            repository="owner/repo",
+            pr_number=42,
+            body=body,
+            token="ghs_fake_secret_token_value",
+            http_client=client,
+        )
+    assert outcome.status == "fallback_summary_only"
+    assert "ghs_fake_secret_token_value" not in (outcome.message or "")
+
+
+def test_action_yml_and_example_workflow_follow_security_rules() -> None:
+    action_path = Path("action.yml")
+    workflow_path = Path("examples/workflows/upgrade-risk.yml")
+    assert action_path.is_file(), "Missing action.yml"
+    assert workflow_path.is_file(), "Missing examples/workflows/upgrade-risk.yml"
+
+    action_raw = action_path.read_text(encoding="utf-8")
+    action_data: dict[str, Any] = yaml.safe_load(action_raw)
+    assert action_data["runs"]["using"] == "composite"
+
+    steps = action_data["runs"]["steps"]
+    all_runs = "\n".join(str(s.get("run", "")) for s in steps)
+    # Never interpolate untrusted PR/event or input expressions directly in shell scripts.
+    assert "${{ github.event." not in all_runs
+    assert "${{ inputs." not in all_runs
+    assert "${{ github.token }}" not in all_runs
+    # Install from action directory (github.action_path), not from PyPI.
+    assert "github.action_path" in action_raw
+    assert "pip install repo-analyst" not in all_runs
+    # Pass github.token through env, never echo it.
+    assert any(
+        isinstance(s.get("env"), dict) and s["env"].get("GITHUB_TOKEN") == "${{ github.token }}"
+        for s in steps
+    )
+    assert "echo" not in all_runs.lower() or "github_token" not in all_runs.lower()
+
+    wf_raw = workflow_path.read_text(encoding="utf-8")
+    wf_data: dict[str, Any] = yaml.safe_load(wf_raw)
+    on_block = wf_data.get("on", wf_data.get(True))
+    assert "pull_request" in on_block
+    assert "pull_request_target" not in on_block
+    assert "pull_request_target" not in wf_raw
+    perms = wf_data.get("permissions", {})
+    assert perms.get("contents") == "read"
+    assert perms.get("pull-requests") == "write"
+    assert len(perms) == 2
+    assert "v0.13.0" in wf_raw
+    assert "pushed" in wf_raw.lower()
+
+
+def test_render_pr_comment_escapes_untrusted_html() -> None:
+    from app.action import render_pr_comment
+    from app.scan import PackageScanEntry, ProjectScanResult
+
+    res = ProjectScanResult(
+        project_path=".",
+        requirements_sources=["requirements.txt"],
+        max_packages=5,
+        packages=[
+            PackageScanEntry(
+                package="demo",
+                status="error",
+                note='Upstream text <script>alert("xss")</script> here',
+            )
+        ],
+    )
+    rendered = render_pr_comment(res)
+    assert "<script>" not in rendered
+    assert "&lt;script&gt;" in rendered

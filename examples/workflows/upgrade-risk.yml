@@ -1,0 +1,36 @@
+# Example workflow for Upgrade Risk Analyst (deterministic signals + local AST scan).
+#
+# IMPORTANT:
+# - This workflow only works after the v0.13.0 tag is pushed to KapalaBintang/FORE.
+# - The GitHub Action itself is currently UNVERIFIED on a live pull request; diff parsing,
+#   local AST impact scanning, and PR comment upsert/fallback logic are tested offline.
+# - Requires NO LLM, NO API keys, and NO extra repository secrets.
+# - Uses the `pull_request` event with least-privilege permissions (no elevated fork trigger).
+#   On fork PRs where GitHub downgrades GITHUB_TOKEN to read-only, the Action falls back
+#   cleanly to writing the report to the GitHub Job Summary only.
+
+name: Upgrade Risk Check
+
+on:
+  pull_request:
+    paths:
+      - "**/requirements*.txt"
+      - "**/pyproject.toml"
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  upgrade-risk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout pull request repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run Upgrade Risk Analyst scan
+        uses: KapalaBintang/FORE@v0.13.0
+        with:
+          max-packages: "5"
