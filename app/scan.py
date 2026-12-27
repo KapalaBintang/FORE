@@ -34,6 +34,7 @@ class PackageScanEntry(BaseModel):
     specifier: str | None = None
     from_version: str | None = None
     to_version: str | None = None
+    to_version_source: Literal["explicit", "pypi_latest"] | None = None
     status: PackageScanStatus
     note: str | None = None
     quickcheck: QuickcheckResult | None = None
@@ -140,16 +141,19 @@ async def run_project_scan(
         *,
         source_file: str | None,
         specifier: str | None,
+        to_version_source: Literal["explicit", "pypi_latest"],
     ) -> PackageScanEntry:
         if from_ver == to_ver:
+            suffix = " (latest on PyPI)" if to_version_source == "pypi_latest" else ""
             return PackageScanEntry(
                 package=pkg,
                 source_file=source_file,
                 specifier=specifier,
                 from_version=from_ver,
                 to_version=to_ver,
+                to_version_source=to_version_source,
                 status="up_to_date",
-                note=f"Already pinned at target version {to_ver}.",
+                note=f"Already pinned at target version {to_ver}{suffix}.",
             )
         try:
             qc = await run_quickcheck(
@@ -171,6 +175,7 @@ async def run_project_scan(
                 specifier=specifier,
                 from_version=from_ver,
                 to_version=to_ver,
+                to_version_source=to_version_source,
                 status="error",
                 note=str(exc),
             )
@@ -188,6 +193,7 @@ async def run_project_scan(
             specifier=specifier,
             from_version=from_ver,
             to_version=to_ver,
+            to_version_source=to_version_source,
             status="checked",
             quickcheck=qc,
             impact=impact,
@@ -242,6 +248,7 @@ async def run_project_scan(
                     to_ver,
                     source_file=src_file,
                     specifier=spec_str,
+                    to_version_source="explicit",
                 )
             )
     else:
@@ -310,6 +317,7 @@ async def run_project_scan(
                         latest_ver,
                         source_file=src_file,
                         specifier=spec_str,
+                        to_version_source="pypi_latest",
                     )
                 )
 
@@ -347,8 +355,13 @@ def render_scan_text(result: ProjectScanResult) -> str:
         impact = entry.impact
         findings_by_id = {f.id: f for f in report.findings}
 
+        to_label = (
+            f"{entry.to_version} (latest on PyPI)"
+            if entry.to_version_source == "pypi_latest"
+            else str(entry.to_version)
+        )
         lines.append(
-            f"Package: {entry.package} {entry.from_version} -> {entry.to_version} "
+            f"Package: {entry.package} {entry.from_version} -> {to_label} "
             f"(from {entry.source_file or 'requirements'})"
         )
         lines.append(f"  Verdict: {report.verdict.upper()} (signals-only)")
@@ -426,9 +439,10 @@ def render_scan_markdown(result: ProjectScanResult) -> str:
         report = entry.quickcheck.report
         impact = entry.impact
         findings_by_id = {f.id: f for f in report.findings}
+        to_md_note = " (latest on PyPI)" if entry.to_version_source == "pypi_latest" else ""
         lines.append(
-            f"## `{entry.package}` `{entry.from_version}` -> `{entry.to_version}` "
-            f"(`{report.verdict.upper()}`, signals-only)"
+            f"## `{entry.package}` `{entry.from_version}` -> `{entry.to_version}`"
+            f"{to_md_note} (`{report.verdict.upper()}`, signals-only)"
         )
         lines.append("")
         affected_hits = [

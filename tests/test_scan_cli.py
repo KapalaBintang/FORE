@@ -234,6 +234,8 @@ async def test_scan_requirements_caps_packages_and_reports_skipped(tmp_path: Pat
     assert "pkg-b" in text
     assert "pkg-c" in text
     assert "skipped" in text.lower()
+    assert "latest on pypi" in text.lower()
+    assert result.packages[0].to_version_source == "pypi_latest"
 
 
 @pytest.mark.asyncio
