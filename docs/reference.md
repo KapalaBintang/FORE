@@ -294,6 +294,7 @@ FORE/
 │   ├── list_free_models.py
 │   ├── metrics_report.py
 │   ├── render_readme_hero.py # Renders verbatim scan output into docs/assets/hero-scan.png
+│   ├── render_web_showcase.py # Records live GSAP web hero into docs/assets/web-showcase.gif
 │   └── seed_ci_smoke.py
 ├── tests/                # Python unit and integration tests
 ├── web/                  # React + Vite + TypeScript + Tailwind frontend (Vitest + Playwright)

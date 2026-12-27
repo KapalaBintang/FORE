@@ -112,6 +112,20 @@ repo-analyst quickcheck iniconfig 1.1.1 2.0.0
 
 ---
 
+## Antarmuka Web
+
+Lebih suka memakai browser daripada CLI? Frontend React + TypeScript (`web/`) menyediakan galeri 16 paket tanpa API key, progres SSE langsung dengan kunci BYOK hanya di memori, dan pemindaian dampak AST lokal.
+
+<div align="center">
+
+<img src="../assets/web-showcase.gif" alt="Tampilan animasi antarmuka web Upgrade Risk Analyst dengan obor Prometheus beranimasi GSAP, kartu AST signal diff, dan coverage gate bertema gelap" width="780" />
+
+<sub>Direkam langsung dari <code>web/dist</code> menggunakan <a href="../../scripts/render_web_showcase.py">scripts/render_web_showcase.py</a>. Jalankan secara lokal lewat <a href="../reference.md#full-setup-agent-postgres-web-ui-mcp"><code>repo-analyst serve</code></a> atau Docker.</sub>
+
+</div>
+
+---
+
 ## Cara kerja
 
 CLI bawaan (`quickcheck`, `scan`) dan GitHub Action hanya menjalankan pemeriksaan deterministik: mengambil metadata rilis PyPI dan berkas `.py` yang berubah antar-tag GitHub, membandingkan tanda tangan AST publik, lalu mencocokkan simbol terdampak dengan repositori lokal Anda tanpa mengunggah kode Anda. Mode penuh opsional menambahkan indeks hibrida Postgres + pgvector, server MCP *read-only* dengan 11 alat, dan agen LangGraph yang membaca changelog, PR yang digabung, serta *issue* pasca-rilis lalu memeriksa setiap klaim terhadap sitasinya.

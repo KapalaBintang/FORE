@@ -112,6 +112,20 @@ repo-analyst quickcheck iniconfig 1.1.1 2.0.0
 
 ---
 
+## Web UI
+
+Prefer a browser over the CLI? The React + TypeScript frontend (`web/`) serves a 16-package precomputed gallery with zero keys, live SSE progress with memory-only BYOK keys, and local AST impact checks.
+
+<div align="center">
+
+<img src="docs/assets/web-showcase.gif" alt="Animated showcase of the Upgrade Risk Analyst web UI featuring the GSAP-animated Prometheus torch, floating AST signal diff and coverage gate cards, and dark obsidian interface" width="780" />
+
+<sub>Recorded live from <code>web/dist</code> with <a href="scripts/render_web_showcase.py">scripts/render_web_showcase.py</a>. Run locally via <a href="docs/reference.md#full-setup-agent-postgres-web-ui-mcp"><code>repo-analyst serve</code></a> or Docker.</sub>
+
+</div>
+
+---
+
 ## How it works
 
 The default CLI (`quickcheck`, `scan`) and GitHub Action run deterministic checks only: they fetch PyPI release metadata and changed `.py` files across GitHub tags, diff public AST signatures, and match affected symbols against your local repository without uploading your code. Optional full mode adds a Postgres + pgvector hybrid index, an 11-tool read-only MCP server, and a LangGraph agent that reads changelogs, merged PRs, and post-release issues and checks every claim against its citations.
