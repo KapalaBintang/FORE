@@ -5,11 +5,7 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
-import psycopg
-from psycopg import sql
-from psycopg.rows import dict_row
-from psycopg.types.json import Jsonb
-
+from app.extras import require_psycopg
 from app.retrieval.embedder import normalize_vector
 from app.retrieval.exceptions import (
     EmbeddingModelMismatchError,
@@ -309,10 +305,13 @@ class InMemoryChunkStore:
 
 class PostgresChunkStore:
     def __init__(self, database_url: str) -> None:
+        self._psycopg, self._sql, self._dict_row, self._jsonb = require_psycopg(
+            "Postgres chunk store"
+        )
         self._database_url = database_url
 
-    def _connect(self) -> psycopg.Connection[dict[str, Any]]:
-        return psycopg.connect(self._database_url, row_factory=dict_row)
+    def _connect(self) -> Any:
+        return self._psycopg.connect(self._database_url, row_factory=self._dict_row)
 
     def get_index_metadata(self, index_name: str = "default") -> IndexMetadata | None:
         with self._connect() as conn, conn.cursor() as cur:
@@ -371,17 +370,19 @@ class PostgresChunkStore:
 
             if needs_hnsw_recreate:
                 cur.execute(
-                    sql.SQL("DROP INDEX IF EXISTS {idx}").format(idx=sql.Identifier(hnsw_ident))
+                    self._sql.SQL("DROP INDEX IF EXISTS {idx}").format(
+                        idx=self._sql.Identifier(hnsw_ident)
+                    )
                 )
                 # Dimension is validated as an int in [1, 2000], safe to embed as vector(dim).
-                create_idx = sql.SQL(
+                create_idx = self._sql.SQL(
                     "CREATE INDEX {idx} ON chunks "
                     "USING hnsw ((embedding::vector({dim})) vector_cosine_ops) "
                     "WHERE index_name = {index_name}"
                 ).format(
-                    idx=sql.Identifier(hnsw_ident),
-                    dim=sql.Literal(dim),
-                    index_name=sql.Literal(index_name),
+                    idx=self._sql.Identifier(hnsw_ident),
+                    dim=self._sql.Literal(dim),
+                    index_name=self._sql.Literal(index_name),
                 )
                 cur.execute(create_idx)
 
@@ -409,7 +410,7 @@ class PostgresChunkStore:
                     chunker_name,
                     embedder_max_seq_length,
                     chunks_exceeding_max_length,
-                    Jsonb(dict(config) if config else {}),
+                    self._jsonb(dict(config) if config else {}),
                     now,
                 ),
             )
@@ -461,7 +462,7 @@ class PostgresChunkStore:
                     chunk.token_count,
                     chunk.chunk_index,
                     chunk.timestamp,
-                    Jsonb(chunk.metadata),
+                    self._jsonb(chunk.metadata),
                     embedding_model,
                     dim,
                     format_pgvector(embedding),
@@ -508,11 +509,12 @@ class PostgresChunkStore:
         version_window: str | None = None,
         source_types: Sequence[str] | None = None,
         index_name: str = "default",
-    ) -> tuple[sql.Composed, list[Any]]:
+    ) -> tuple[Any, list[Any]]:
+        _, sql, _, _ = require_psycopg("Postgres chunk store")
         dim = _validate_dim(embedding_dim)
         vec_literal = format_pgvector(query_embedding)
         # Literal index_name matches the partial HNSW index predicate WHERE index_name = '...'
-        where_clauses: list[sql.Composed] = [
+        where_clauses: list[Any] = [
             sql.SQL("index_name = {idx_name}").format(idx_name=sql.Literal(index_name))
         ]
         params: list[Any] = [vec_literal]
@@ -612,28 +614,28 @@ class PostgresChunkStore:
         if not terms:
             return []
 
-        where_clauses: list[sql.Composed] = [
-            sql.SQL("c.index_name = %s"),
-            sql.SQL("c.fts_vector @@ q.tsq"),
+        where_clauses: list[Any] = [
+            self._sql.SQL("c.index_name = %s"),
+            self._sql.SQL("c.fts_vector @@ q.tsq"),
         ]
         params: list[Any] = [terms, index_name]
 
         if package is not None:
-            where_clauses.append(sql.SQL("c.package = %s"))
+            where_clauses.append(self._sql.SQL("c.package = %s"))
             params.append(package)
         if version_window is not None:
-            where_clauses.append(sql.SQL("c.version_window = %s"))
+            where_clauses.append(self._sql.SQL("c.version_window = %s"))
             params.append(version_window)
         if source_types:
-            where_clauses.append(sql.SQL("c.source_type = ANY(%s)"))
+            where_clauses.append(self._sql.SQL("c.source_type = ANY(%s)"))
             params.append(list(source_types))
 
         params.append(top_k)
-        where_sql = sql.SQL(" AND ").join(where_clauses)
+        where_sql = self._sql.SQL(" AND ").join(where_clauses)
 
         # Build OR-joined tsquery using 'simple' config so dotted identifiers and versions
         # are preserved without stemming.
-        stmt = sql.SQL(
+        stmt = self._sql.SQL(
             """
             WITH q AS (
                 SELECT string_agg(plainto_tsquery('simple', term)::text, ' | ')::tsquery AS tsq

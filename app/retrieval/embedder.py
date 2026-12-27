@@ -37,9 +37,15 @@ class Embedder(Protocol):
 
 
 def _default_st_factory(model_name: str, device: str) -> Any:
-    from sentence_transformers import SentenceTransformer
+    from app.extras import require_extra
 
-    return SentenceTransformer(model_name, device=device)
+    st = require_extra(
+        "sentence_transformers",
+        "retrieval",
+        feature="Vector embeddings",
+        expected_missing_roots=("sentence_transformers", "torch"),
+    )
+    return st.SentenceTransformer(model_name, device=device)
 
 
 def _read_model_dimension(model: Any) -> int | None:

@@ -239,7 +239,10 @@ class LangfuseTraceBackend:
         *,
         mask_fn: Callable[..., Any] | None = None,
     ) -> None:
-        from langfuse import Langfuse
+        from app.extras import require_extra
+
+        langfuse_mod = require_extra("langfuse", "obs", feature="Langfuse tracing")
+        Langfuse = langfuse_mod.Langfuse
 
         self._config = config
         self._client = Langfuse(

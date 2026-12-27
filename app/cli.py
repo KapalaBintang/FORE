@@ -1,24 +1,12 @@
 import asyncio
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
-import psycopg
 import typer
 
 from app import __version__
-from app.agent.baseline_a import plan_baseline_a, run_baseline_a
-from app.agent.baseline_b import plan_baseline_b, run_baseline_b
-from app.agent.checkpointer import CheckpointerMode, open_checkpointer, run_async
-from app.agent.context import DryRunPlan
-from app.agent.gateway import InProcessToolGateway
-from app.agent.graph import AgentDryRunPlan, plan_agent_dry_run, run_agent_graph
-from app.agent.state import AgentBudgets
-from app.agent.trace import NodeStreamEvent, format_stream_line
 from app.config import Settings, get_settings
-from app.db.chunk_store import PostgresChunkStore
-from app.db.llm_store import PostgresLLMStore
-from app.db.migrations import run_migrations
-from app.db.repository import PostgresIngestionStore
+from app.extras import MissingExtraError, is_psycopg_operational_error, require_extra
 from app.impact.models import ImpactScanError
 from app.impact.scan import is_remote_scan_target, scan_impact
 from app.ingestion.exceptions import IngestionError
@@ -31,59 +19,108 @@ from app.ingestion.snapshot import (
     fetch_changed_py_file_contents,
 )
 from app.ingestion.sync import SyncLimits, SyncService, SyncSummary
-from app.llm.base import LLMResponse
 from app.llm.exceptions import LLMError
-from app.llm.openrouter import OpenRouterClient
-from app.mcp_server.data_source import DataSourceMode, EvidenceDataSource, RetrievalMode
-from app.mcp_server.server import MCPServerContext, create_mcp_server, run_stdio_server
-from app.obs.tracing import create_tracer_from_settings
 from app.report.render import render_report_markdown
 from app.report.schema import UpgradeReport
-from app.retrieval.chunker import FixedSizeChunker
-from app.retrieval.embedder import DEFAULT_EMBEDDING_MODEL, SentenceTransformerEmbedder
 from app.retrieval.exceptions import RetrievalError
-from app.retrieval.indexer import IndexService, IndexSummary, load_case_from_snapshot
-from app.retrieval.vector import VectorRetriever
-from evals.adversarial.runner import (
-    DEFAULT_ADVERSARIAL_DATASET_PATH,
-    format_adversarial_table,
-    run_adversarial_eval,
-)
-from evals.adversarial.schema import AdversarialCategory
-from evals.experiments.config import load_experiment_configs
-from evals.experiments.runner import (
-    DEFAULT_DATASET_PATH,
-    DEFAULT_EXPERIMENTS_DIR,
-    DEFAULT_RESULTS_DIR,
-    ExperimentComparisonReport,
-    format_experiments_markdown,
-    run_retrieval_experiments,
-)
-from evals.runner import (
-    ReportEvalOutput,
-    ReportMode,
-    RetrievalEvalOutput,
-    format_report_comparison_markdown,
-    format_report_table,
-    format_retrieval_table,
-    make_default_case_loader,
-    run_report_comparison,
-    run_report_eval,
-    run_retrieval_eval,
-)
-from evals.schema import SplitFilter, load_eval_cases
-from evals.thresholds import (
-    DEFAULT_THRESHOLDS_PATH,
-    check_eval_thresholds,
-    format_threshold_report,
-    load_thresholds,
-)
-from evals.validate import (
-    DatasetValidationError,
-    compute_file_sha256,
-    format_validation_report,
-    validate_eval_dataset,
-)
+
+DEFAULT_EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5"
+DEFAULT_THRESHOLDS_PATH = Path("evals/thresholds.yaml")
+DEFAULT_DATASET_PATH = Path("evals/datasets/cases.jsonl")
+DEFAULT_EXPERIMENTS_DIR = Path("evals/experiments")
+DEFAULT_RESULTS_DIR = Path("evals/results")
+DEFAULT_ADVERSARIAL_DATASET_PATH = Path("evals/adversarial/examples.jsonl")
+
+DataSourceMode = Literal["db", "snapshot", "live"]
+RetrievalMode = Literal["vector", "keyword", "hybrid"]
+CheckpointerMode = Literal["none", "memory", "postgres"]
+ReportMode = Literal["baseline-a", "baseline-b", "agent", "agent+signals", "skill"]
+SplitFilter = Literal["dev", "test", "all"]
+AdversarialCategory = Literal[
+    "injection_release_notes",
+    "injection_issue_pr",
+    "ssrf_malicious_input",
+    "prompt_leak",
+    "malformed_tool_output",
+]
+
+_LAZY_ATTRS: dict[str, tuple[str, str, str, str, tuple[str, ...]]] = {
+    "PostgresIngestionStore": (
+        "app.db.repository",
+        "PostgresIngestionStore",
+        "db",
+        "Postgres ingestion store",
+        ("psycopg",),
+    ),
+    "PostgresLLMStore": (
+        "app.db.llm_store",
+        "PostgresLLMStore",
+        "db",
+        "Postgres LLM store",
+        ("psycopg",),
+    ),
+    "PostgresChunkStore": (
+        "app.db.chunk_store",
+        "PostgresChunkStore",
+        "db",
+        "Postgres chunk store",
+        ("psycopg",),
+    ),
+    "run_migrations": (
+        "app.db.migrations",
+        "run_migrations",
+        "db",
+        "Database migrations",
+        ("psycopg",),
+    ),
+    "OpenRouterClient": (
+        "app.llm.openrouter",
+        "OpenRouterClient",
+        "agent",
+        "OpenRouter LLM client",
+        ("langchain_openai", "langchain_core", "openai"),
+    ),
+    "open_checkpointer": (
+        "app.agent.checkpointer",
+        "open_checkpointer",
+        "agent",
+        "Agent checkpointer",
+        ("langgraph", "psycopg", "psycopg_pool"),
+    ),
+}
+
+
+def _get_lazy(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    mod_path, attr_name, extra, feature, roots = _LAZY_ATTRS[name]
+    mod = require_extra(mod_path, extra, feature=feature, expected_missing_roots=roots)
+    return getattr(mod, attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_ATTRS:
+        return _get_lazy(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _require_evals_module(mod_path: str) -> Any:
+    return require_extra(
+        mod_path,
+        "eval",
+        feature="Evaluation suite (run from a repository checkout)",
+        expected_missing_roots=("evals", "yaml"),
+    )
+
+
+def _handle_cli_error(exc: Exception, handled_types: tuple[type[BaseException], ...]) -> None:
+    if not isinstance(
+        exc, (*handled_types, MissingExtraError)
+    ) and not is_psycopg_operational_error(exc):
+        raise exc
+    typer.secho(f"Error: {exc}", fg=typer.colors.RED, err=True)
+    raise typer.Exit(code=1) from exc
+
 
 app = typer.Typer(
     name="repo-analyst",
@@ -112,8 +149,8 @@ async def _execute_ingest(
     repo_override: str | None,
     limits: SyncLimits,
 ) -> SyncSummary:
-    run_migrations(settings.database_url)
-    store = PostgresIngestionStore(settings.database_url)
+    _get_lazy("run_migrations")(settings.database_url)
+    store = _get_lazy("PostgresIngestionStore")(settings.database_url)
     token = settings.github_token.get_secret_value() if settings.github_token else None
 
     async with PyPIClient() as pypi, GitHubClient(token=token) as github:
@@ -160,9 +197,8 @@ def ingest(
                 limits=limits,
             )
         )
-    except (IngestionError, psycopg.OperationalError) as exc:
-        typer.secho(f"Error: {exc}", fg=typer.colors.RED, err=True)
-        raise typer.Exit(code=1) from exc
+    except Exception as exc:
+        _handle_cli_error(exc, (IngestionError,))
 
     repo_label = summary.repo.full_name if summary.repo else "unresolved"
     typer.echo(
@@ -226,7 +262,6 @@ def snapshot(
 ) -> None:
     """Export an ingested package upgrade window to a frozen dated JSONL snapshot."""
     settings = get_settings()
-    store = PostgresIngestionStore(settings.database_url)
     caps = SnapshotFileCaps(
         max_files=max_files if max_files is not None else settings.snapshot_max_files,
         max_bytes_per_file=(
@@ -239,6 +274,7 @@ def snapshot(
         ),
     )
     try:
+        store = _get_lazy("PostgresIngestionStore")(settings.database_url)
         file_contents = None
         if include_files:
             loaded = store.load_case_data(package, f"{from_version}..{to_version}")
@@ -264,9 +300,8 @@ def snapshot(
             file_contents=file_contents,
             caps=caps,
         )
-    except (IngestionError, psycopg.OperationalError) as exc:
-        typer.secho(f"Error: {exc}", fg=typer.colors.RED, err=True)
-        raise typer.Exit(code=1) from exc
+    except Exception as exc:
+        _handle_cli_error(exc, (IngestionError,))
 
     typer.echo(f"Snapshot written to {stats.path} (schema_version={stats.schema_version})")
     typer.echo(
@@ -278,10 +313,11 @@ def snapshot(
         typer.echo(f"Note: {stats.note}")
 
 
-def _execute_llm_check(settings: Settings) -> tuple[LLMResponse, int]:
-    run_migrations(settings.database_url)
-    store = PostgresLLMStore(settings.database_url)
-    client = OpenRouterClient.from_settings(settings, store=store, cache_mode="off")
+def _execute_llm_check(settings: Settings) -> tuple[Any, int]:
+    client_cls = _get_lazy("OpenRouterClient")
+    _get_lazy("run_migrations")(settings.database_url)
+    store = _get_lazy("PostgresLLMStore")(settings.database_url)
+    client = client_cls.from_settings(settings, store=store, cache_mode="off")
     response = client.chat([{"role": "user", "content": "Reply with OK."}])
     return response, client.remaining_quota()
 
@@ -292,9 +328,8 @@ def llm_check() -> None:
     settings = get_settings()
     try:
         response, remaining = _execute_llm_check(settings)
-    except (LLMError, psycopg.OperationalError) as exc:
-        typer.secho(f"Error: {exc}", fg=typer.colors.RED, err=True)
-        raise typer.Exit(code=1) from exc
+    except Exception as exc:
+        _handle_cli_error(exc, (LLMError,))
 
     typer.echo(f"Model: {response.model}")
     typer.echo(
@@ -319,13 +354,17 @@ def _execute_index(
     chunk_overlap: int,
     batch_size: int,
     rebuild: bool,
-) -> IndexSummary:
-    run_migrations(settings.database_url)
+) -> Any:
+    from app.retrieval.chunker import FixedSizeChunker
+    from app.retrieval.embedder import SentenceTransformerEmbedder
+    from app.retrieval.indexer import IndexService, load_case_from_snapshot
+
+    _get_lazy("run_migrations")(settings.database_url)
     cases = []
     if snapshot_path is not None:
         cases = [load_case_from_snapshot(snapshot_path)]
     else:
-        ingestion_store = PostgresIngestionStore(settings.database_url)
+        ingestion_store = _get_lazy("PostgresIngestionStore")(settings.database_url)
         if from_version is not None or to_version is not None:
             if not (package and from_version and to_version):
                 raise RetrievalError(
@@ -345,7 +384,7 @@ def _execute_index(
 
     chunker = FixedSizeChunker(chunk_size=chunk_size, chunk_overlap=chunk_overlap)
     embedder = SentenceTransformerEmbedder(model_name=model_name, batch_size=batch_size)
-    chunk_store = PostgresChunkStore(settings.database_url)
+    chunk_store = _get_lazy("PostgresChunkStore")(settings.database_url)
     service = IndexService(chunker=chunker, embedder=embedder, chunk_store=chunk_store)
     return service.index_cases(cases, rebuild=rebuild)
 
@@ -410,9 +449,8 @@ def index(
             batch_size=batch_size,
             rebuild=rebuild,
         )
-    except (RetrievalError, IngestionError, psycopg.OperationalError, ValueError) as exc:
-        typer.secho(f"Error: {exc}", fg=typer.colors.RED, err=True)
-        raise typer.Exit(code=1) from exc
+    except Exception as exc:
+        _handle_cli_error(exc, (RetrievalError, IngestionError, ValueError))
 
     typer.echo(
         f"Indexed {summary.chunks_count} chunks from {summary.documents_count} documents "
@@ -439,9 +477,11 @@ def _load_case_for_check(
     snapshot_path: Path | None,
 ) -> IngestedCase:
     if snapshot_path is not None:
+        from app.retrieval.indexer import load_case_from_snapshot
+
         return load_case_from_snapshot(snapshot_path)
-    run_migrations(settings.database_url)
-    store = PostgresIngestionStore(settings.database_url)
+    _get_lazy("run_migrations")(settings.database_url)
+    store = _get_lazy("PostgresIngestionStore")(settings.database_url)
     case = store.load_case_data(package, f"{from_version}..{to_version}")
     if case is None:
         raise IngestionError(
@@ -473,11 +513,25 @@ def _execute_check(
     signals_enabled: bool,
     dry_run: bool,
     scan: str | None = None,
-) -> UpgradeReport | DryRunPlan | AgentDryRunPlan:
+) -> Any:
     if scan is not None and mode != "agent":
         raise ValueError("--scan is only supported in --mode agent.")
 
     if mode == "agent":
+        graph_mod = require_extra(
+            "app.agent.graph",
+            "agent",
+            feature="Agent report generation",
+            expected_missing_roots=("langgraph", "langchain_openai", "langchain_core", "openai"),
+        )
+        from app.agent.checkpointer import run_async
+        from app.agent.gateway import InProcessToolGateway
+        from app.agent.state import AgentBudgets
+        from app.agent.trace import NodeStreamEvent, format_stream_line
+        from app.mcp_server.data_source import EvidenceDataSource
+        from app.mcp_server.server import MCPServerContext
+        from app.obs.tracing import create_tracer_from_settings
+
         budgets = AgentBudgets(
             max_llm_requests=max_llm_requests,
             max_tokens=max_tokens,
@@ -486,7 +540,7 @@ def _execute_check(
         )
         effective_source: DataSourceMode = "snapshot" if snapshot_path is not None else data_source
         if dry_run:
-            return plan_agent_dry_run(
+            return graph_mod.plan_agent_dry_run(
                 package,
                 from_version,
                 to_version,
@@ -498,7 +552,7 @@ def _execute_check(
             snapshot_path.parent if snapshot_path is not None else settings.mcp_snapshot_dir
         )
         if effective_source == "db":
-            run_migrations(settings.database_url)
+            _get_lazy("run_migrations")(settings.database_url)
         ds = EvidenceDataSource.from_settings(
             settings,
             mode_override=effective_source,
@@ -507,9 +561,9 @@ def _execute_check(
         gateway = InProcessToolGateway(
             MCPServerContext(data_source=ds, max_response_tokens=settings.mcp_max_response_tokens)
         )
-        run_migrations(settings.database_url)
-        llm_store = PostgresLLMStore(settings.database_url)
-        llm = OpenRouterClient.from_settings(settings, store=llm_store)
+        _get_lazy("run_migrations")(settings.database_url)
+        llm_store = _get_lazy("PostgresLLMStore")(settings.database_url)
+        llm = _get_lazy("OpenRouterClient").from_settings(settings, store=llm_store)
 
         cp_mode: CheckpointerMode = (
             "none" if no_checkpointer else ("postgres" if effective_source == "db" else "memory")
@@ -520,11 +574,11 @@ def _execute_check(
 
         async def _run_graph() -> UpgradeReport:
             tracer = create_tracer_from_settings(settings)
-            async with open_checkpointer(
+            async with _get_lazy("open_checkpointer")(
                 mode=cp_mode,
                 database_url=settings.database_url if cp_mode == "postgres" else None,
             ) as saver:
-                final = await run_agent_graph(
+                final = await graph_mod.run_agent_graph(
                     gateway,
                     package=package,
                     from_version=from_version,
@@ -576,15 +630,21 @@ def _execute_check(
     )
 
     if mode == "baseline-a":
+        from app.agent.baseline_a import plan_baseline_a, run_baseline_a
+
         if dry_run:
             return plan_baseline_a(case, context_token_budget=context_budget)
-        run_migrations(settings.database_url)
-        llm_store = PostgresLLMStore(settings.database_url)
-        llm = OpenRouterClient.from_settings(settings, store=llm_store)
+        _get_lazy("run_migrations")(settings.database_url)
+        llm_store = _get_lazy("PostgresLLMStore")(settings.database_url)
+        llm = _get_lazy("OpenRouterClient").from_settings(settings, store=llm_store)
         return run_baseline_a(case, llm, context_token_budget=context_budget)
 
-    run_migrations(settings.database_url)
-    chunk_store = PostgresChunkStore(settings.database_url)
+    from app.agent.baseline_b import plan_baseline_b, run_baseline_b
+    from app.retrieval.embedder import SentenceTransformerEmbedder
+    from app.retrieval.vector import VectorRetriever
+
+    _get_lazy("run_migrations")(settings.database_url)
+    chunk_store = _get_lazy("PostgresChunkStore")(settings.database_url)
     embedder = SentenceTransformerEmbedder(model_name=embedding_model)
     retriever = VectorRetriever(embedder=embedder, store=chunk_store)
     if dry_run:
@@ -595,8 +655,8 @@ def _execute_check(
             context_token_budget=context_budget,
         )
 
-    llm_store = PostgresLLMStore(settings.database_url)
-    llm = OpenRouterClient.from_settings(settings, store=llm_store)
+    llm_store = _get_lazy("PostgresLLMStore")(settings.database_url)
+    llm = _get_lazy("OpenRouterClient").from_settings(settings, store=llm_store)
     return run_baseline_b(
         case,
         retriever,
@@ -734,18 +794,12 @@ def check(
             dry_run=dry_run,
             scan=scan,
         )
-    except (
-        LLMError,
-        RetrievalError,
-        IngestionError,
-        ImpactScanError,
-        psycopg.OperationalError,
-        ValueError,
-    ) as exc:
-        typer.secho(f"Error: {exc}", fg=typer.colors.RED, err=True)
-        raise typer.Exit(code=1) from exc
+    except Exception as exc:
+        _handle_cli_error(
+            exc, (LLMError, RetrievalError, IngestionError, ImpactScanError, ValueError)
+        )
 
-    if isinstance(result, AgentDryRunPlan):
+    if type(result).__name__ == "AgentDryRunPlan":
         typer.echo(
             f"Dry run (agent): {result.package} {result.from_version} -> {result.to_version}"
         )
@@ -761,7 +815,7 @@ def check(
             typer.echo(f"  - {node_name}: {est}")
         return
 
-    if isinstance(result, DryRunPlan):
+    if type(result).__name__ == "DryRunPlan":
         typer.echo(
             f"Dry run ({result.mode}): {result.package} "
             f"{result.from_version} -> {result.to_version}"
@@ -807,23 +861,30 @@ def _execute_eval(
     out: Path | None,
     report_out: Path | None,
     allow_test_rerun: bool = False,
-) -> tuple[RetrievalEvalOutput | ReportEvalOutput | list[ReportEvalOutput], Path]:
+) -> tuple[Any, Path]:
+    eval_runner = _require_evals_module("evals.runner")
+    eval_schema = _require_evals_module("evals.schema")
+    eval_validate = _require_evals_module("evals.validate")
+
     if not dataset.is_file():
         raise FileNotFoundError(
             f"Evaluation dataset not found: {dataset}. "
             "Create your verified dataset (see evals/README.md) before running evaluation."
         )
-    validation = validate_eval_dataset(dataset)
+    validation = eval_validate.validate_eval_dataset(dataset)
     if not validation.ok:
-        raise DatasetValidationError(validation)
-    cases = load_eval_cases(dataset)
-    run_migrations(settings.database_url)
+        raise eval_validate.DatasetValidationError(validation)
+    cases = eval_schema.load_eval_cases(dataset)
+    _get_lazy("run_migrations")(settings.database_url)
+
+    from app.retrieval.embedder import SentenceTransformerEmbedder
+    from app.retrieval.vector import VectorRetriever
 
     if suite == "retrieval":
-        chunk_store = PostgresChunkStore(settings.database_url)
+        chunk_store = _get_lazy("PostgresChunkStore")(settings.database_url)
         embedder = SentenceTransformerEmbedder(model_name=embedding_model)
         retriever = VectorRetriever(embedder=embedder, store=chunk_store)
-        return run_retrieval_eval(
+        return eval_runner.run_retrieval_eval(
             cases,
             retriever,
             dataset_label=str(dataset),
@@ -834,18 +895,18 @@ def _execute_eval(
             allow_test_rerun=allow_test_rerun,
         )
 
-    ingestion_store = PostgresIngestionStore(settings.database_url)
-    llm_store = PostgresLLMStore(settings.database_url)
-    llm = OpenRouterClient.from_settings(settings, store=llm_store)
-    chunk_store = PostgresChunkStore(settings.database_url)
+    ingestion_store = _get_lazy("PostgresIngestionStore")(settings.database_url)
+    llm_store = _get_lazy("PostgresLLMStore")(settings.database_url)
+    llm = _get_lazy("OpenRouterClient").from_settings(settings, store=llm_store)
+    chunk_store = _get_lazy("PostgresChunkStore")(settings.database_url)
 
     if compare_all:
         embedder = SentenceTransformerEmbedder(model_name=embedding_model)
         retriever = VectorRetriever(embedder=embedder, store=chunk_store)
-        return run_report_comparison(
+        return eval_runner.run_report_comparison(
             cases,
             dataset_label=str(dataset),
-            case_loader=make_default_case_loader(ingestion_store),
+            case_loader=eval_runner.make_default_case_loader(ingestion_store),
             llm=llm,
             retriever=retriever,
             chunk_store=chunk_store,
@@ -867,10 +928,10 @@ def _execute_eval(
         embedder = SentenceTransformerEmbedder(model_name=embedding_model)
         retriever_opt = VectorRetriever(embedder=embedder, store=chunk_store)
 
-    return run_report_eval(
+    return eval_runner.run_report_eval(
         cases,
         dataset_label=str(dataset),
-        case_loader=make_default_case_loader(ingestion_store),
+        case_loader=eval_runner.make_default_case_loader(ingestion_store),
         llm=llm,
         mode=mode,
         retriever=retriever_opt,
@@ -1005,7 +1066,8 @@ def eval_cmd(
     )
 
     try:
-        threshold_cfg = load_thresholds(thresholds) if check else None
+        eval_thresholds = _require_evals_module("evals.thresholds") if check else None
+        threshold_cfg = eval_thresholds.load_thresholds(thresholds) if eval_thresholds else None
         output, result_path = _execute_eval(
             settings,
             suite=suite,
@@ -1025,29 +1087,26 @@ def eval_cmd(
             report_out=report_out,
             allow_test_rerun=allow_test_rerun,
         )
-    except (
-        FileNotFoundError,
-        LLMError,
-        RetrievalError,
-        IngestionError,
-        psycopg.OperationalError,
-        ValueError,
-    ) as exc:
-        typer.secho(f"Error: {exc}", fg=typer.colors.RED, err=True)
-        raise typer.Exit(code=1) from exc
+    except Exception as exc:
+        _handle_cli_error(
+            exc, (FileNotFoundError, LLMError, RetrievalError, IngestionError, ValueError)
+        )
 
-    if isinstance(output, RetrievalEvalOutput):
-        typer.echo(format_retrieval_table(output))
+    eval_runner = _require_evals_module("evals.runner")
+    if isinstance(output, eval_runner.RetrievalEvalOutput):
+        typer.echo(eval_runner.format_retrieval_table(output))
         typer.echo(f"\nResults written to {result_path}")
-        if check and threshold_cfg is not None:
-            gate = check_eval_thresholds(output, threshold_cfg, thresholds_path=thresholds)
+        if check and threshold_cfg is not None and eval_thresholds is not None:
+            gate = eval_thresholds.check_eval_thresholds(
+                output, threshold_cfg, thresholds_path=thresholds
+            )
             typer.echo("")
-            typer.echo(format_threshold_report(gate))
+            typer.echo(eval_thresholds.format_threshold_report(gate))
             if not gate.passed:
                 raise typer.Exit(code=1)
     elif isinstance(output, list):
         typer.echo(
-            format_report_comparison_markdown(
+            eval_runner.format_report_comparison_markdown(
                 output,
                 dataset_label=str(dataset),
                 split=split,
@@ -1055,23 +1114,27 @@ def eval_cmd(
             )
         )
         typer.echo(f"Comparison report written to {result_path}")
-        if check and threshold_cfg is not None:
+        if check and threshold_cfg is not None and eval_thresholds is not None:
             any_failed = False
             for mode_out in output:
-                gate = check_eval_thresholds(mode_out, threshold_cfg, thresholds_path=thresholds)
+                gate = eval_thresholds.check_eval_thresholds(
+                    mode_out, threshold_cfg, thresholds_path=thresholds
+                )
                 typer.echo("")
-                typer.echo(format_threshold_report(gate))
+                typer.echo(eval_thresholds.format_threshold_report(gate))
                 if not gate.passed:
                     any_failed = True
             if any_failed:
                 raise typer.Exit(code=1)
     else:
-        typer.echo(format_report_table(output))
+        typer.echo(eval_runner.format_report_table(output))
         typer.echo(f"\nResults written to {result_path}")
-        if check and threshold_cfg is not None:
-            gate = check_eval_thresholds(output, threshold_cfg, thresholds_path=thresholds)
+        if check and threshold_cfg is not None and eval_thresholds is not None:
+            gate = eval_thresholds.check_eval_thresholds(
+                output, threshold_cfg, thresholds_path=thresholds
+            )
             typer.echo("")
-            typer.echo(format_threshold_report(gate))
+            typer.echo(eval_thresholds.format_threshold_report(gate))
             if not gate.passed:
                 raise typer.Exit(code=1)
 
@@ -1085,15 +1148,15 @@ def eval_validate_cmd(
 ) -> None:
     """Validate an evaluation dataset without calling any LLM."""
     try:
-        result = validate_eval_dataset(dataset)
-    except (FileNotFoundError, ValueError) as exc:
-        typer.secho(f"Error: {exc}", fg=typer.colors.RED, err=True)
-        raise typer.Exit(code=1) from exc
+        eval_validate = _require_evals_module("evals.validate")
+        result = eval_validate.validate_eval_dataset(dataset)
+    except Exception as exc:
+        _handle_cli_error(exc, (FileNotFoundError, ValueError))
 
     if not result.ok:
-        typer.secho(format_validation_report(result), fg=typer.colors.RED, err=True)
+        typer.secho(eval_validate.format_validation_report(result), fg=typer.colors.RED, err=True)
         raise typer.Exit(code=1)
-    typer.echo(format_validation_report(result))
+    typer.echo(eval_validate.format_validation_report(result))
 
 
 @app.command(name="eval-snapshot")
@@ -1136,10 +1199,11 @@ def eval_snapshot_cmd(
         raise typer.Exit(code=1)
 
     try:
-        cases = load_eval_cases(dataset)
-    except (FileNotFoundError, ValueError) as exc:
-        typer.secho(f"Error: {exc}", fg=typer.colors.RED, err=True)
-        raise typer.Exit(code=1) from exc
+        eval_schema = _require_evals_module("evals.schema")
+        eval_validate = _require_evals_module("evals.validate")
+        cases = eval_schema.load_eval_cases(dataset)
+    except Exception as exc:
+        _handle_cli_error(exc, (FileNotFoundError, ValueError))
 
     target_case = next((c for c in cases if c.id == case_id), None)
     if target_case is None:
@@ -1177,8 +1241,8 @@ def eval_snapshot_cmd(
     )
 
     try:
-        run_migrations(settings.database_url)
-        store = PostgresIngestionStore(settings.database_url)
+        _get_lazy("run_migrations")(settings.database_url)
+        store = _get_lazy("PostgresIngestionStore")(settings.database_url)
         token = settings.github_token.get_secret_value() if settings.github_token else None
 
         async def _ingest_and_fetch() -> list[SnapshotFileContent]:
@@ -1209,10 +1273,9 @@ def eval_snapshot_cmd(
             file_contents=file_contents,
             caps=caps,
         )
-        sha256_hex = compute_file_sha256(stats.path)
-    except (IngestionError, psycopg.OperationalError, ValueError) as exc:
-        typer.secho(f"Error: {exc}", fg=typer.colors.RED, err=True)
-        raise typer.Exit(code=1) from exc
+        sha256_hex = eval_validate.compute_file_sha256(stats.path)
+    except Exception as exc:
+        _handle_cli_error(exc, (IngestionError, ValueError))
 
     typer.echo(f"Snapshot written to {stats.path} (schema_version={stats.schema_version})")
     typer.echo(
@@ -1234,7 +1297,7 @@ def _execute_experiments(
     out_dir: Path,
     report_out: Path | None,
     split: SplitFilter = "dev",
-) -> tuple[ExperimentComparisonReport, Path, Path]:
+) -> tuple[Any, Path, Path]:
     if split == "test":
         raise ValueError(
             "Experiments cannot run on split='test' (reserved for final held-out evaluation); "
@@ -1245,17 +1308,22 @@ def _execute_experiments(
             f"Evaluation dataset not found: {dataset}. "
             "Create your verified dataset (see evals/README.md) before running experiments."
         )
-    validation = validate_eval_dataset(dataset)
+    eval_validate = _require_evals_module("evals.validate")
+    exp_config = _require_evals_module("evals.experiments.config")
+    exp_runner = _require_evals_module("evals.experiments.runner")
+    eval_runner = _require_evals_module("evals.runner")
+
+    validation = eval_validate.validate_eval_dataset(dataset)
     if not validation.ok:
-        raise DatasetValidationError(validation)
-    configs = load_experiment_configs(configs_path)
-    run_migrations(settings.database_url)
-    ingestion_store = PostgresIngestionStore(settings.database_url)
-    chunk_store = PostgresChunkStore(settings.database_url)
-    return run_retrieval_experiments(
+        raise eval_validate.DatasetValidationError(validation)
+    configs = exp_config.load_experiment_configs(configs_path)
+    _get_lazy("run_migrations")(settings.database_url)
+    ingestion_store = _get_lazy("PostgresIngestionStore")(settings.database_url)
+    chunk_store = _get_lazy("PostgresChunkStore")(settings.database_url)
+    return exp_runner.run_retrieval_experiments(
         configs,
         dataset_path=dataset,
-        case_loader=make_default_case_loader(ingestion_store),
+        case_loader=eval_runner.make_default_case_loader(ingestion_store),
         chunk_store=chunk_store,
         split=split,
         rebuild=rebuild,
@@ -1329,17 +1397,11 @@ def experiments(
             out_dir=out_dir,
             report_out=report_out,
         )
-    except (
-        FileNotFoundError,
-        RetrievalError,
-        IngestionError,
-        psycopg.OperationalError,
-        ValueError,
-    ) as exc:
-        typer.secho(f"Error: {exc}", fg=typer.colors.RED, err=True)
-        raise typer.Exit(code=1) from exc
+    except Exception as exc:
+        _handle_cli_error(exc, (FileNotFoundError, RetrievalError, IngestionError, ValueError))
 
-    typer.echo(format_experiments_markdown(report))
+    exp_runner = _require_evals_module("evals.experiments.runner")
+    typer.echo(exp_runner.format_experiments_markdown(report))
     typer.echo(f"JSON results written to {json_path}")
     typer.echo(f"Markdown table written to {md_path}")
     if report_out is not None:
@@ -1383,19 +1445,18 @@ def eval_adversarial_cmd(
             err=True,
         )
 
-    llm = None
-    if live:
-        settings = get_settings()
-        llm_store = PostgresLLMStore(settings.database_url)
-        llm = OpenRouterClient.from_settings(settings, store=llm_store)
-
     try:
-        output = run_adversarial_eval(dataset, category=category, llm=llm)
-    except (FileNotFoundError, ValueError, LLMError) as exc:
-        typer.secho(f"Error: {exc}", fg=typer.colors.RED, err=True)
-        raise typer.Exit(code=1) from exc
+        adv_runner = _require_evals_module("evals.adversarial.runner")
+        llm = None
+        if live:
+            settings = get_settings()
+            llm_store = _get_lazy("PostgresLLMStore")(settings.database_url)
+            llm = _get_lazy("OpenRouterClient").from_settings(settings, store=llm_store)
+        output = adv_runner.run_adversarial_eval(dataset, category=category, llm=llm)
+    except Exception as exc:
+        _handle_cli_error(exc, (FileNotFoundError, ValueError, LLMError))
 
-    typer.echo(format_adversarial_table(output))
+    typer.echo(adv_runner.format_adversarial_table(output))
     if out is not None:
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(output.model_dump_json(indent=2), encoding="utf-8")
@@ -1411,6 +1472,10 @@ def _execute_mcp(
     index_name: str | None,
     max_response_tokens: int | None,
 ) -> None:
+    require_extra("mcp", "mcp", feature="MCP server")
+    from app.mcp_server.data_source import EvidenceDataSource
+    from app.mcp_server.server import MCPServerContext, create_mcp_server, run_stdio_server
+
     ds = EvidenceDataSource.from_settings(
         settings,
         mode_override=data_source,
@@ -1475,9 +1540,8 @@ def mcp(
             index_name=index_name,
             max_response_tokens=max_response_tokens,
         )
-    except (ValueError, OSError, psycopg.OperationalError) as exc:
-        typer.secho(f"Error: {exc}", fg=typer.colors.RED, err=True)
-        raise typer.Exit(code=1) from exc
+    except Exception as exc:
+        _handle_cli_error(exc, (ValueError, OSError))
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -1552,9 +1616,13 @@ def serve_cmd(
             err=True,
         )
 
-    import uvicorn
-
-    from app.api.main import create_app
+    try:
+        uvicorn = require_extra("uvicorn", "server", feature="API server")
+        require_extra("fastapi", "server", feature="API server")
+        from app.api.main import create_app
+    except MissingExtraError as exc:
+        typer.secho(f"Error: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from exc
 
     settings = get_settings()
     updates: dict[str, object] = {"self_host": self_host}
