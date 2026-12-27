@@ -99,22 +99,22 @@ def default_quickcheck_cache_dir() -> Path:
 
 
 class _GitHubFileDiskCache:
-    """Simple disk cache for public GitHub files keyed by owner/repo + ref + path."""
+    """Simple disk cache for public GitHub files, compare payloads, and short-TTL tags."""
 
     def __init__(self, root: Path | None) -> None:
         self._root = root
         self.hits: int = 0
 
-    def _entry_path(self, owner: str, repo: str, ref: str, path: str) -> Path | None:
+    def _entry_path(self, kind: str, raw_key: str) -> Path | None:
         if self._root is None:
             return None
-        key = hashlib.sha256(f"{owner}/{repo}@{ref}:{path}".encode()).hexdigest()
-        return self._root / "files" / key[:2] / f"{key}.json"
+        key = hashlib.sha256(raw_key.encode()).hexdigest()
+        return self._root / kind / key[:2] / f"{key}.json"
 
     def get(
         self, owner: str, repo: str, ref: str, path: str
     ) -> tuple[bool, tuple[str, str] | None]:
-        entry = self._entry_path(owner, repo, ref, path)
+        entry = self._entry_path("files", f"{owner}/{repo}@{ref}:{path}")
         if entry is None or not entry.is_file():
             return False, None
         try:
@@ -138,7 +138,7 @@ class _GitHubFileDiskCache:
         path: str,
         value: tuple[str, str] | None,
     ) -> None:
-        entry = self._entry_path(owner, repo, ref, path)
+        entry = self._entry_path("files", f"{owner}/{repo}@{ref}:{path}")
         if entry is None:
             return
         try:
@@ -149,6 +149,33 @@ class _GitHubFileDiskCache:
                 else {"found": False}
             )
             entry.write_text(json.dumps(data), encoding="utf-8")
+        except OSError:
+            pass
+
+    def get_json(
+        self, kind: str, raw_key: str, *, ttl_seconds: float | None = None
+    ) -> tuple[bool, object]:
+        entry = self._entry_path(kind, raw_key)
+        if entry is None or not entry.is_file():
+            return False, None
+        try:
+            if ttl_seconds is not None:
+                age = time.time() - entry.stat().st_mtime
+                if age > ttl_seconds:
+                    return False, None
+            payload = json.loads(entry.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False, None
+        self.hits += 1
+        return True, payload
+
+    def put_json(self, kind: str, raw_key: str, payload: object) -> None:
+        entry = self._entry_path(kind, raw_key)
+        if entry is None:
+            return
+        try:
+            entry.parent.mkdir(parents=True, exist_ok=True)
+            entry.write_text(json.dumps(payload), encoding="utf-8")
         except OSError:
             pass
 
@@ -407,10 +434,11 @@ def _build_symbol_line_index(
                 continue
             cls = api.classes.get(target.defining_symbol)
             if cls is not None:
-                if cls.lineno:
-                    index[pub_name] = f"{base_url}#L{cls.lineno}"
+                cls_lineno = getattr(cls, "lineno", None)
+                if cls_lineno:
+                    index[pub_name] = f"{base_url}#L{cls_lineno}"
                 for meth_name, meth in cls.methods.items():
-                    if meth.lineno:
+                    if getattr(meth, "lineno", None):
                         index[f"{pub_name}.{meth_name}"] = f"{base_url}#L{meth.lineno}"
         return index
 
@@ -541,11 +569,17 @@ async def run_quickcheck(
                 repo_slug = repo_ref.full_name
                 store.upsert_package(pkg, repo_ref)
                 try:
-                    tag_names, _tags_trunc = await github.list_tags(
-                        repo_ref.owner,
-                        repo_ref.name,
-                        max_tags=resolved_limits.max_tags,
-                    )
+                    tags_key = f"{repo_ref.owner}/{repo_ref.name}:max={resolved_limits.max_tags}"
+                    tags_hit, cached_tags = disk_cache.get_json("tags", tags_key, ttl_seconds=900.0)
+                    if tags_hit and isinstance(cached_tags, list):
+                        tag_names = [str(t) for t in cached_tags]
+                    else:
+                        tag_names, _tags_trunc = await github.list_tags(
+                            repo_ref.owner,
+                            repo_ref.name,
+                            max_tags=resolved_limits.max_tags,
+                        )
+                        disk_cache.put_json("tags", tags_key, tag_names)
                     from_match = map_version_to_tag(pkg, from_v, tag_names)
                     to_match = map_version_to_tag(pkg, to_v, tag_names)
                     from_tag = from_match.tag
@@ -553,21 +587,41 @@ async def run_quickcheck(
 
                     if from_tag and to_tag:
                         tags_mapped = True
-                        comp_res = await github.compare_tags(
-                            repo_ref.owner,
-                            repo_ref.name,
-                            from_tag,
-                            to_tag,
-                        )
-                        if comp_res.data is not None:
+                        comp_key = f"{repo_ref.owner}/{repo_ref.name}@{from_tag}...{to_tag}"
+                        comp_hit, cached_comp = disk_cache.get_json("compare", comp_key)
+                        if comp_hit and isinstance(cached_comp, dict):
+                            comp_data = cached_comp.get("data")
+                            comp_commits_trunc = bool(cached_comp.get("commits_truncated", False))
+                            comp_files_trunc = bool(cached_comp.get("files_truncated", False))
+                        else:
+                            comp_res = await github.compare_tags(
+                                repo_ref.owner,
+                                repo_ref.name,
+                                from_tag,
+                                to_tag,
+                            )
+                            comp_data = comp_res.data
+                            comp_commits_trunc = comp_res.commits_truncated
+                            comp_files_trunc = comp_res.files_truncated
+                            if comp_data is not None:
+                                disk_cache.put_json(
+                                    "compare",
+                                    comp_key,
+                                    {
+                                        "data": comp_data,
+                                        "commits_truncated": comp_commits_trunc,
+                                        "files_truncated": comp_files_trunc,
+                                    },
+                                )
+                        if comp_data is not None:
                             compare_result = _to_compare_model(
-                                comp_res.data,
+                                comp_data,
                                 package=pkg,
                                 version_window=window,
                                 base_tag=from_tag,
                                 head_tag=to_tag,
-                                commits_truncated=comp_res.commits_truncated,
-                                files_truncated=comp_res.files_truncated,
+                                commits_truncated=comp_commits_trunc,
+                                files_truncated=comp_files_trunc,
                             )
                             store.upsert_compare_result(compare_result)
                             sync_state = SyncState(

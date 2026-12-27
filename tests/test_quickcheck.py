@@ -521,8 +521,8 @@ async def test_quickcheck_disk_cache_avoids_repeat_github_file_fetches(tmp_path)
         )
 
     assert res1.github_requests == 4
-    assert res2.github_requests < res1.github_requests
-    assert res2.github_requests == 2
+    assert res2.github_requests == 0
+    assert res2.github_cache_hits >= 4
     assert len(res2.report.findings) == len(res1.report.findings)
 
 
@@ -656,18 +656,19 @@ async def test_quickcheck_removed_param_cites_both_old_and_new_with_line_anchors
 
     old_init = (
         "# header\n"
+        "class Client:\n"
+        "    def __init__(self, proxies=None):\n"
+        "        pass\n\n"
         "def get(url, proxies=None):\n"
-        "    return url\n\n"
-        "def post(url, proxies=None):\n"
         "    return url\n"
     )
     new_init = (
         "# header\n"
         "# extra comment\n"
-        "# another line\n"
+        "class Client:\n"
+        "    def __init__(self):\n"
+        "        pass\n\n"
         "def get(url):\n"
-        "    return url\n\n"
-        "def post(url):\n"
         "    return url\n"
     )
     pypi_routes = {
@@ -722,8 +723,10 @@ async def test_quickcheck_removed_param_cites_both_old_and_new_with_line_anchors
     param_findings = [f for f in res.report.findings if f.change_kind == "param_removed"]
     assert len(param_findings) == 1
     ev = param_findings[0].evidence
-    assert any("blob/v1.0.0/demo/__init__.py#L2" in u for u in ev), ev
+    assert any("blob/v1.0.0/demo/__init__.py#L3" in u for u in ev), ev
     assert any("blob/v2.0.0/demo/__init__.py#L4" in u for u in ev), ev
+    assert any("blob/v1.0.0/demo/__init__.py#L6" in u for u in ev), ev
+    assert any("blob/v2.0.0/demo/__init__.py#L7" in u for u in ev), ev
     rendered = render_quickcheck_text(res)
-    assert "blob/v1.0.0/demo/__init__.py#L2" in rendered
+    assert "blob/v1.0.0/demo/__init__.py#L3" in rendered
     assert "blob/v2.0.0/demo/__init__.py#L4" in rendered
