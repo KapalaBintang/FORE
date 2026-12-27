@@ -185,6 +185,7 @@ We tested whether reading PRs, issues, and AST diffs beats a changelog-only base
 - [Memory & Privacy](docs/memory.md) — repo cache TTL and local source privacy guarantees
 - [Design Decisions](docs/decisions.md) — recorded architecture and evaluation trade-offs
 - [Launch & Mode Comparison](docs/launch.md) — three-mode comparison and demo walkthrough
+- [Contributing Guide](CONTRIBUTING.md) — local setup, test commands, safety rules, and PR checklist
 
 ---
 

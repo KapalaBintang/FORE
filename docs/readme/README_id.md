@@ -185,6 +185,7 @@ Kami menguji apakah membaca PR, *issue*, dan diff AST mengungguli pendekatan cha
 - [Memori & Privasi](../memory.md) — TTL cache repositori dan jaminan privasi kode lokal
 - [Keputusan Desain](../decisions.md) — catatan keputusan arsitektur dan evaluasi
 - [Perbandingan Mode & Demo](../launch.md) — perbandingan tiga mode dan panduan demo
+- [Panduan Kontribusi](../../CONTRIBUTING.md) — persiapan lokal, perintah pengujian, aturan keamanan, dan daftar periksa PR
 
 ---
 
