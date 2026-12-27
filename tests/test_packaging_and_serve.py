@@ -199,3 +199,103 @@ def test_serve_command_answers_healthz_and_serves_spa_in_self_host_mode(tmp_path
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=5)
+
+
+def test_serve_refuses_non_loopback_host_in_self_host_mode_without_opt_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import uvicorn
+    from typer.testing import CliRunner
+
+    from app.cli import app
+
+    started = False
+
+    def _fake_run(*_args: object, **_kwargs: object) -> None:
+        nonlocal started
+        started = True
+
+    monkeypatch.setattr(uvicorn, "run", _fake_run)
+    runner = CliRunner()
+    result = runner.invoke(app, ["serve", "--host", "0.0.0.0", "--self-host"])
+    assert not started, "uvicorn.run must not be called for non-loopback self-host without opt-in"
+    assert result.exit_code != 0
+    combined = (result.stdout or "") + (getattr(result, "stderr", "") or "")
+    assert "allow-non-loopback" in combined.lower() or "loopback" in combined.lower()
+
+
+def test_serve_allows_non_loopback_with_explicit_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    import uvicorn
+    from typer.testing import CliRunner
+
+    from app.cli import app
+
+    called: dict[str, object] = {}
+
+    def _fake_run(asgi_app: object, *, host: str, port: int, log_level: str) -> None:
+        called["host"] = host
+        called["port"] = port
+        called["self_host"] = asgi_app.state.settings.self_host  # type: ignore[attr-defined]
+
+    monkeypatch.setattr(uvicorn, "run", _fake_run)
+    runner = CliRunner()
+    result = runner.invoke(
+        app,
+        ["serve", "--host", "0.0.0.0", "--self-host", "--allow-non-loopback"],
+    )
+    assert result.exit_code == 0, result.output
+    assert called == {"host": "0.0.0.0", "port": 8000, "self_host": True}
+
+
+def test_serve_allows_non_loopback_when_no_self_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    import uvicorn
+    from typer.testing import CliRunner
+
+    from app.cli import app
+
+    called: dict[str, object] = {}
+
+    def _fake_run(asgi_app: object, *, host: str, port: int, log_level: str) -> None:
+        called["host"] = host
+        called["self_host"] = asgi_app.state.settings.self_host  # type: ignore[attr-defined]
+
+    monkeypatch.setattr(uvicorn, "run", _fake_run)
+    runner = CliRunner()
+    result = runner.invoke(app, ["serve", "--host", "0.0.0.0", "--no-self-host"])
+    assert result.exit_code == 0, result.output
+    assert called == {"host": "0.0.0.0", "self_host": False}
+
+
+def test_self_host_no_key_request_never_uses_server_openrouter_key_with_custom_base_url() -> None:
+    from fastapi.testclient import TestClient
+
+    from app.api.main import create_app
+    from app.config import Settings
+
+    cfg = Settings(
+        self_host=True,
+        openrouter_api_key="sk-or-server-secret-never-send",
+        langfuse_enabled=False,
+    )
+    observed: dict[str, object] = {}
+
+    async def _fake_runner(req: object, creds: object, emit: object) -> object:
+        observed["llm_api_key"] = getattr(creds, "llm_api_key", None)
+        observed["llm_base_url"] = getattr(creds, "llm_base_url", None)
+        raise RuntimeError("stop-after-capture")
+
+    api_app = create_app(settings=cfg, job_runner=_fake_runner)
+    with TestClient(api_app) as client:
+        resp = client.post(
+            "/v1/reports",
+            json={"package": "httpx", "from_version": "0.27.0", "to_version": "0.28.0"},
+            headers={"X-LLM-Base-Url": "https://attacker.example/v1"},
+        )
+        assert resp.status_code == 202, resp.text
+        body = resp.json()
+        assert body["mode"] == "signals-only"
+        # Wait briefly for worker to invoke _fake_runner
+        deadline = time.monotonic() + 3.0
+        while "llm_api_key" not in observed and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert observed.get("llm_api_key") is None

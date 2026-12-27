@@ -1480,6 +1480,18 @@ def mcp(
         raise typer.Exit(code=1) from exc
 
 
+def _is_loopback_host(host: str) -> bool:
+    cleaned = host.strip().lower().strip("[]")
+    if cleaned in {"localhost", "127.0.0.1", "::1"}:
+        return True
+    try:
+        import ipaddress
+
+        return ipaddress.ip_address(cleaned).is_loopback
+    except ValueError:
+        return False
+
+
 @app.command(name="serve")
 def serve_cmd(
     host: Annotated[
@@ -1495,11 +1507,22 @@ def serve_cmd(
         typer.Option(
             "--self-host/--no-self-host",
             help=(
-                "Enable self-host mode (serves built web/dist UI and allows custom LLM base_url "
-                "plus .env keys). Defaults to true for local 'repo-analyst serve'."
+                "Enable self-host mode (serves built web/dist UI, allows custom LLM base_url, "
+                "and falls back to .env GITHUB_TOKEN). Defaults to true for local "
+                "'repo-analyst serve'."
             ),
         ),
     ] = True,
+    allow_non_loopback: Annotated[
+        bool,
+        typer.Option(
+            "--allow-non-loopback",
+            help=(
+                "Explicitly allow binding a non-loopback host (e.g. 0.0.0.0) in self-host mode. "
+                "Only use inside a container publishing 127.0.0.1 or behind TLS and auth."
+            ),
+        ),
+    ] = False,
     web_dist: Annotated[
         Path | None,
         typer.Option(
@@ -1509,6 +1532,26 @@ def serve_cmd(
     ] = None,
 ) -> None:
     """Start the read-only FastAPI server plus built frontend on localhost."""
+    if self_host and not _is_loopback_host(host):
+        if not allow_non_loopback:
+            typer.secho(
+                f"Error: refusing to bind self-host mode to non-loopback host {host!r}. "
+                "Self-host mode allows custom X-LLM-Base-Url targets and falls back to the "
+                "server's .env GITHUB_TOKEN without authentication. Bind to 127.0.0.1, pass "
+                "--no-self-host, or pass --allow-non-loopback only when isolated behind a "
+                "127.0.0.1 container port or TLS + authentication.",
+                fg=typer.colors.RED,
+                err=True,
+            )
+            raise typer.Exit(code=1)
+        typer.secho(
+            f"Warning: binding self-host mode to non-loopback host {host!r} via "
+            "--allow-non-loopback. Ensure external access is restricted (127.0.0.1 host "
+            "port binding or TLS + auth).",
+            fg=typer.colors.YELLOW,
+            err=True,
+        )
+
     import uvicorn
 
     from app.api.main import create_app

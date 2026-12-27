@@ -40,4 +40,5 @@ EXPOSE 8000
 HEALTHCHECK --interval=15s --timeout=5s --start-period=15s --retries=5 \
     CMD ["/app/.venv/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]
 
-CMD ["/app/.venv/bin/repo-analyst", "serve", "--host", "0.0.0.0", "--port", "8000", "--self-host"]
+# Bind 0.0.0.0 inside the container namespace; docker-compose.self-host.yml publishes 127.0.0.1:8000:8000.
+CMD ["/app/.venv/bin/repo-analyst", "serve", "--host", "0.0.0.0", "--port", "8000", "--self-host", "--allow-non-loopback"]
