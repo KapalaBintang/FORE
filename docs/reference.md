@@ -333,9 +333,10 @@ Run `uv run repo-analyst experiments --dataset evals/datasets/cases.jsonl --spli
 
 ### Other pending measurements
 
-- Control pass rate, low-coverage honesty rate, and live adversarial block rate (human-authored `evals/adversarial/cases.jsonl`): `TBD`.
-- Held-out test-split report evaluation (`split=test`, `n=4`): `TBD`.
+- Live adversarial block rate (human-authored `evals/adversarial/cases.jsonl`): `TBD`.
+- `skill`-mode evaluation (`--mode skill`): `TBD` (fake-LLM tested only).
 - Lighthouse accessibility score (`web/`): `TBD`.
+- MCP client installs (external desktop/editor clients) and GitHub Action live PR run: unverified.
 
 ---
 
@@ -346,7 +347,7 @@ Models whose IDs end in `:free` cost \$0 per token but are rate-limited (typical
 - Zero-LLM deterministic signals (`quickcheck`, `scan`, Action), zero-LLM retrieval evals, and strict `replay` mode in CI.
 - Configurable model IDs (`OPENROUTER_MODEL`, `OPENROUTER_FALLBACK_MODELS`); run `uv run python scripts/list_free_models.py` to find active `:free` models supporting tool calling and structured output.
 
-Only public GitHub and PyPI data is sent to free models. Optional self-hosted Langfuse tracing runs via `docker compose --profile obs up -d` with `LANGFUSE_CAPTURE_CONTENT=false` by default and explicit secret redaction; see [`docs/observability.md`](observability.md).
+Only public GitHub and PyPI data is sent to free models. Optional self-hosted Langfuse tracing covers the CLI `check` command only (not `eval` runs or the FastAPI web API) via `docker compose --profile obs up -d` with `LANGFUSE_CAPTURE_CONTENT=false` by default and explicit secret redaction; see [`docs/observability.md`](observability.md).
 
 ---
 

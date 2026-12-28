@@ -143,7 +143,9 @@ flowchart LR
 
 ## Results
 
-We tested whether reading PRs, issues, and AST diffs beats a changelog-only baseline on breaking changes that are missing from changelogs. **On the recorded dev split (`n=6`), that hidden-change hypothesis is not supported:** the agent and signals improved overall finding recall (`0.5533` vs `0.3867`), but tied changelog-only on hidden recall (`0.3000` vs `0.3000`) while scoring lower on precision (`0.2236` vs `0.2923`) and verdict match (`4/6` vs `5/6`) at ~6.5× more LLM requests.
+We tested whether reading PRs, issues, and AST diffs beats a changelog-only baseline on breaking changes that are missing from changelogs. **The hypothesis was not supported on either split:**
+- **Dev (`n=6`):** `agent` and `agent+signals` improved overall finding recall (`0.5533` vs `0.3867`), but tied `baseline-a` on hidden recall (`0.3000` vs `0.3000`) with lower precision (`0.2236` vs `0.2923`) and lower verdict match (`4/6` vs `5/6`).
+- **Test (`n=4`):** `baseline-a` outperformed `agent` and `agent+signals` on overall recall (`0.8750` vs `0.6250`), hidden recall (`0.7500` vs `0.5000`), precision (`0.2649` vs `0.1906`), and verdict match (`3/4` vs `2/4`), while `agent` and `agent+signals` achieved higher citation accuracy (`1.0000` / `0.9333` vs `0.7500`) and groundedness (`1.0000` / `0.8833` vs `0.7500`) at ~6.5–6.75× more LLM requests.
 
 ### Dev split (`evals/datasets/cases.jsonl`, `n=6`, `nvidia/nemotron-3.5-super-vl:free`)
 
@@ -155,12 +157,25 @@ We tested whether reading PRs, issues, and AST diffs beats a changelog-only base
 | `agent+signals` (LangGraph + AST/PyPI signals) | 0.5533 | 0.2236 | 0.3000 | 0.9821 | 0.9527 | 0* | 0.6667 (4/6) | 6.50 |
 | `skill` (MCP bundle + `SKILL.md`) | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
 
-**Important caveats** (details in [`docs/decisions.md`](docs/decisions.md) and [`docs/launch.md`](docs/launch.md)):
-- **Held-out test-split results (`n=4`) are pending (`TBD`).**
-- **Test cases were seen before two fixes** (AST inheritance/re-export resolution and citation-judge passage batching), so future test-split runs cannot be treated as strictly blind.
-- **Gold labels are self-authored** across the 10-case dataset (`6 dev`, `4 test`).
+### Test split (`evals/datasets/cases.jsonl`, `n=4`, `nvidia/nemotron-3.5-super-vl:free`)
+
+| Mode | Recall | Precision | Hidden recall | Citation acc | Groundedness | Unjudged | Verdict match | Reqs / report |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `baseline-a` (changelog-only) | 0.8750 | 0.2649 | 0.7500 | 0.7500 | 0.7500 | 0 | 0.7500 (3/4) | 1.00 |
+| `baseline-b` (single-pass RAG) | 0.3333 | 0.3000 | 0.0000 | 0.6500 | 0.6500 | 0 | 0.2500 (1/4) | 1.00 |
+| `agent` (LangGraph, no signals) | 0.6250 | 0.1938 | 0.5000 | 1.0000 | 1.0000 | 0 | 0.5000 (2/4) | 6.50 |
+| `agent+signals` (LangGraph + AST/PyPI signals) | 0.6250 | 0.1906 | 0.5000 | 0.9333 | 0.8833 | 0 | 0.5000 (2/4) | 6.75 |
+| `skill` (MCP bundle + `SKILL.md`) | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
+
+**Important caveats & unverified items** (source JSON filenames and details in [`docs/launch.md`](docs/launch.md) and [`docs/decisions.md`](docs/decisions.md)):
+- **Sample size:** `n=6` on `dev`, `n=4` on `test` (`10` cases total); `control_pass_count` was `0/1` across all modes on both splits.
+- **Test cases were seen before two fixes** (AST inheritance/re-export resolution and citation-judge passage batching), so test-split results are not strictly blind.
+- **Gold labels are self-authored** across the dataset.
 - **`skill` mode is unmeasured** (`TBD`; verified offline with a fake LLM only).
-- *\*`baseline-a` and `agent+signals` were recorded before `total_unjudged_citations` was added; all judge batches succeeded with 0 unjudged findings.*
+- **MCP client installs are unverified** (client configs in [`docs/install.md`](docs/install.md) have not been tested end to end in live external clients).
+- **Langfuse tracing covers the CLI `check` command only**, not `eval` runs or the FastAPI web API.
+- **The GitHub Action is unverified on a live pull request** (tested offline only).
+- *\*Dev `baseline-a` and `agent+signals` were recorded before `total_unjudged_citations` was added; all judge batches succeeded with 0 unjudged findings.*
 
 ---
 

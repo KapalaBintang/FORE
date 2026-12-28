@@ -18,29 +18,31 @@ This kit collects the demo walkthrough, three-mode comparison, evaluation table 
 
 ## 2. Benchmark Table (`evals/datasets/cases.jsonl`)
 
-> **Status:** Post-fix evaluation is in progress. Only measured post-fix `dev`-split runs are shown below; `baseline-b`, `agent`, `skill`, and locked `test`-split scores remain `TBD` until measured.
+> **Summary & caveats:** Measured with `OPENROUTER_MODEL=nvidia/nemotron-3.5-super-vl:free`, `AGENT_MAX_TOKENS=60000`, `AGENT_MAX_WALL_SECONDS=600` on `dev` (`n=6`) and `test` (`n=4`). **The hidden-change hypothesis was not supported** on either split (on `dev`, `agent`/`agent+signals` tied `baseline-a` on hidden recall at `0.3000`; on `test`, `baseline-a` beat `agent`/`agent+signals` on overall recall `0.8750` vs `0.6250`, hidden recall `0.7500` vs `0.5000`, precision `0.2649` vs `0.1906`, and verdict match `3/4` vs `2/4`, while `agent`/`agent+signals` scored higher on citation accuracy and groundedness). Test cases were seen before two fixes (AST inheritance/re-exports + citation-judge passage batching), gold labels are self-authored, `skill` mode is unmeasured (`TBD`), MCP client installs are unverified, Langfuse tracing covers the CLI `check` command only (not `eval` or the web API), and the GitHub Action is unverified on a live pull request.
 
-### Dev Split (6 hand-verified cases, `nvidia/nemotron-3.5-super-vl:free`, `AGENT_MAX_TOKENS=60000`)
+### Dev Split (`n=6`, `nvidia/nemotron-3.5-super-vl:free`, `AGENT_MAX_TOKENS=60000`)
 
-| Mode | Recall | Precision | Citation Accuracy | Groundedness | Unjudged | Verdict Match | Reqs / Report |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `baseline-a` (release notes only) | 0.3867 | 0.2923 | 1.0000 | 1.0000 | 0* | 0.8333 | 1.00 |
-| `baseline-b` (single-pass RAG) | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
-| `agent` (LangGraph without signals) | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
-| `agent+signals` (LangGraph + metadata/AST signals) | 0.5533 | 0.2236 | 0.9821 | 0.9527 | 0* | 0.6667 | 6.50 |
-| `skill` (scripted `SKILL.md` + MCP tools) | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
+| Mode | Recall | Precision | Hidden Recall | Citation Accuracy | Groundedness | Unjudged | Verdict Match | Reqs / Report | Source JSON |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `baseline-a` (changelog-only) | 0.3867 | 0.2923 | 0.3000 | 1.0000 | 1.0000 | 0* | 0.8333 (5/6) | 1.00 | `evals/results/report_baseline-a_20261226T010012Z.json` |
+| `baseline-b` (single-pass RAG) | 0.3067 | 0.2177 | 0.1000 | 0.9000 | 0.9000 | 0 | 0.5000 (3/6) | 1.00 | `evals/results/report_baseline-b_20261227T030643Z.json` |
+| `agent` (LangGraph without signals) | 0.5533 | 0.2317 | 0.3000 | 1.0000 | 1.0000 | 0 | 0.6667 (4/6) | 6.67 | `evals/results/report_agent_20261227T031914Z.json` |
+| `agent+signals` (LangGraph + metadata/AST signals) | 0.5533 | 0.2236 | 0.3000 | 0.9821 | 0.9527 | 0* | 0.6667 (4/6) | 6.50 | `evals/results/report_agent+signals_20261226T011149Z.json` |
+| `skill` (scripted `SKILL.md` + MCP tools) | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD (fake-LLM tested only) |
 
 *\*Scored before commit `52824bb` (`total_unjudged_citations` field); verified 0 failed/unjudged verdicts across all 6 dev cases.*
 
-### Locked Test Split (4 hand-verified cases)
+### Test Split (`n=4`, `nvidia/nemotron-3.5-super-vl:free`, `AGENT_MAX_TOKENS=60000`)
 
-| Mode | Recall | Precision | Citation Accuracy | Groundedness | Verdict Match |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `baseline-a` | TBD | TBD | TBD | TBD | TBD |
-| `baseline-b` | TBD | TBD | TBD | TBD | TBD |
-| `agent` | TBD | TBD | TBD | TBD | TBD |
-| `agent+signals` | TBD | TBD | TBD | TBD | TBD |
-| `skill` | TBD | TBD | TBD | TBD | TBD |
+| Mode | Recall | Precision | Hidden Recall | Citation Accuracy | Groundedness | Unjudged | Verdict Match | Reqs / Report | Source JSON |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `baseline-a` (changelog-only) | 0.8750 | 0.2649 | 0.7500 | 0.7500 | 0.7500 | 0 | 0.7500 (3/4) | 1.00 | `evals/results/report_baseline-a_20261227T041543Z.json` |
+| `baseline-b` (single-pass RAG) | 0.3333 | 0.3000 | 0.0000 | 0.6500 | 0.6500 | 0 | 0.2500 (1/4) | 1.00 | `evals/results/report_baseline-b_20261227T041946Z.json` |
+| `agent` (LangGraph without signals) | 0.6250 | 0.1938 | 0.5000 | 1.0000 | 1.0000 | 0 | 0.5000 (2/4) | 6.50 | `evals/results/report_agent_20261227T042556Z.json` |
+| `agent+signals` (LangGraph + metadata/AST signals) | 0.6250 | 0.1906 | 0.5000 | 0.9333 | 0.8833 | 0 | 0.5000 (2/4) | 6.75 | `evals/results/report_agent+signals_20261228T100035Z.json` |
+| `skill` (scripted `SKILL.md` + MCP tools) | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD (fake-LLM tested only) |
+
+Note: `control_pass_count` was `0/1` for all four evaluated modes on both `dev` and `test`.
 
 To run `skill`-mode evaluation once quota is available:
 

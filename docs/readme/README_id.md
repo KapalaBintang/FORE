@@ -143,7 +143,9 @@ flowchart LR
 
 ## Hasil evaluasi
 
-Kami menguji apakah membaca PR, *issue*, dan diff AST mengungguli pendekatan changelog saja untuk perubahan yang tidak tercatat di changelog. **Pada *dev split* yang tercatat (`n=6`), hipotesis perubahan tersembunyi tersebut belum didukung:** agen dan sinyal meningkatkan *recall* keseluruhan (`0.5533` vs `0.3867`), tetapi imbang pada *hidden recall* (`0.3000` vs `0.3000`), dengan presisi lebih rendah (`0.2236` vs `0.2923`) dan kecocokan vonis lebih rendah (`4/6` vs `5/6`) pada ~6.5× jumlah permintaan LLM.
+Kami menguji apakah membaca PR, *issue*, dan diff AST mengungguli pendekatan changelog saja untuk perubahan yang tidak tercatat di changelog. **Hipotesis tersebut tidak didukung pada kedua *split*:**
+- **Dev (`n=6`):** `agent` dan `agent+signals` meningkatkan *recall* keseluruhan (`0.5533` vs `0.3867`), tetapi imbang pada *hidden recall* (`0.3000` vs `0.3000`) dengan presisi lebih rendah (`0.2236` vs `0.2923`) dan kecocokan vonis lebih rendah (`4/6` vs `5/6`).
+- **Test (`n=4`):** `baseline-a` mengungguli `agent` dan `agent+signals` pada *recall* keseluruhan (`0.8750` vs `0.6250`), *hidden recall* (`0.7500` vs `0.5000`), presisi (`0.2649` vs `0.1906`), dan kecocokan vonis (`3/4` vs `2/4`), sementara `agent` dan `agent+signals` mencatat akurasi sitasi (`1.0000` / `0.9333` vs `0.7500`) dan *groundedness* (`1.0000` / `0.8833` vs `0.7500`) lebih tinggi dengan ~6.5–6.75× jumlah permintaan LLM.
 
 ### Dev split (`evals/datasets/cases.jsonl`, `n=6`, `nvidia/nemotron-3.5-super-vl:free`)
 
@@ -155,12 +157,25 @@ Kami menguji apakah membaca PR, *issue*, dan diff AST mengungguli pendekatan cha
 | `agent+signals` (LangGraph + sinyal AST/PyPI) | 0.5533 | 0.2236 | 0.3000 | 0.9821 | 0.9527 | 0* | 0.6667 (4/6) | 6.50 |
 | `skill` (bundel MCP + `SKILL.md`) | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
 
-**Catatan metodologis penting** (rincian di [`docs/decisions.md`](../decisions.md) dan [`docs/launch.md`](../launch.md)):
-- **Hasil *test split* (`n=4`) masih tertunda (`TBD`).**
-- **Kasus uji (*test split*) sempat dilihat sebelum dua perbaikan** (resolusi pewarisan/re-ekspor AST dan *batching* hakim sitasi), sehingga evaluasi *test split* berikutnya tidak dapat dianggap sepenuhnya *blind*.
-- **Label acuan (*gold labels*) ditulis sendiri** oleh pembuat proyek pada 10 kasus (`6 dev`, `4 test`).
+### Test split (`evals/datasets/cases.jsonl`, `n=4`, `nvidia/nemotron-3.5-super-vl:free`)
+
+| Mode | Recall | Presisi | Hidden recall | Akurasi sitasi | Groundedness | Unjudged | Kecocokan vonis | Permintaan / laporan |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `baseline-a` (changelog saja) | 0.8750 | 0.2649 | 0.7500 | 0.7500 | 0.7500 | 0 | 0.7500 (3/4) | 1.00 |
+| `baseline-b` (RAG satu tahap) | 0.3333 | 0.3000 | 0.0000 | 0.6500 | 0.6500 | 0 | 0.2500 (1/4) | 1.00 |
+| `agent` (LangGraph tanpa sinyal) | 0.6250 | 0.1938 | 0.5000 | 1.0000 | 1.0000 | 0 | 0.5000 (2/4) | 6.50 |
+| `agent+signals` (LangGraph + sinyal AST/PyPI) | 0.6250 | 0.1906 | 0.5000 | 0.9333 | 0.8833 | 0 | 0.5000 (2/4) | 6.75 |
+| `skill` (bundel MCP + `SKILL.md`) | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
+
+**Catatan metodologis & bagian yang belum diverifikasi** (daftar berkas JSON sumber dan rincian di [`docs/launch.md`](../launch.md) dan [`docs/decisions.md`](../decisions.md)):
+- **Ukuran sampel:** `n=6` pada `dev`, `n=4` pada `test` (total `10` kasus); `control_pass_count` bernilai `0/1` di semua mode pada kedua *split*.
+- **Kasus uji (*test split*) sempat dilihat sebelum dua perbaikan** (resolusi pewarisan/re-ekspor AST dan *batching* hakim sitasi), sehingga hasil *test split* tidak sepenuhnya *blind*.
+- **Label acuan (*gold labels*) ditulis sendiri** oleh pembuat proyek.
 - **Mode `skill` belum diukur** (`TBD`; baru diuji secara offline dengan LLM tiruan).
-- *\*`baseline-a` dan `agent+signals` dicatat sebelum kolom `total_unjudged_citations` ditambahkan; seluruh batch penilaian selesai dengan 0 temuan `unjudged`.*
+- **Instalasi klien MCP belum diverifikasi** secara langsung pada klien eksternal (konfigurasi di [`docs/install.md`](../install.md)).
+- **Pelacakan Langfuse hanya mencakup perintah CLI `check`**, bukan `eval` atau API web FastAPI.
+- **GitHub Action belum diverifikasi pada pull request nyata** (baru diuji secara offline).
+- *\*`baseline-a` dan `agent+signals` pada `dev` dicatat sebelum kolom `total_unjudged_citations` ditambahkan; seluruh batch penilaian selesai dengan 0 temuan `unjudged`.*
 
 ---
 
