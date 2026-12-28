@@ -25,6 +25,10 @@ evals/results/*
 
 # Local docs and prompts
 docs/*
+!docs/assets/
+!docs/assets/*
+!docs/readme/
+!docs/readme/*
 !docs/mcp-tools.md
 !docs/agent-graph.md
 !docs/memory.md
@@ -33,6 +37,7 @@ docs/*
 !docs/api.md
 !docs/install.md
 !docs/launch.md
+!docs/reference.md
 /prompts/
 
 # Web frontend build & test artifacts
