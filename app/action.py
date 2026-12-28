@@ -369,10 +369,11 @@ def render_pr_comment(result: ProjectScanResult) -> str:
                         sources = " (" + ", ".join(links) + ")"
                 lines.append(f"- `{path_safe}:{hit.line}` (`{sym_safe}`): {reason_safe}{sources}")
         elif partial:
+            reason_detail = f" ({_escape_untrusted(partial_reason)})" if partial_reason else ""
             lines.append("**Affected code lines (0 found so far - analysis incomplete):**")
             lines.append(
-                "- 0 found so far - analysis incomplete "
-                "(GitHub rate limit or request cap cut AST diff short; do not treat as clean)."
+                f"- 0 found so far - analysis incomplete "
+                f"(GitHub AST diff did not fully run{reason_detail}; do not treat as clean)."
             )
         else:
             lines.append("**Affected code lines (0):**")

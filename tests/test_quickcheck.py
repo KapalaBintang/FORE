@@ -419,6 +419,7 @@ def test_quickcheck_cli_supports_text_markdown_and_json_formats(
         github_requests=4,
         total_requests=6,
         elapsed_seconds=0.42,
+        ast_diff_complete=True,
         repo="org/demo",
         from_tag="v1.0.0",
         to_tag="v2.0.0",
@@ -775,3 +776,105 @@ def test_quickcheck_partial_coverage_warns_at_top(reason: str) -> None:
     md = render_quickcheck_markdown(qc)
     top_md_lines = [line for line in md.splitlines() if line.strip()][:3]
     assert any("partial coverage" in line.lower() for line in top_md_lines), top_md_lines
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "gh_403_non_ratelimit",
+        "gh_401",
+        "gh_500",
+        "gh_network_error",
+        "no_repo",
+        "unmapped_tags",
+    ],
+)
+async def test_quickcheck_incomplete_ast_diff_always_warns_at_top(scenario: str) -> None:
+    from app.quickcheck import (
+        render_quickcheck_markdown,
+        render_quickcheck_text,
+        run_quickcheck,
+    )
+
+    if scenario == "no_repo":
+        pypi_routes = {
+            "/pypi/demo/1.0.0/json": (
+                200,
+                {
+                    "info": {
+                        "name": "demo",
+                        "version": "1.0.0",
+                        "requires_python": ">=3.10",
+                        "requires_dist": [],
+                        "project_urls": {"Homepage": "https://example.org/demo"},
+                    },
+                    "urls": [{"upload_time_iso_8601": "2024-01-01T00:00:00Z"}],
+                },
+            ),
+            "/pypi/demo/2.0.0/json": (
+                200,
+                {
+                    "info": {
+                        "name": "demo",
+                        "version": "2.0.0",
+                        "requires_python": ">=3.10",
+                        "requires_dist": [],
+                        "project_urls": {"Homepage": "https://example.org/demo"},
+                    },
+                    "urls": [{"upload_time_iso_8601": "2024-06-01T00:00:00Z"}],
+                },
+            ),
+        }
+    else:
+        pypi_routes = {
+            "/pypi/demo/1.0.0/json": (200, _make_pypi_payload(pkg="demo", version="1.0.0")),
+            "/pypi/demo/2.0.0/json": (200, _make_pypi_payload(pkg="demo", version="2.0.0")),
+        }
+
+    def _pypi_handler(request: httpx.Request) -> httpx.Response:
+        status, body = pypi_routes[request.url.path]
+        return httpx.Response(status, json=body, request=request)
+
+    def _gh_handler(request: httpx.Request) -> httpx.Response:
+        if scenario == "gh_403_non_ratelimit":
+            return httpx.Response(403, json={"message": "Forbidden"}, request=request)
+        if scenario == "gh_401":
+            return httpx.Response(401, json={"message": "Bad credentials"}, request=request)
+        if scenario == "gh_500":
+            return httpx.Response(500, json={"message": "Internal Server Error"}, request=request)
+        if scenario == "gh_network_error":
+            raise httpx.ConnectError("DNS failure", request=request)
+        if scenario == "unmapped_tags":
+            return httpx.Response(200, json=[{"name": "unrelated-tag"}], request=request)
+        return httpx.Response(404, json={"message": "Not Found"}, request=request)
+
+    pypi_http = httpx.AsyncClient(
+        base_url="https://pypi.org", transport=httpx.MockTransport(_pypi_handler)
+    )
+    gh_http = httpx.AsyncClient(
+        base_url="https://api.github.com", transport=httpx.MockTransport(_gh_handler)
+    )
+    async with pypi_http, gh_http:
+        res = await run_quickcheck(
+            "demo",
+            "1.0.0",
+            "2.0.0",
+            use_cache=False,
+            pypi_http_client=pypi_http,
+            github_http_client=gh_http,
+        )
+
+    assert res.ast_diff_complete is False
+    text = render_quickcheck_text(res)
+    top_text = [line for line in text.splitlines() if line.strip()][:3]
+    assert any("analysis incomplete" in line.lower() for line in top_text), top_text
+    assert text.lower().index("analysis incomplete") < text.lower().index("verdict:")
+    assert "0 found so far - analysis incomplete" in text.lower()
+    assert "no deterministic pypi metadata or static ast public api breaks detected" not in (
+        text.lower()
+    )
+
+    md = render_quickcheck_markdown(res)
+    top_md = [line for line in md.splitlines() if line.strip()][:3]
+    assert any("analysis incomplete" in line.lower() for line in top_md), top_md
