@@ -354,6 +354,7 @@ def test_scan_cli_supports_to_requirements_and_formats(
                     github_requests=4,
                     total_requests=6,
                     elapsed_seconds=0.5,
+                    ast_diff_complete=True,
                     repo="encode/httpx",
                     from_tag="0.27.0",
                     to_tag="0.28.0",
@@ -468,3 +469,103 @@ def test_scan_partial_coverage_warns_at_top_and_never_reads_clean(
     assert "0 found so far - analysis incomplete" in md.lower()
     assert "none found by static ast scan" not in md.lower()
     assert "affected code lines (0)" not in md.lower()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "gh_403_non_ratelimit",
+        "gh_401",
+        "gh_500",
+        "gh_network_error",
+        "no_repo",
+        "unmapped_tags",
+    ],
+)
+async def test_scan_and_action_never_render_clean_when_ast_diff_did_not_run(
+    tmp_path: Path, scenario: str
+) -> None:
+    from app.action import render_pr_comment
+    from app.scan import render_scan_markdown, render_scan_text, run_project_scan
+
+    proj = tmp_path / f"app_{scenario}"
+    proj.mkdir()
+    (proj / "requirements.txt").write_text("demo==1.0.0\n", encoding="utf-8")
+    (proj / "main.py").write_text("import demo\ndemo.run()\n", encoding="utf-8")
+
+    project_urls = (
+        {"Homepage": "https://example.org/demo"}
+        if scenario == "no_repo"
+        else {"Source": "https://github.com/org/demo"}
+    )
+
+    def _pypi_handler(request: httpx.Request) -> httpx.Response:
+        ver = "1.0.0" if "1.0.0" in request.url.path else "2.0.0"
+        return httpx.Response(
+            200,
+            json={
+                "info": {
+                    "name": "demo",
+                    "version": ver,
+                    "requires_python": ">=3.10",
+                    "requires_dist": [],
+                    "project_urls": project_urls,
+                },
+                "urls": [{"upload_time_iso_8601": "2024-01-01T00:00:00Z"}],
+            },
+            request=request,
+        )
+
+    def _gh_handler(request: httpx.Request) -> httpx.Response:
+        if scenario == "gh_403_non_ratelimit":
+            return httpx.Response(403, json={"message": "Forbidden"}, request=request)
+        if scenario == "gh_401":
+            return httpx.Response(401, json={"message": "Bad credentials"}, request=request)
+        if scenario == "gh_500":
+            return httpx.Response(500, json={"message": "Server error"}, request=request)
+        if scenario == "gh_network_error":
+            raise httpx.ConnectError("network down", request=request)
+        if scenario == "unmapped_tags":
+            return httpx.Response(200, json=[{"name": "unrelated"}], request=request)
+        return httpx.Response(404, json={"message": "Not Found"}, request=request)
+
+    pypi_http = httpx.AsyncClient(
+        base_url="https://pypi.org", transport=httpx.MockTransport(_pypi_handler)
+    )
+    gh_http = httpx.AsyncClient(
+        base_url="https://api.github.com", transport=httpx.MockTransport(_gh_handler)
+    )
+    async with pypi_http, gh_http:
+        res = await run_project_scan(
+            proj,
+            to_specs=["demo==2.0.0"],
+            use_cache=False,
+            pypi_http_client=pypi_http,
+            github_http_client=gh_http,
+        )
+
+    assert len(res.packages) == 1
+    assert res.packages[0].quickcheck is not None
+    assert res.packages[0].quickcheck.ast_diff_complete is False
+
+    text = render_scan_text(res)
+    top_text = [line for line in text.splitlines() if line.strip()][:3]
+    assert any("analysis incomplete" in line.lower() for line in top_text), top_text
+    assert "0 found so far - analysis incomplete" in text.lower()
+    assert "no static matches found" not in text.lower()
+    assert "affected code lines (0):" not in text.lower()
+
+    md = render_scan_markdown(res)
+    top_md = [line for line in md.splitlines() if line.strip()][:3]
+    assert any("analysis incomplete" in line.lower() for line in top_md), top_md
+    assert "0 found so far - analysis incomplete" in md.lower()
+    assert "none found by static ast scan" not in md.lower()
+    assert "affected code lines (0)" not in md.lower()
+
+    comment = render_pr_comment(res)
+    top_comment = [line for line in comment.splitlines() if line.strip()][:4]
+    assert any("analysis incomplete" in line.lower() for line in top_comment), top_comment
+    assert "0 found so far - analysis incomplete" in comment.lower()
+    assert "none detected by static ast scan" not in comment.lower()
+    assert "affected code lines (0)" not in comment.lower()

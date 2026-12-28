@@ -80,6 +80,8 @@ class QuickcheckResult(BaseModel):
     elapsed_seconds: float = Field(default=0.0, ge=0.0)
     rate_limited: bool = False
     request_budget_hit: bool = False
+    ast_diff_complete: bool = False
+    incomplete_reason: str | None = None
     repo: str | None = None
     from_tag: str | None = None
     to_tag: str | None = None
@@ -525,6 +527,8 @@ async def run_quickcheck(
     findings: list[Finding] = []
     rate_limited = False
     request_budget_hit = False
+    ast_diff_complete = False
+    incomplete_reason: str | None = None
     repo_slug: str | None = None
     from_tag: str | None = None
     to_tag: str | None = None
@@ -565,7 +569,9 @@ async def run_quickcheck(
                 except RepoResolutionError as exc:
                     extra_not_found.append(str(exc))
 
-            if repo_ref is not None:
+            if repo_ref is None:
+                incomplete_reason = "no GitHub repository resolved from PyPI metadata"
+            else:
                 repo_slug = repo_ref.full_name
                 store.upsert_package(pkg, repo_ref)
                 try:
@@ -646,7 +652,7 @@ async def run_quickcheck(
                                 )
                                 (
                                     fetched_files,
-                                    _files_trunc,
+                                    files_trunc,
                                     files_rate_limited,
                                     files_budget_hit,
                                     file_note,
@@ -659,12 +665,15 @@ async def run_quickcheck(
                                 )
                                 if files_rate_limited:
                                     rate_limited = True
+                                    incomplete_reason = "GitHub API rate limit reached"
                                     extra_not_found.append(
                                         "GitHub API rate limit reached; "
                                         f"{_github_token_hint(has_token=has_token)}"
                                     )
                                 if files_budget_hit:
                                     request_budget_hit = True
+                                    if incomplete_reason is None:
+                                        incomplete_reason = "GitHub request cap reached"
                                     if not has_token:
                                         extra_not_found.append(
                                             "Partial AST coverage due to anonymous GitHub "
@@ -681,13 +690,37 @@ async def run_quickcheck(
                                     api_batch.findings, fetched_files
                                 )
                                 findings.extend(enriched_api)
+                                if (
+                                    not files_trunc
+                                    and not comp_files_trunc
+                                    and not files_rate_limited
+                                    and not files_budget_hit
+                                ):
+                                    ast_diff_complete = True
+                                elif incomplete_reason is None:
+                                    incomplete_reason = (
+                                        "GitHub compare file list was truncated"
+                                        if comp_files_trunc
+                                        else "file or byte cap truncated changed Python files"
+                                    )
+                            else:
+                                incomplete_reason = "could not load compared repository state"
+                        else:
+                            incomplete_reason = "GitHub tag comparison returned no data"
+                            extra_not_found.append(
+                                f"GitHub comparison for {repo_ref.full_name} "
+                                f"({from_tag}...{to_tag}) returned no data; skipped AST API diff."
+                            )
                     else:
+                        incomplete_reason = f"could not map {from_v} / {to_v} to GitHub tags"
                         extra_not_found.append(
                             f"Could not map versions {from_v!r} / {to_v!r} to GitHub tags in "
                             f"{repo_ref.full_name}; skipped GitHub AST API diff."
                         )
                 except GitHubRequestBudgetExceeded as exc:
                     request_budget_hit = True
+                    ast_diff_complete = False
+                    incomplete_reason = "GitHub request cap reached"
                     truncation_notes.append(str(exc))
                     extra_not_found.append(
                         f"GitHub request budget ({resolved_limits.max_github_requests}) reached "
@@ -695,8 +728,10 @@ async def run_quickcheck(
                         f"{_github_token_hint(has_token=has_token)}"
                     )
                 except GitHubAPIError as exc:
+                    ast_diff_complete = False
                     if _is_rate_limit_error(exc):
                         rate_limited = True
+                        incomplete_reason = "GitHub API rate limit reached"
                         truncation_notes.append(
                             "GitHub API rate limit exceeded; AST diff skipped or partial."
                         )
@@ -705,6 +740,8 @@ async def run_quickcheck(
                             f"{_github_token_hint(has_token=has_token)}"
                         )
                     else:
+                        err_label = f"HTTP {exc.status_code}" if exc.status_code else "network"
+                        incomplete_reason = f"GitHub API error ({err_label})"
                         truncation_notes.append(
                             f"GitHub API error ({exc.status_code or 'network'}): "
                             "AST diff skipped or partial."
@@ -713,6 +750,14 @@ async def run_quickcheck(
                             f"Could not read GitHub data for {repo_ref.full_name}; "
                             "showing PyPI metadata diff only."
                         )
+                except httpx.HTTPError:
+                    ast_diff_complete = False
+                    incomplete_reason = "GitHub network error"
+                    truncation_notes.append("GitHub network error: AST diff skipped or partial.")
+                    extra_not_found.append(
+                        f"Could not reach GitHub for {repo_ref.full_name}; "
+                        "showing PyPI metadata diff only."
+                    )
     finally:
         pypi_reqs = pypi.requests_made
         gh_reqs = github.requests_made
@@ -746,6 +791,8 @@ async def run_quickcheck(
         elapsed_seconds=elapsed,
         rate_limited=rate_limited,
         request_budget_hit=request_budget_hit,
+        ast_diff_complete=ast_diff_complete,
+        incomplete_reason=None if ast_diff_complete else incomplete_reason,
         repo=repo_slug,
         from_tag=from_tag,
         to_tag=to_tag,
@@ -754,28 +801,39 @@ async def run_quickcheck(
 
 
 def is_partial_coverage(result: QuickcheckResult) -> bool:
-    """Return True when GitHub rate limit or request cap cut quickcheck analysis short."""
-    return bool(result.rate_limited or result.request_budget_hit)
+    """Return True whenever the GitHub AST diff did not run to completion."""
+    return bool(not result.ast_diff_complete or result.rate_limited or result.request_budget_hit)
 
 
 def partial_coverage_reason(result: QuickcheckResult) -> str | None:
-    """Describe why quickcheck coverage is partial, or None when complete."""
+    """Describe why AST coverage is incomplete, or None when the AST diff completed."""
+    if not is_partial_coverage(result):
+        return None
+    if result.incomplete_reason:
+        return result.incomplete_reason
     reasons: list[str] = []
     if result.rate_limited:
         reasons.append("GitHub API rate limit reached")
     if result.request_budget_hit:
         reasons.append("GitHub request cap reached")
-    return " and ".join(reasons) if reasons else None
+    if reasons:
+        return " and ".join(reasons)
+    return "GitHub AST diff did not complete"
 
 
 def partial_coverage_warning(result: QuickcheckResult) -> str | None:
-    """Return a top-level warning banner when quickcheck hit rate limit or request cap."""
+    """Return a top-level warning banner whenever the GitHub AST diff did not complete."""
     reason = partial_coverage_reason(result)
     if reason is None:
         return None
+    hint = (
+        " Set GITHUB_TOKEN or raise --max-requests."
+        if (result.rate_limited or result.request_budget_hit)
+        else ""
+    )
     return (
-        f"WARNING: PARTIAL COVERAGE ({reason}) — GitHub AST diff is incomplete; "
-        "do not treat missing findings as clean. Set GITHUB_TOKEN or raise --max-requests."
+        f"WARNING: PARTIAL COVERAGE - analysis incomplete ({reason}); "
+        f"GitHub AST diff did not fully run, do not treat missing findings as clean.{hint}"
     )
 
 
@@ -797,6 +855,8 @@ def render_quickcheck_text(result: QuickcheckResult) -> str:
     """Render a QuickcheckResult as clean, readable terminal text."""
     report = result.report
     warning = partial_coverage_warning(result)
+    partial = is_partial_coverage(result)
+    partial_reason = partial_coverage_reason(result)
     lines: list[str] = [
         f"Upgrade Risk Quickcheck: {report.package} {report.from_version} -> {report.to_version}",
     ]
@@ -820,7 +880,7 @@ def render_quickcheck_text(result: QuickcheckResult) -> str:
     if report.findings:
         header = (
             f"Findings ({len(report.findings)} found so far - analysis incomplete):"
-            if is_partial_coverage(result)
+            if partial
             else f"Findings ({len(report.findings)}):"
         )
         lines.append(header)
@@ -835,10 +895,11 @@ def render_quickcheck_text(result: QuickcheckResult) -> str:
             max_sources = 4 if finding.change_kind == "param_removed" else 3
             for ev_url in finding.evidence[:max_sources]:
                 lines.append(f"    Source: {ev_url}")
-    elif is_partial_coverage(result):
+    elif partial:
+        reason_detail = f" ({partial_reason})" if partial_reason else ""
         lines.append(
-            "Findings (0 found so far - analysis incomplete): "
-            "GitHub AST diff was cut short by rate limit or request cap; do not treat as clean."
+            f"Findings (0 found so far - analysis incomplete): "
+            f"GitHub AST diff did not fully run{reason_detail}; do not treat as clean."
         )
         lines.append(
             "  Because coverage is incomplete and changelog/PR/issue text were not analyzed, "

@@ -8,7 +8,9 @@
 
 # Upgrade Risk Analyst
 
-**Lihat apa yang berisiko rusak sebelum meng-upgrade paket Python — lengkap dengan sitasi.**
+**FORE: Find Out Risks Early**
+
+Lihat apa yang berisiko rusak sebelum meng-upgrade paket Python — lengkap dengan sitasi.
 
 Periksa perubahan yang mematahkan kompatibilitas (*breaking changes*) antara dua versi pustaka Python, petakan langsung ke baris kode `file:line` di proyek lokal Anda, dan tinjau tautan sumber resminya — tanpa memasang paket tersebut, tanpa Docker, dan tanpa mengirim kode Anda ke LLM.
 
@@ -34,20 +36,17 @@ Upgrade Risk Analyst membandingkan dua versi paket Python menggunakan metadata P
 
 ## Mulai cepat
 
-CLI ringan **tidak memerlukan Docker, Postgres, ataupun kunci LLM** (`23` paket, `18.1 MB`, tanpa `torch`). Diverifikasi pada virtual environment Python 3.12 bersih dari wheel lokal:
+CLI ringan **tidak memerlukan Docker, Postgres, ataupun kunci LLM** (`23` paket runtime, tanpa `torch`). Diverifikasi langsung dari GitHub pada virtual environment Python 3.12 bersih:
 
 ```bash
-git clone https://github.com/KapalaBintang/FORE.git
-cd FORE
-uv build --wheel
-uv venv .venv-clean --python 3.12
-uv pip install --python .venv-clean dist/repo_analyst-0.13.0-py3-none-any.whl
-.venv-clean/bin/repo-analyst scan examples/sample-httpx-app --to httpx==0.28.0
+pip install git+https://github.com/KapalaBintang/FORE.git
+repo-analyst quickcheck httpx 0.27.0 0.28.0
+repo-analyst scan ./proyek-anda --to httpx==0.28.0
 ```
 
-Di Windows, jalankan `.venv-clean\Scripts\repo-analyst.exe` alih-alih `.venv-clean/bin/repo-analyst`. Tetapkan `GITHUB_TOKEN` (opsional) untuk menaikkan batas anonim GitHub sebesar 60 permintaan/jam.
+Tetapkan `GITHUB_TOKEN` (opsional) untuk menaikkan batas anonim GitHub sebesar 60 permintaan/jam.
 
-> **Status pemasangan:** PyPI (`pip install repo-analyst` / `uvx repo-analyst`) **belum dipublikasikan**. Pemasangan langsung dari `git+https://github.com/KapalaBintang/FORE.git` belum dapat diverifikasi sebelum cabang ini didorong (*push*) ke GitHub. Untuk pemasangan penuh (agen, indeks Postgres, web UI, atau server MCP), lihat [`docs/reference.md`](../reference.md#full-setup-agent-postgres-web-ui-mcp).
+> **Status pemasangan:** `pip install git+https://github.com/KapalaBintang/FORE.git` telah diverifikasi pada virtual environment Python 3.12 bersih (`repo-analyst 0.13.0`, tanpa `torch`). PyPI (`pip install repo-analyst` / `uvx repo-analyst`) **belum dipublikasikan**. Untuk pemasangan penuh (agen, indeks Postgres, web UI, atau server MCP), lihat [`docs/reference.md`](../reference.md#full-setup-agent-postgres-web-ui-mcp).
 
 ---
 
@@ -114,7 +113,7 @@ repo-analyst quickcheck iniconfig 1.1.1 2.0.0
 
 ## Antarmuka Web
 
-Lebih suka memakai browser daripada CLI? Frontend React + TypeScript (`web/`) menyediakan galeri 16 paket tanpa API key, progres SSE langsung dengan kunci BYOK hanya di memori, dan pemindaian dampak AST lokal.
+Lebih suka memakai browser daripada CLI? Frontend React + TypeScript (`web/`) menyediakan galeri 16 paket tanpa API key, progres SSE langsung dengan kunci BYOK hanya di memori, serta pemeriksaan dampak opsional. Kode yang ditempel untuk pemeriksaan dampak di Antarmuka Web **dikirim ke server API** (`POST /v1/reports`) untuk pemindaian AST Python di memori — **tidak pernah dikirim ke LLM** dan **kode sumber mentah tidak pernah disimpan** (hanya lokasi kecocokan `file:line` yang disertakan bila Anda memilih `store_impact`; menjalankan sendiri lewat `repo-analyst serve` menjaga server tetap di `127.0.0.1`, dan CLI `repo-analyst scan` tidak pernah mengirim kode keluar dari mesin Anda).
 
 <div align="center">
 

@@ -373,7 +373,7 @@ export function LandingHero({ onStartCheck, galleryCount = 16 }: LandingHeroProp
             <div className="text-[#E8651A]">- Client(proxies=...)</div>
             <div className="text-[#0A0A0A] dark:text-white">+ Client(proxy=...)</div>
             <div className="mt-1 text-[10px] text-black/50 dark:text-white/50">
-              httpx 0.27 -&gt; 0.28 · PR #3305
+              httpx 0.27 -&gt; 0.28 · 0.28.0 changelog
             </div>
           </div>
         </div>
@@ -556,7 +556,7 @@ export function LandingHero({ onStartCheck, galleryCount = 16 }: LandingHeroProp
                 </span>
               </div>
               <p className="mt-0.5 text-[11px] text-black/60 dark:text-white/60">
-                proxies removed · cited PR #3305
+                proxies removed · httpx 0.28.0 changelog
               </p>
             </div>
 

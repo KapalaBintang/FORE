@@ -333,23 +333,26 @@ async def run_project_scan(
 
 
 def scan_partial_coverage_warning(result: ProjectScanResult) -> str | None:
-    """Return a top-level warning banner when any scanned package hit rate limit or request cap."""
+    """Return a top-level warning banner when any scanned package's AST diff did not complete."""
     partial_pkgs: list[str] = []
     reasons: list[str] = []
+    needs_token_hint = False
     for entry in result.packages:
         if entry.quickcheck is not None and is_partial_coverage(entry.quickcheck):
             partial_pkgs.append(entry.package)
+            if entry.quickcheck.rate_limited or entry.quickcheck.request_budget_hit:
+                needs_token_hint = True
             reason = partial_coverage_reason(entry.quickcheck)
             if reason and reason not in reasons:
                 reasons.append(reason)
     if not partial_pkgs:
         return None
-    reason_str = "; ".join(reasons) or "GitHub API rate limit or request cap reached"
+    reason_str = "; ".join(reasons) or "GitHub AST diff did not complete"
     pkg_str = ", ".join(partial_pkgs)
+    hint = " Set GITHUB_TOKEN or raise --max-requests." if needs_token_hint else ""
     return (
-        f"WARNING: PARTIAL COVERAGE ({reason_str} for {pkg_str}) — "
-        "analysis is incomplete; 0 affected code lines does NOT mean clean. "
-        "Set GITHUB_TOKEN or raise --max-requests."
+        f"WARNING: PARTIAL COVERAGE - analysis incomplete ({reason_str} for {pkg_str}); "
+        f"0 affected code lines does NOT mean clean.{hint}"
     )
 
 
@@ -422,9 +425,10 @@ def render_scan_text(result: ProjectScanResult) -> str:
                     for ev_url in f.evidence[:4]:
                         lines.append(f"      Source: {ev_url}")
         elif partial:
+            reason_detail = f" ({partial_reason})" if partial_reason else ""
             lines.append(
-                "  Affected code lines (0 found so far - analysis incomplete): "
-                "GitHub AST diff was cut short by rate limit or request cap; do not treat as clean."
+                f"  Affected code lines (0 found so far - analysis incomplete): "
+                f"GitHub AST diff did not fully run{reason_detail}; do not treat as clean."
             )
         else:
             lines.append("  Affected code lines (0): No static matches found in scanned files.")
@@ -522,10 +526,11 @@ def render_scan_markdown(result: ProjectScanResult) -> str:
                     f"- `{hit.file_path}:{hit.line}` (`{hit.symbol}`): {hit.reason}{ev_str}"
                 )
         elif partial:
+            reason_detail = f" ({partial_reason})" if partial_reason else ""
             lines.append("### Affected code lines (0 found so far - analysis incomplete)")
             lines.append(
-                "- 0 found so far - analysis incomplete "
-                "(GitHub rate limit or request cap cut AST diff short; do not treat as clean)."
+                f"- 0 found so far - analysis incomplete "
+                f"(GitHub AST diff did not fully run{reason_detail}; do not treat as clean)."
             )
         else:
             lines.append("### Affected code lines (0)")
