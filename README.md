@@ -8,7 +8,9 @@ English · [Bahasa Indonesia](docs/readme/README_id.md)
 
 # Upgrade Risk Analyst
 
-**See what breaks before you upgrade a Python package — with citations.**
+**FORE: Find Out Risks Early**
+
+See what breaks before you upgrade a Python package — with citations.
 
 Check breaking changes between two versions of any Python library, map them directly to your local `file:line` call sites, and inspect the exact upstream source lines — without installing the package, running Docker, or sending your code to an LLM.
 
@@ -34,20 +36,17 @@ Upgrade Risk Analyst compares two versions of a Python package using PyPI metada
 
 ## Get started
 
-The lightweight CLI needs **no Docker, no Postgres, and no LLM key** (`23` packages, `18.1 MB`, no `torch`). Verified in a clean Python 3.12 virtual environment from the locally built wheel:
+The lightweight CLI needs **no Docker, no Postgres, and no LLM key** (`23` runtime packages, no `torch`). Verified in a clean Python 3.12 virtual environment directly from GitHub:
 
 ```bash
-git clone https://github.com/KapalaBintang/FORE.git
-cd FORE
-uv build --wheel
-uv venv .venv-clean --python 3.12
-uv pip install --python .venv-clean dist/repo_analyst-0.13.0-py3-none-any.whl
-.venv-clean/bin/repo-analyst scan examples/sample-httpx-app --to httpx==0.28.0
+pip install git+https://github.com/KapalaBintang/FORE.git
+repo-analyst quickcheck httpx 0.27.0 0.28.0
+repo-analyst scan ./your-project --to httpx==0.28.0
 ```
 
-On Windows, run `.venv-clean\Scripts\repo-analyst.exe` instead of `.venv-clean/bin/repo-analyst`. Set `GITHUB_TOKEN` (optional) to raise GitHub's 60 requests/hour anonymous limit.
+Set `GITHUB_TOKEN` (optional) to raise GitHub's 60 requests/hour anonymous limit.
 
-> **Install status:** PyPI (`pip install repo-analyst` / `uvx repo-analyst`) is **not yet published**. Installing directly from `git+https://github.com/KapalaBintang/FORE.git` could not be verified before this branch is pushed. For the full agent, Postgres retrieval index, web UI, or MCP server, see [`docs/reference.md`](docs/reference.md#full-setup-agent-postgres-web-ui-mcp).
+> **Install status:** `pip install git+https://github.com/KapalaBintang/FORE.git` is verified in a clean Python 3.12 venv (`repo-analyst 0.13.0`, `torch` not installed). PyPI (`pip install repo-analyst` / `uvx repo-analyst`) is **not yet published**. For the full agent, Postgres retrieval index, web UI, or MCP server, see [`docs/reference.md`](docs/reference.md#full-setup-agent-postgres-web-ui-mcp).
 
 ---
 
@@ -114,7 +113,7 @@ repo-analyst quickcheck iniconfig 1.1.1 2.0.0
 
 ## Web UI
 
-Prefer a browser over the CLI? The React + TypeScript frontend (`web/`) serves a 16-package precomputed gallery with zero keys, live SSE progress with memory-only BYOK keys, and local AST impact checks.
+Prefer a browser over the CLI? The React + TypeScript frontend (`web/`) serves a 16-package precomputed gallery with zero keys, live SSE progress with memory-only BYOK keys, and an optional impact check. Code pasted for the Web UI impact check is **sent to the API server** (`POST /v1/reports`) for in-memory Python AST scanning — it is **never sent to an LLM** and **raw source is never stored** (only `file:line` match locations are attached if you opt in to `store_impact`; self-hosting via `repo-analyst serve` keeps that server on `127.0.0.1`, and CLI `repo-analyst scan` never sends code off your machine).
 
 <div align="center">
 
