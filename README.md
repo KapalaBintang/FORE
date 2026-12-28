@@ -52,7 +52,7 @@ Set `GITHUB_TOKEN` (optional) to raise GitHub's 60 requests/hour anonymous limit
 
 ## GitHub Action
 
-> **Status: unverified on a live pull request.** Diff parsing, local AST scanning, PR comment upsert/fallback, shallow-clone errors, and untrusted-checkout isolation (`python -I` outside the checkout directory) are tested offline. Do not rely on it in production until verified on a real PR; see [throwaway-repo test steps](docs/reference.md#testing-the-github-action-on-a-throwaway-repo).
+> **Status: verified on a live same-repo pull request** ([bintang25272552-web/fore-test#1](https://github.com/bintang25272552-web/fore-test/pull/1): comment posted, `client.py:3` flagged for `proxies`, check passed, full coverage). Updating the existing comment on a second push and pull requests from forks (summary-only fallback) are **still untested on live PRs** (tested offline only); see [testing steps](docs/reference.md#testing-the-github-action-on-a-throwaway-repo).
 
 Add `.github/workflows/upgrade-risk.yml` to run deterministic upgrade checks and post one updatable PR comment whenever `requirements*.txt` or `pyproject.toml` pins change (no LLM or extra secrets required):
 
@@ -173,7 +173,7 @@ We tested whether reading PRs, issues, and AST diffs beats a changelog-only base
 - **`skill` mode is unmeasured** (`TBD`; verified offline with a fake LLM only).
 - **MCP client installs are unverified** (client configs in [`docs/install.md`](docs/install.md) have not been tested end to end in live external clients).
 - **Langfuse tracing covers the CLI `check` command only**, not `eval` runs or the FastAPI web API.
-- **The GitHub Action is unverified on a live pull request** (tested offline only).
+- **The GitHub Action is verified on a live same-repo pull request** ([bintang25272552-web/fore-test#1](https://github.com/bintang25272552-web/fore-test/pull/1)); updating the comment on a second push and PRs from forks are still untested live (offline-tested only).
 - *\*Dev `baseline-a` and `agent+signals` were recorded before `total_unjudged_citations` was added; all judge batches succeeded with 0 unjudged findings.*
 
 ---
@@ -184,7 +184,7 @@ We tested whether reading PRs, issues, and AST diffs beats a changelog-only base
 - **Static AST misses dynamic Python patterns:** module `__getattr__` removals (such as `flask.escape` and `flask.Markup` in Flask 2.3.3 -> 3.0.0), runtime monkey-patching, dynamic imports, and `getattr`/`eval`/`exec` usage are not detected.
 - **Exact pins only:** `scan` and the Action read only `requirements*.txt` and `pyproject.toml` with `==` pins; lock files (`uv.lock`, `poetry.lock`, `Pipfile.lock`) are not parsed.
 - **Anonymous GitHub rate limits:** without `GITHUB_TOKEN`, GitHub's 60 requests/hour limit causes partial AST coverage (flagged at the top of the output).
-- **GitHub Action is unverified on a live PR** until tested on a real repository pull request.
+- **GitHub Action live test scope:** verified on a live same-repo PR; updating the comment on a second push and PRs from forks are still untested live.
 
 ---
 

@@ -9,7 +9,7 @@ Detailed setup instructions, mode comparisons, MCP tool inventory, tech stack, p
 | Mode | Who provides the LLM | Good for |
 |---|---|---|
 | Lightweight CLI (`quickcheck` / `scan`) | None (zero LLM, zero DB, zero Docker; optional `GITHUB_TOKEN`) | Fast cited metadata + static AST diffs and local `file:line` impact checks without uploading source code |
-| GitHub Action (`action.yml` — **unverified** on a live PR) | None (uses `${{ github.token }}` only) | Automatic PR comments + Job Summary on `requirements*.txt` / `pyproject.toml` pin bumps (`examples/workflows/upgrade-risk.yml`) |
+| GitHub Action (`action.yml` — verified on a live same-repo PR; second-push updates and fork PRs still untested live) | None (uses `${{ github.token }}` only) | Automatic PR comments + Job Summary on `requirements*.txt` / `pyproject.toml` pin bumps (`examples/workflows/upgrade-risk.yml`) |
 | Self-host CLI & MCP | You install the repo (`--all-extras`) and put your key in `.env` | Full changelog/PR/issue synthesis while keeping your key and code off someone else's server |
 | Public FastAPI server | User supplies `X-LLM-Api-Key` per request (BYOK). Without a key: precomputed static gallery and deterministic `signals-only` mode (zero LLM calls) | Programmatic access, permalinks, SSE progress, and badges ([`docs/api.md`](api.md)) |
 | Web frontend (`web/`) | Browser UI over the BYOK API (memory-only keys by default; signals-only without a key; zero analytics) | Trying it quickly in a browser or self-hosting via `SELF_HOST=true` |
@@ -200,7 +200,7 @@ uv run repo-analyst eval-adversarial evals/adversarial/examples.jsonl
 
 ## Testing the GitHub Action on a throwaway repo
 
-The composite Action (`action.yml`) is currently **unverified** on a live GitHub pull request. To test it before tagging/publishing `v0.13.0`, pin it to a pushed **commit SHA** instead of `@v0.13.0`:
+The composite Action (`action.yml`) is **verified on a live same-repo pull request** ([bintang25272552-web/fore-test#1](https://github.com/bintang25272552-web/fore-test/pull/1): comment posted, `client.py:3` flagged for `proxies`, check passed, full coverage). Updating the existing comment on a second push and pull requests from forks are still untested on live PRs. To reproduce or test those remaining scenarios before tagging `v0.13.0`, pin a pushed **commit SHA** instead of `@v0.13.0`:
 
 1. Push your branch to `KapalaBintang/FORE` and copy the full 40-character commit SHA (`git rev-parse HEAD`).
 2. Create a throwaway GitHub repository with two files on `main`:
@@ -299,7 +299,7 @@ FORE/
 ├── tests/                # Python unit and integration tests
 ├── web/                  # React + Vite + TypeScript + Tailwind frontend (Vitest + Playwright)
 ├── .github/workflows/ci.yml
-├── action.yml            # Composite GitHub Action (unverified on live PR)
+├── action.yml            # Composite GitHub Action (verified on same-repo PR; second push & forks untested live)
 ├── Dockerfile
 ├── docker-compose.yml
 ├── docker-compose.self-host.yml
@@ -336,7 +336,8 @@ Run `uv run repo-analyst experiments --dataset evals/datasets/cases.jsonl --spli
 - Live adversarial block rate (human-authored `evals/adversarial/cases.jsonl`): `TBD`.
 - `skill`-mode evaluation (`--mode skill`): `TBD` (fake-LLM tested only).
 - Lighthouse accessibility score (`web/`): `TBD`.
-- MCP client installs (external desktop/editor clients) and GitHub Action live PR run: unverified.
+- MCP client installs (external desktop/editor clients): unverified.
+- GitHub Action live PR coverage: verified on a live same-repo PR; updating the comment on a second push and PRs from forks remain untested live.
 
 ---
 
@@ -384,6 +385,6 @@ Only public GitHub and PyPI data is sent to free models. Optional self-hosted La
 - [x] Public FastAPI server (BYOK, SSE streaming, gallery, permalinks, SVG badges, rate limits)
 - [x] React + Vite + TypeScript web frontend (`web/`, BYOK storage rules, SSE progress, sanitized Markdown, Vitest + Playwright E2E)
 - [x] Self-host Docker + packaging, agent skill (`skills/upgrade-risk/`), skill eval mode
-- [x] Lightweight wheel without `torch` (optional extras), zero-DB/zero-LLM `quickcheck` and local `scan`, isolated least-privilege GitHub Action (unverified on live PR)
-- [ ] Live PR verification of `action.yml` and held-out test-split evaluation (`split=test`)
+- [x] Lightweight wheel without `torch` (optional extras), zero-DB/zero-LLM `quickcheck` and local `scan`, isolated least-privilege GitHub Action (verified on a live same-repo PR)
+- [ ] Live PR tests for second-push comment updates and fork PR fallback
 - [ ] PyPI release (`v0.13.0`)

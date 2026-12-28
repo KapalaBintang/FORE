@@ -1,9 +1,11 @@
 # Example workflow for Upgrade Risk Analyst (deterministic signals + local AST scan).
 #
 # IMPORTANT:
-# - This workflow only works after the v0.13.0 tag is pushed to KapalaBintang/FORE.
-# - The GitHub Action itself is currently UNVERIFIED on a live pull request; diff parsing,
-#   local AST impact scanning, and PR comment upsert/fallback logic are tested offline.
+# - This workflow only works after the v0.13.0 tag is pushed to KapalaBintang/FORE
+#   (or pin a pushed commit SHA before tagging).
+# - Verified on a live same-repo pull request (comment posted, affected file:line flagged,
+#   full coverage). Updating the comment on a second push and PRs from forks are still
+#   untested on live PRs (tested offline only).
 # - Requires NO LLM, NO API keys, and NO extra repository secrets.
 # - Uses the `pull_request` event with least-privilege permissions (no elevated fork trigger).
 #   On fork PRs where GitHub downgrades GITHUB_TOKEN to read-only, the Action falls back
