@@ -2,9 +2,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from typing import Any, Protocol
 
-import psycopg
-from psycopg.rows import dict_row
-from psycopg.types.json import Jsonb
+from app.extras import require_psycopg
 
 
 @dataclass(slots=True)
@@ -69,10 +67,11 @@ class InMemoryLLMStore:
 
 class PostgresLLMStore:
     def __init__(self, database_url: str) -> None:
+        self._psycopg, _, self._dict_row, self._jsonb = require_psycopg("Postgres LLM store")
         self._database_url = database_url
 
-    def _connect(self) -> psycopg.Connection[dict[str, Any]]:
-        return psycopg.connect(self._database_url, row_factory=dict_row)
+    def _connect(self) -> Any:
+        return self._psycopg.connect(self._database_url, row_factory=self._dict_row)
 
     def get_daily_count(self, utc_date: date) -> int:
         with self._connect() as conn, conn.cursor() as cur:
@@ -128,7 +127,7 @@ class PostgresLLMStore:
                     response_json = EXCLUDED.response_json,
                     created_at = EXCLUDED.created_at
                 """,
-                (cache_key, model, Jsonb(payload), datetime.now(UTC)),
+                (cache_key, model, self._jsonb(payload), datetime.now(UTC)),
             )
             conn.commit()
 

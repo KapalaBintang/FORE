@@ -2,9 +2,9 @@ import re
 from typing import Literal
 
 import httpx
-import psycopg
 from pydantic import BaseModel, ValidationError
 
+from app.extras import is_psycopg_operational_error
 from app.guardrails.policy import PolicyViolationError
 from app.ingestion.exceptions import (
     GitHubAPIError,
@@ -172,7 +172,7 @@ def map_exception_to_error(exc: Exception) -> MCPErrorPayload:
             hint="Upstream GitHub API request failed; retry or switch DATA_SOURCE=db.",
         )
 
-    if isinstance(exc, psycopg.OperationalError):
+    if is_psycopg_operational_error(exc):
         return MCPErrorPayload(
             code="upstream_error",
             message="Database is currently unreachable.",

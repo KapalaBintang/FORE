@@ -1,6 +1,6 @@
 from pathlib import Path
 
-import psycopg
+from app.extras import require_extra
 
 DEFAULT_MIGRATIONS_DIR = Path(__file__).resolve().parents[2] / "db" / "migrations"
 
@@ -13,6 +13,7 @@ def run_migrations(
     database_url: str,
     migrations_dir: Path = DEFAULT_MIGRATIONS_DIR,
 ) -> list[str]:
+    psycopg = require_extra("psycopg", "db", feature="Database migrations")
     files = list_migration_files(migrations_dir)
     applied_now: list[str] = []
 

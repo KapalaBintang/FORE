@@ -31,6 +31,7 @@ def _strip_inline_comment(line: str) -> str:
 
 def parse_requirements_txt_text(text: str) -> dict[str, Requirement]:
     """Parse requirements.txt-style lines via packaging without following external includes."""
+    text = text.lstrip("\ufeff")
     parsed: dict[str, Requirement] = {}
     logical_lines: list[str] = []
     buffer = ""
@@ -109,7 +110,7 @@ def _poetry_spec_to_pep440(raw_spec: Any) -> str:
 def parse_pyproject_toml_text(text: str) -> dict[str, Requirement]:
     """Parse PEP 621 dependencies, optional-dependencies, dependency-groups, and Poetry deps."""
     try:
-        data = tomllib.loads(text)
+        data = tomllib.loads(text.lstrip("\ufeff"))
     except tomllib.TOMLDecodeError:
         return {}
 
@@ -211,7 +212,7 @@ def check_target_dependency(
 
 def parse_requirements_file(path: Path) -> dict[str, Requirement]:
     """Read and parse a single requirements.txt or pyproject.toml file."""
-    text = path.read_text(encoding="utf-8", errors="replace")
+    text = path.read_text(encoding="utf-8-sig", errors="replace")
     if path.name.lower() == "pyproject.toml":
         return parse_pyproject_toml_text(text)
     return parse_requirements_txt_text(text)

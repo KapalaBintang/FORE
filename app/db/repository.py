@@ -1,10 +1,7 @@
 from collections.abc import Sequence
-from typing import Protocol
+from typing import Any, Protocol
 
-import psycopg
-from psycopg.rows import dict_row
-from psycopg.types.json import Jsonb
-
+from app.extras import require_psycopg
 from app.ingestion.models import (
     ChangedFile,
     ChangelogSection,
@@ -133,10 +130,11 @@ class InMemoryIngestionStore:
 
 class PostgresIngestionStore:
     def __init__(self, database_url: str) -> None:
+        self._psycopg, _, self._dict_row, self._jsonb = require_psycopg("Postgres ingestion store")
         self._database_url = database_url
 
-    def _connect(self) -> psycopg.Connection[dict[str, object]]:
-        return psycopg.connect(self._database_url, row_factory=dict_row)
+    def _connect(self) -> Any:
+        return self._psycopg.connect(self._database_url, row_factory=self._dict_row)
 
     def upsert_package(self, package: str, repo: RepoRef | None) -> None:
         with self._connect() as conn, conn.cursor() as cur:
@@ -183,11 +181,11 @@ class PostgresIngestionStore:
                     version.version,
                     version_window,
                     version.requires_python,
-                    Jsonb(version.requires_dist),
+                    self._jsonb(version.requires_dist),
                     version.upload_time,
                     version.yanked,
                     version.yanked_reason,
-                    Jsonb(version.project_urls),
+                    self._jsonb(version.project_urls),
                     version.home_page,
                     version.pypi_url,
                 ),
@@ -286,8 +284,8 @@ class PostgresIngestionStore:
                     result.head_tag,
                     result.url,
                     result.total_commits,
-                    Jsonb([c.model_dump(mode="json") for c in result.commits]),
-                    Jsonb([f.model_dump(mode="json") for f in result.files]),
+                    self._jsonb([c.model_dump(mode="json") for c in result.commits]),
+                    self._jsonb([f.model_dump(mode="json") for f in result.files]),
                     result.commits_truncated,
                     result.files_truncated,
                 ),
@@ -322,7 +320,7 @@ class PostgresIngestionStore:
                         pr.body,
                         pr.url,
                         pr.merged_at,
-                        Jsonb(pr.labels),
+                        self._jsonb(pr.labels),
                         pr.author,
                     )
                     for pr in prs
@@ -362,7 +360,7 @@ class PostgresIngestionStore:
                         issue.state,
                         issue.created_at,
                         issue.updated_at,
-                        Jsonb(issue.labels),
+                        self._jsonb(issue.labels),
                         issue.comments,
                     )
                     for issue in issues
@@ -408,9 +406,9 @@ class PostgresIngestionStore:
                     state.from_tag_confidence,
                     state.to_tag_confidence,
                     state.status,
-                    Jsonb(state.truncated),
-                    Jsonb(state.etags),
-                    Jsonb(state.notes),
+                    self._jsonb(state.truncated),
+                    self._jsonb(state.etags),
+                    self._jsonb(state.notes),
                     state.synced_at,
                 ),
             )

@@ -4,10 +4,9 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import Protocol
 
-import psycopg
 from packaging.utils import canonicalize_name
-from psycopg.types.json import Jsonb
 
+from app.extras import require_psycopg
 from app.memory.policy import (
     MemoryContext,
     PackageRepoCacheEntry,
@@ -111,11 +110,12 @@ class PostgresMemoryStore:
     """Synchronous psycopg MemoryStore backed by migration 0007 tables."""
 
     def __init__(self, database_url: str) -> None:
+        self._psycopg, _, _, self._jsonb = require_psycopg("Postgres memory store")
         self._database_url = database_url
 
     def get_repo_cache_raw(self, package: str) -> PackageRepoCacheEntry | None:
         pkg = canonicalize_name(package)
-        with psycopg.connect(self._database_url) as conn, conn.cursor() as cur:
+        with self._psycopg.connect(self._database_url) as conn, conn.cursor() as cur:
             cur.execute(
                 """
                 SELECT package, repo_owner, repo_name, repo_url, source,
@@ -151,7 +151,7 @@ class PostgresMemoryStore:
 
     def put_repo_cache(self, entry: PackageRepoCacheEntry) -> PackageRepoCacheEntry:
         validated = validate_long_term_write(entry)
-        with psycopg.connect(self._database_url) as conn:
+        with self._psycopg.connect(self._database_url) as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -182,7 +182,7 @@ class PostgresMemoryStore:
         return validated
 
     def get_session_profile(self, session_id: str) -> SessionProjectProfile | None:
-        with psycopg.connect(self._database_url) as conn, conn.cursor() as cur:
+        with self._psycopg.connect(self._database_url) as conn, conn.cursor() as cur:
             cur.execute(
                 """
                 SELECT session_id, python_version, pinned_packages
@@ -206,7 +206,7 @@ class PostgresMemoryStore:
     def put_session_profile(self, profile: SessionProjectProfile) -> SessionProjectProfile:
         validated = validate_session_write(profile)
         now = datetime.now(UTC)
-        with psycopg.connect(self._database_url) as conn:
+        with self._psycopg.connect(self._database_url) as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -222,7 +222,7 @@ class PostgresMemoryStore:
                     (
                         validated.session_id,
                         validated.python_version,
-                        Jsonb(validated.pinned_packages),
+                        self._jsonb(validated.pinned_packages),
                         now,
                         now,
                     ),
@@ -231,7 +231,7 @@ class PostgresMemoryStore:
         return validated
 
     def clear_session_profile(self, session_id: str) -> bool:
-        with psycopg.connect(self._database_url) as conn:
+        with self._psycopg.connect(self._database_url) as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     "DELETE FROM session_project_profiles WHERE session_id = %s",

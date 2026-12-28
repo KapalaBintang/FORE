@@ -29,7 +29,7 @@ COPY data/gallery/ ./data/gallery/
 COPY skills/ ./skills/
 COPY --from=web-builder /src/web/dist ./web/dist
 
-RUN uv sync --locked --no-dev --no-editable \
+RUN uv sync --locked --no-dev --no-editable --extra all \
     && useradd --create-home --shell /bin/sh appuser \
     && chown -R appuser:appuser /app
 

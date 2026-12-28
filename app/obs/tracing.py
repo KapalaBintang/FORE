@@ -5,13 +5,15 @@ import logging
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
-from typing import Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from pydantic import BaseModel, Field
 
-from app.config import Settings
 from app.obs.pricing import CostEstimate, ModelPrice, estimate_generation_cost, load_price_table
 from app.obs.redact import collect_settings_secrets, make_langfuse_mask_fn, redact_payload
+
+if TYPE_CHECKING:
+    from app.config import Settings
 
 logger = logging.getLogger(__name__)
 
@@ -239,7 +241,10 @@ class LangfuseTraceBackend:
         *,
         mask_fn: Callable[..., Any] | None = None,
     ) -> None:
-        from langfuse import Langfuse
+        from app.extras import require_extra
+
+        langfuse_mod = require_extra("langfuse", "obs", feature="Langfuse tracing")
+        Langfuse = langfuse_mod.Langfuse
 
         self._config = config
         self._client = Langfuse(

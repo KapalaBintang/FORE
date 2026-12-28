@@ -49,9 +49,15 @@ class Reranker(Protocol):
 
 
 def _default_ce_factory(model_name: str, device: str, max_length: int) -> Any:
-    from sentence_transformers import CrossEncoder
+    from app.extras import require_extra
 
-    return CrossEncoder(model_name, device=device, max_length=max_length)
+    st = require_extra(
+        "sentence_transformers",
+        "retrieval",
+        feature="Cross-encoder reranking",
+        expected_missing_roots=("sentence_transformers", "torch"),
+    )
+    return st.CrossEncoder(model_name, device=device, max_length=max_length)
 
 
 def _read_reranker_max_length(model: Any, configured: int) -> int:

@@ -2,9 +2,21 @@
 
 Before you upgrade a Python library, find out what can break, with sources.
 
-Give it a package and two versions. It finds the project's repository, gathers release notes, changelogs, migration guides, commits, merged PRs, and post-release issues, computes deterministic metadata and AST public API diffs, and produces a **risk report**: a verdict, a list of breaking changes, and a citation for every finding. When the evidence is thin or only deterministic signals ran, it returns `unknown` instead of calling the upgrade safe.
+## Quickstart (3 lines, no Docker, no Postgres, no LLM key)
 
-> **Status:** Stages 0–12 (ingestion, retrieval, 11-tool MCP server, LangGraph agent, deterministic signals, impact scan, observability, guardrails, CI gate, public FastAPI server with BYOK/SSE/gallery, React + Vite + TypeScript web frontend, self-host Docker/packaging, and `upgrade-risk` agent skill + eval mode) are implemented. Post-fix evaluation is in progress; unrecorded benchmark cells are marked `TBD`.
+Verified from the built `0.13.0` wheel in a clean Python 3.12 virtual environment (`23` packages, `18.1 MB`, no `torch`; build the wheel first with `uv build --wheel` and activate the venv):
+
+```bash
+uv pip install dist/repo_analyst-0.13.0-py3-none-any.whl
+repo-analyst quickcheck httpx 0.27.0 0.28.0
+repo-analyst scan ./sample_app --to httpx==0.28.0
+```
+
+> **Not yet published to PyPI:** `pip install repo-analyst` and `uvx repo-analyst quickcheck httpx 0.27.0 0.28.0` are **not yet published**. Install from the locally built wheel until `v0.13.0` is released. Optional: set `GITHUB_TOKEN` to raise GitHub's 60 req/hr anonymous limit.
+
+Give it a package and two versions. In lightweight mode (`quickcheck`, `scan`, and the GitHub Action), it computes deterministic PyPI metadata diffs, static AST public API diffs, and local AST usage scans with zero database and zero LLM keys. In full mode (`check`, MCP server, web UI), it also gathers release notes, changelogs, migration guides, commits, merged PRs, and post-release issues to produce a cited **risk report**. When evidence is thin or only deterministic signals ran, it returns `unknown` instead of calling the upgrade safe.
+
+> **Status:** Stages 0–13 (ingestion, retrieval, 11-tool MCP server, LangGraph agent, deterministic signals, impact scan, observability, guardrails, CI gate, public FastAPI server with BYOK/SSE/gallery, React + Vite + TypeScript web frontend, self-host Docker/packaging, `upgrade-risk` agent skill, and Stage 13 lightweight install + `quickcheck` + `scan` + GitHub Action) are implemented. Post-fix evaluation is in progress; unrecorded benchmark cells are marked `TBD`. The GitHub Action is **unverified** on a live PR.
 
 ---
 
@@ -33,7 +45,9 @@ Low-coverage cases and deterministic `signals-only` reports (where changelog, PR
 
 | Mode | Who provides the LLM | Good for |
 |---|---|---|
-| Self-host CLI & MCP (available now) | You install the repo and put your key in `.env` | Keeping your key and code off someone else's server |
+| Lightweight CLI (`quickcheck` / `scan`, Stage 13) | None (zero LLM, zero DB, zero Docker; optional `GITHUB_TOKEN`) | Fast cited metadata + static AST diffs and local `file:line` impact checks without uploading source code |
+| GitHub Action (`action.yml`, Stage 13 — **unverified** on a live PR) | None (uses `${{ github.token }}` only) | Automatic PR comments + Job Summary on `requirements*.txt` / `pyproject.toml` pin bumps (`examples/workflows/upgrade-risk.yml`) |
+| Self-host CLI & MCP (available now) | You install the repo (`[all]` extras) and put your key in `.env` | Full changelog/PR/issue synthesis while keeping your key and code off someone else's server |
 | Public FastAPI server (available now, Stage 10) | User supplies `X-LLM-Api-Key` per request (BYOK). Without a key: precomputed static gallery and deterministic `signals-only` mode (zero LLM calls) | Programmatic access, permalinks, SSE progress, and badges (`docs/api.md`) |
 | Web frontend (available now, Stage 11) | Browser UI (`web/`) over the Stage 10 BYOK API (memory-only keys by default; signals-only without a key; zero analytics) | Trying it quickly in a browser or self-hosting via `SELF_HOST=true` |
 | Agent skill + MCP (available now, Stage 12) | Your own agent and model via `skills/upgrade-risk/SKILL.md` + `repo-analyst mcp` (11 read-only tools, zero LLM inside) | People who already work in an agent; no LLM key is given to this app (`docs/install.md`) |
@@ -130,11 +144,11 @@ All 9 tools are read-only (full schemas in [`docs/mcp-tools.md`](docs/mcp-tools.
 
 ---
 
-## Quickstart
+## Full setup (agent, Postgres, web UI, MCP)
 
 **Prerequisites:** Python 3.12, [`uv`](https://github.com/astral-sh/uv), Docker, a read-only GitHub token (`GITHUB_TOKEN`), and an OpenRouter API key (`OPENROUTER_API_KEY`).
 
-> **CPU-only embeddings:** `pyproject.toml` pins `torch` to the official CPU wheel index (`https://download.pytorch.org/whl/cpu`), so `uv sync` installs CPU-only PyTorch for `sentence-transformers` without CUDA downloads.
+> **Lightweight base vs. optional extras:** The base wheel installs only `23` packages (`18.1 MB`, no `torch`) for `quickcheck`, `scan`, and deterministic signals. Full agent, Postgres/pgvector, retrieval/embeddings, MCP, FastAPI server, and Langfuse dependencies live in optional extras (`db`, `embeddings`, `agent`, `mcp`, `server`, `obs`, or `all`). `uv sync --locked --all-extras` installs the full development environment (pinning CPU-only PyTorch from `https://download.pytorch.org/whl/cpu`).
 
 ```bash
 # 1. Clone and install
@@ -236,8 +250,12 @@ FORE/
 │   ├── report/           # UpgradeReport schema, coverage rules, signals-only builder, rendering
 │   ├── retrieval/        # Fixed & semantic chunking, vector + FTS hybrid, optional reranker
 │   ├── signals/          # Deterministic PyPI metadata diff and AST public API diff
-│   ├── cli.py            # Typer CLI entrypoint
-│   └── config.py         # pydantic-settings configuration
+│   ├── action.py         # GitHub Action runner (PR diff + local AST scan + PR comment)
+│   ├── cli.py            # Typer CLI entrypoint (quickcheck, scan, check, serve, mcp, eval)
+│   ├── config.py         # pydantic-settings configuration
+│   ├── extras.py         # Lazy optional-extra loader with install hints
+│   ├── quickcheck.py     # Zero-DB, zero-LLM deterministic quickcheck + disk cache
+│   └── scan.py           # Local project dependency + AST usage scanner
 ├── data/
 │   └── gallery/          # 16 static precomputed signals-only gallery JSON reports
 ├── db/migrations/        # SQL migrations (0001..0007)
@@ -258,6 +276,8 @@ FORE/
 │   ├── mcp-tools.md      # Read-only MCP tool reference (11 tools)
 │   ├── memory.md         # Cache and memory privacy rules
 │   └── observability.md  # Langfuse setup, privacy, and cost tracking
+├── examples/
+│   └── workflows/        # Example least-privilege GitHub Action workflow
 ├── skills/
 │   └── upgrade-risk/     # Agent skill (SKILL.md + references/report-schema.md)
 ├── scripts/
@@ -270,6 +290,7 @@ FORE/
 ├── tests/                # Python unit and integration tests
 ├── web/                  # React + Vite + TypeScript + Tailwind frontend (Vitest + Playwright)
 ├── .github/workflows/ci.yml
+├── action.yml            # Composite GitHub Action (unverified on live PR)
 ├── Dockerfile
 ├── docker-compose.yml
 ├── docker-compose.self-host.yml
@@ -351,23 +372,69 @@ Run `uv run repo-analyst experiments --dataset evals/datasets/cases.jsonl --spli
 
 ---
 
-## Failure handling & known limitations
+## Testing the GitHub Action on a throwaway repo
+
+The composite Action (`action.yml`) is currently **unverified** on a live GitHub pull request. To test it before tagging/publishing `v0.13.0`, pin it to a pushed **commit SHA** instead of `@v0.13.0`:
+
+1. Push your branch to `KapalaBintang/FORE` and copy the full 40-character commit SHA (`git rev-parse HEAD`).
+2. Create a throwaway GitHub repository with two files on `main`:
+   - `requirements.txt` containing `httpx==0.27.0`
+   - `client.py` containing `import httpx` and `httpx.Client(proxies={"http://": "http://proxy.local"})`
+3. Add `.github/workflows/upgrade-risk.yml` to `main` (replace `<COMMIT_SHA>` with the SHA from step 1):
+
+```yaml
+name: Upgrade Risk Check
+on:
+  pull_request:
+    paths:
+      - "**/requirements*.txt"
+      - "**/pyproject.toml"
+permissions:
+  contents: read
+  pull-requests: write
+jobs:
+  upgrade-risk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: KapalaBintang/FORE@<COMMIT_SHA>
+        with:
+          max-packages: "5"
+```
+
+4. Open a pull request that changes `requirements.txt` from `httpx==0.27.0` to `httpx==0.28.0`.
+5. Confirm the workflow runs without extra secrets, posts one updatable PR comment flagging `client.py:2` (or wherever `proxies=` appears) with old+new source links, writes the same report to the Job Summary, and updates the existing comment in place if you push a second commit to the PR.
+
+---
+
+## Failure handling & limitations
 
 | Failure | Behavior |
 | --- | --- |
 | Version cannot be mapped to a tag | Report `unknown` with the reason and a compare link |
 | No changelog or few releases | Low coverage, verdict `unknown`, list what was searched |
-| Signals-only / no-key mode | Deterministic signals only, never emits `low`, discloses changelog/PR/issue text were not analyzed |
-| GitHub rate limit | Backoff + ETag/cache; partial results are labeled in coverage |
+| Signals-only / `quickcheck` / `scan` | Deterministic signals only, never emits `low`, discloses changelog/PR/issue text were not analyzed |
+| GitHub rate limit | Backoff + disk cache (`quickcheck`/`scan`) or ETag cache; partial results are labeled in coverage |
 | Tool error or malformed tool output | Retry once, fail gracefully with structured error, continue with remaining evidence |
 | Malformed model output | Validate with Pydantic, retry once; citation judge splits failing batches and marks single-item failures `unjudged` |
 | LLM quota exhausted or model unavailable | Try fallback models; otherwise return a partial report with `stop_reason` (cached responses still replay) |
 | Budget exhausted | Stop at the step, request, token, or wall-time limit and return what is known |
+| Shallow clone in GitHub Action | `git diff` fails with exit code 1 and an explicit error asking for `fetch-depth: 0` (never silently reports "no changes") |
 
-**Known limitations** (see [`docs/decisions.md`](docs/decisions.md) for details):
-- **Request-heavy remote GitHub repo scan:** `scan_github_repo` (`app/impact/scan.py`) makes one GitHub REST API request per requirements file and per `.py` file (up to `ImpactScanLimits.max_files`), which quickly exhausts the 60 req/hr unauthenticated GitHub rate limit; use a local `--scan ./path` target or provide `GITHUB_TOKEN`.
-- **Dynamic `__getattr__` third-party re-exports:** static AST diffing does not execute module `__getattr__` branches or inspect external dependencies (for example, `flask.escape` and `flask.Markup` in Flask 2.3.3); those rely on changelog/release extraction.
-- **Maintenance-branch PR window cutoff:** PR collection starts at `from_version`'s PyPI upload timestamp, so PRs merged onto `main` before a maintenance patch release was uploaded can be missed.
+### Limitations (quickcheck, scan, Action, and full agent)
+
+- **What `quickcheck` and `scan` do not detect:**
+  - Changelog-only, PR-only, and issue-only breaking changes or post-release regressions — `quickcheck`, `scan`, and the Action do **not** read changelog, PR, or issue text and never emit `low`.
+  - **Dynamic `__getattr__` removals and runtime re-exports:** static AST diffing does not execute module `__getattr__` branches, dynamic `setattr` exports, or inspect external dependencies (for example, `flask.escape` and `flask.Markup` in Flask 2.3.3 -> 3.0.0).
+  - Behavioral changes that do not alter public signatures or PyPI metadata (e.g., changed defaults computed at runtime, subtle protocol/error-type changes).
+- **Static AST impact scan limits:** `scan` (and `--scan` / the Action) parses local Python files statically without executing user code or sending it off-machine; it misses dynamic imports (`importlib.import_module`), `getattr`/`eval`/`exec`, complex alias propagation, and inferred runtime types.
+- **Dependency files supported:** `scan` and the GitHub Action read only `requirements*.txt` and `pyproject.toml` with exact `==` pins. Lock files (`uv.lock`, `poetry.lock`, `Pipfile.lock`, `pdm.lock`) are **not** read, and unpinned specifiers (e.g. `>=`, `~=`) are reported explicitly rather than guessed.
+- **Anonymous GitHub rate limits:** without `GITHUB_TOKEN`, GitHub's 60 requests/hour anonymous IP limit yields partial coverage (or PyPI-metadata-only fallback when rate-limited); setting `GITHUB_TOKEN` raises the API limit and unlocks larger default request/file caps.
+- **GitHub Action verification status:** `action.yml` and `examples/workflows/upgrade-risk.yml` are **unverified** on a live GitHub pull request (only offline unit/integration tests, including untrusted-checkout isolation and shallow-clone failure tests, have been run).
+- **Request-heavy remote GitHub repo scan:** `scan_github_repo` (`app/impact/scan.py`) makes one GitHub REST API request per requirements file and per `.py` file (up to `ImpactScanLimits.max_files`), which quickly exhausts the 60 req/hr unauthenticated GitHub rate limit; use local `repo-analyst scan ./path` / `--scan ./path` or provide `GITHUB_TOKEN`.
+- **Maintenance-branch PR window cutoff (full ingestion):** PR collection starts at `from_version`'s PyPI upload timestamp, so PRs merged onto `main` before a maintenance patch release was uploaded can be missed (see [`docs/decisions.md`](docs/decisions.md)).
 
 ---
 
@@ -396,6 +463,7 @@ Full write-up and decision template in [`docs/decisions.md`](docs/decisions.md).
 - [x] Stage 10: Public FastAPI server (BYOK, SSE streaming, gallery, permalinks, SVG badges, rate limits)
 - [x] Stage 11: React + Vite + TypeScript web frontend (`web/`, BYOK key storage rules, SSE progress, sanitized Markdown, Vitest + Playwright smoke test, self-host SPA serving)
 - [x] Stage 12: Self-host packaging (`repo-analyst` / `repo-analyst-mcp`, `Dockerfile` + `docker-compose.self-host.yml`), 2 skill-mode MCP tools (`get_evidence_bundle`, `scan_impact`), refined `skills/upgrade-risk/`, scripted `skill` eval mode, `docs/install.md`, and `docs/launch.md`
+- [x] Stage 13: Lightweight wheel without `torch` (optional extras), zero-DB/zero-LLM `quickcheck` and local `scan` commands, isolated least-privilege GitHub Action (`action.yml` + `examples/workflows/upgrade-risk.yml`, unverified on live PR), 3-line quickstart and limitations docs
 
 ---
 

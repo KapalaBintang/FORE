@@ -12,7 +12,7 @@ import httpx
 
 from app import __version__
 from app.guardrails.policy import DEFAULT_POLICY, PolicyViolationError
-from app.ingestion.exceptions import GitHubAPIError
+from app.ingestion.exceptions import GitHubAPIError, GitHubRequestBudgetExceeded
 
 GITHUB_API_BASE = "https://api.github.com"
 _GITHUB_API_HOSTS = frozenset({"api.github.com"})
@@ -80,10 +80,13 @@ class GitHubClient:
         backoff_base: float = 1.0,
         max_rate_limit_wait: float = 120.0,
         timeout: float = 30.0,
+        max_requests: int | None = None,
     ) -> None:
         self._owns_client = http_client is None
         self.etags: dict[str, str] = dict(etags) if etags is not None else {}
         self.not_modified_hits: int = 0
+        self.requests_made: int = 0
+        self._max_requests = max_requests
         self._sleep = sleep_fn
         self._time = time_fn
         self._max_retries = max_retries
@@ -157,7 +160,12 @@ class GitHubClient:
             headers["If-None-Match"] = self.etags[cache_key]
 
         for attempt in range(self._max_retries + 1):
+            if self._max_requests is not None and self.requests_made >= self._max_requests:
+                raise GitHubRequestBudgetExceeded(
+                    f"GitHub request budget ({self._max_requests}) reached before requesting {url}."
+                )
             try:
+                self.requests_made += 1
                 response = await self._client.get(url, params=params, headers=headers)
             except httpx.TransportError as exc:
                 if attempt < self._max_retries:
