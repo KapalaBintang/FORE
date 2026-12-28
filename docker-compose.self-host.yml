@@ -1,0 +1,46 @@
+# LOCAL DEVELOPMENT ONLY: one-command self-host stack (FastAPI + built web UI + Postgres/pgvector).
+# All published host ports bind strictly to 127.0.0.1. Never expose directly to the public internet
+# without TLS and authentication. Supply optional API keys via host environment or .env (never
+# commit .env).
+
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    environment:
+      # LOCAL DEVELOPMENT ONLY database credentials (bound to 127.0.0.1 only).
+      POSTGRES_USER: repo_analyst
+      POSTGRES_PASSWORD: repo_analyst
+      POSTGRES_DB: repo_analyst
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - selfhost_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U repo_analyst -d repo_analyst"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      SELF_HOST: "true"
+      # LOCAL DEVELOPMENT ONLY internal container Postgres URL.
+      DATABASE_URL: postgresql://repo_analyst:repo_analyst@db:5432/repo_analyst
+      API_WEB_DIST_DIR: /app/web/dist
+      API_GALLERY_DIR: /app/data/gallery
+      LANGFUSE_ENABLED: "false"
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      OPENROUTER_MODEL: ${OPENROUTER_MODEL:-}
+      OPENROUTER_FALLBACK_MODELS: ${OPENROUTER_FALLBACK_MODELS:-}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+
+volumes:
+  selfhost_pgdata:

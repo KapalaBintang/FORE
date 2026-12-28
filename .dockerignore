@@ -1,0 +1,27 @@
+# Never copy secrets, local caches, eval dumps, git history, or dev artifacts into Docker images.
+.git/
+.gitignore
+.venv/
+.env
+.env.*
+!.env.example
+.cache/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+__pycache__/
+*.py[cod]
+*.sqlite
+evals/results/
+evals/results
+evals/ci_smoke/
+evals/reports/
+web/node_modules/
+web/dist/
+web/playwright-report/
+web/test-results/
+tests/
+docs/
+prompts/
+dist/
+build/

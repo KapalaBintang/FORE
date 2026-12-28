@@ -17,6 +17,7 @@ from app.agent.prompts import (
     SYNTHESIZE_PROMPT_VERSION,
     VERIFY_PROMPT_VERSION,
 )
+from app.agent.skill_mode import SKILL_PROMPT_VERSION, run_skill_mode_agent
 from app.agent.state import AgentBudgets
 from app.db.chunk_store import ChunkStore
 from app.db.repository import IngestionStore
@@ -48,7 +49,7 @@ from evals.test_guard import guard_and_record_test_split_run
 DEFAULT_RESULTS_DIR = Path("evals/results")
 DEFAULT_REPORTS_DIR = Path("evals/reports")
 CaseLoader = Callable[[EvalCase], IngestedCase]
-ReportMode = Literal["baseline-a", "baseline-b", "agent", "agent+signals"]
+ReportMode = Literal["baseline-a", "baseline-b", "agent", "agent+signals", "skill"]
 
 
 class RetrievalEvalOutput(BaseModel):
@@ -207,6 +208,8 @@ def run_report_eval(
                 "verify": VERIFY_PROMPT_VERSION,
             }
         )
+    elif mode == "skill":
+        prompt_versions["skill"] = SKILL_PROMPT_VERSION
     guard_and_record_test_split_run(
         split=split,
         suite="report",
@@ -262,6 +265,33 @@ def run_report_eval(
                     context_token_budget=context_token_budget,
                     temperature=0.0,
                 )
+            elif mode == "skill":
+                case_snap_dir = _resolve_case_snapshot_dir(case, snapshot_dir)
+                ds = EvidenceDataSource(
+                    mode="snapshot",
+                    allow_live_fallback=False,
+                    snapshot_dir=case_snap_dir,
+                    chunk_store=chunk_store,
+                    retriever_override=retriever,
+                )
+                gateway = InProcessToolGateway(MCPServerContext(data_source=ds))
+                skill_res = run_async(
+                    run_skill_mode_agent(
+                        gateway,
+                        package=case.package,
+                        from_version=case.from_version,
+                        to_version=case.to_version,
+                        llm=llm,
+                        context_token_budget=context_token_budget,
+                        temperature=0.0,
+                    )
+                )
+                report = skill_res.report
+                llm_requests = skill_res.llm_requests
+                total_tokens = skill_res.total_tokens
+                steps_used = skill_res.tool_calls + 1
+                tool_calls = skill_res.tool_calls
+                tool_errors = skill_res.tool_errors
             else:
                 case_snap_dir = _resolve_case_snapshot_dir(case, snapshot_dir)
                 ds = EvidenceDataSource(

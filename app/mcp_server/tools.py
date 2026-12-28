@@ -4,6 +4,20 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.agent.context import estimate_tokens_conservative
+from app.impact.models import (
+    DependencyMatch,
+    ImpactResult,
+    ImpactScanCoverage,
+    ImpactScanError,
+)
+from app.impact.requirements import check_target_dependency, parse_requirements_txt_text
+from app.impact.scan import (
+    _extract_finding_targets,
+    _finalize_impact_result,
+    is_remote_scan_target,
+    scan_local_project,
+    scan_python_source,
+)
 from app.mcp_server.data_source import DataSourceMode, RetrievalMode
 from app.mcp_server.errors import MCPToolError
 from app.mcp_server.models import (
@@ -17,13 +31,23 @@ from app.mcp_server.models import (
 )
 from app.mcp_server.security import sanitize_upstream_text, validate_repo_file_path
 from app.mcp_server.server import MCPServerContext, ToolSpec
-from app.report.schema import Confidence, FindingCategory, Severity
+from app.report.schema import (
+    Confidence,
+    Coverage,
+    FindingCategory,
+    Severity,
+    compute_coverage,
+)
 from app.retrieval.models import SourceType
 from app.retrieval.urls import normalize_url
 
 _MAX_RELEASE_BODY_TOKENS = 450
 _MAX_CHANGELOG_BODY_TOKENS = 600
 _MAX_PR_ISSUE_BODY_TOKENS = 320
+_MAX_BUNDLE_SNIPPET_TOKENS = 180
+_MAX_SCAN_REQUIREMENTS_BYTES = 65_536
+_MAX_SCAN_SOURCE_FILES = 20
+_MAX_SCAN_SOURCE_BYTES = 131_072
 _MAX_CHUNK_CONTENT_TOKENS = 350
 _MAX_RETRIEVAL_FETCH = 100
 _DIFF_CHUNK_LINES = 40
@@ -1616,6 +1640,555 @@ def _make_get_upgrade_signals_spec(context: MCPServerContext) -> ToolSpec:
     )
 
 
+BundleSourceName = Literal["releases", "changelog", "compare", "prs", "issues"]
+
+
+class GetEvidenceBundleInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    package: str = Field(description="Bare PyPI package name.")
+    from_version: str = Field(description="Start version of the upgrade window.")
+    to_version: str = Field(description="Target version of the upgrade window.")
+    include_sources: list[BundleSourceName] | None = Field(
+        default=None,
+        description=(
+            "Optional subset of sources to include "
+            "('releases', 'changelog', 'compare', 'prs', 'issues'). Defaults to all."
+        ),
+    )
+    repo_override: str | None = Field(
+        default=None,
+        description="Optional bare GitHub 'owner/repo' slug for live mode.",
+    )
+    limit: int = Field(
+        default=15,
+        ge=1,
+        le=50,
+        description="Maximum number of evidence bundle items to return per page.",
+    )
+    cursor: str | None = Field(
+        default=None,
+        description="Opaque pagination cursor returned in next_cursor from a previous call.",
+    )
+
+
+class BundleEvidenceItem(EvidenceItem):
+    section: BundleSourceName
+    title: str
+    meta: dict[str, str] = Field(default_factory=dict)
+
+
+class GetEvidenceBundleOutput(BaseModel):
+    ok: Literal[True] = True
+    package: str
+    version_window: str
+    source_mode: DataSourceMode
+    coverage: Coverage
+    counts_by_source: dict[str, int] = Field(default_factory=dict)
+    items: list[BundleEvidenceItem] = Field(default_factory=list)
+    total_items: int = Field(default=0, ge=0)
+    truncated: bool = False
+    next_cursor: str | None = None
+    next_page_hint: str | None = None
+    estimated_tokens: int = Field(default=0, ge=0)
+
+
+GET_EVIDENCE_BUNDLE_DESCRIPTION = (
+    "Return a single size-bounded, cited evidence bundle across compare summary, changelog "
+    "sections, GitHub releases, merged PRs, and post-release issues, together with deterministic "
+    "coverage metadata.\n"
+    "When to use: Use in skill mode right after resolve_package and get_upgrade_signals to gather "
+    "a compact overview of available sources with stable evidence_ids and coverage in one call.\n"
+    "When NOT to use: Do not use when you need a full file diff (use compare_versions with "
+    "view='file_diff'), a full source file (use get_file_at_tag), or targeted keyword search "
+    "across PRs/issues (use search_prs / search_issues).\n"
+    "Output fields: coverage (sources_found, sources_missing, is_low_coverage, "
+    "low_coverage_reason, truncation_notes), counts_by_source, paginated items (each with "
+    "section, title, evidence_id, source_type, url, snippet, meta, untrusted=true), total_items, "
+    "truncated, next_cursor, and next_page_hint."
+)
+
+
+def _make_get_evidence_bundle_spec(context: MCPServerContext) -> ToolSpec:
+    async def _handler(raw: BaseModel) -> GetEvidenceBundleOutput:
+        assert isinstance(raw, GetEvidenceBundleInput)
+        offset = decode_cursor(raw.cursor)
+        case, mode_used = await context.data_source.get_case(
+            raw.package,
+            raw.from_version,
+            raw.to_version,
+            repo_override=raw.repo_override,
+        )
+        window = case.sync_state.version_window
+        coverage = compute_coverage(case)
+        requested = (
+            set(raw.include_sources)
+            if raw.include_sources is not None
+            else {"compare", "changelog", "releases", "prs", "issues"}
+        )
+
+        by_section: dict[BundleSourceName, list[BundleEvidenceItem]] = {
+            "compare": [],
+            "changelog": [],
+            "releases": [],
+            "prs": [],
+            "issues": [],
+        }
+
+        if "compare" in requested and case.compare_result is not None:
+            cmp = case.compare_result
+            cmp_url = normalize_url(cmp.url)
+            top_files = ", ".join(
+                f"{f.filename} (+{f.additions}/-{f.deletions})" for f in cmp.files[:8]
+            )
+            summary_text = (
+                f"Compare {cmp.base_tag}...{cmp.head_tag}: "
+                f"{cmp.total_commits} commit(s), {len(cmp.files)} changed file(s). "
+                f"Top files: {top_files or 'none'}."
+            )
+            clipped, _ = clip_text_to_tokens(summary_text, _MAX_BUNDLE_SNIPPET_TOKENS)
+            by_section["compare"].append(
+                BundleEvidenceItem(
+                    evidence_id=make_evidence_id("compare", cmp_url, window),
+                    source_type="compare",
+                    section="compare",
+                    title=f"Compare {cmp.base_tag}...{cmp.head_tag}",
+                    url=cmp_url,
+                    snippet=clipped,
+                    meta={
+                        "total_commits": str(cmp.total_commits),
+                        "changed_files": str(len(cmp.files)),
+                    },
+                    untrusted=True,
+                )
+            )
+
+        if "changelog" in requested:
+            for sec in case.changelog_sections:
+                sec_url = normalize_url(sec.url)
+                clean_body = sanitize_upstream_text(sec.body)
+                clipped, _ = clip_text_to_tokens(clean_body, _MAX_BUNDLE_SNIPPET_TOKENS)
+                by_section["changelog"].append(
+                    BundleEvidenceItem(
+                        evidence_id=make_evidence_id("changelog", sec_url, window),
+                        source_type="changelog",
+                        section="changelog",
+                        title=f"{sec.source_path}: {sec.heading}",
+                        url=sec_url,
+                        snippet=clipped or make_snippet(sec.heading),
+                        meta={"version_label": sec.version or ""},
+                        untrusted=True,
+                    )
+                )
+
+        if "releases" in requested:
+            for rel in case.releases:
+                rel_url = normalize_url(rel.url)
+                clean_body = sanitize_upstream_text(rel.body)
+                clipped, _ = clip_text_to_tokens(clean_body, _MAX_BUNDLE_SNIPPET_TOKENS)
+                by_section["releases"].append(
+                    BundleEvidenceItem(
+                        evidence_id=make_evidence_id("release", rel_url, window),
+                        source_type="release",
+                        section="releases",
+                        title=rel.name or rel.tag_name,
+                        url=rel_url,
+                        snippet=clipped or make_snippet(rel.name or rel.tag_name),
+                        meta={
+                            "tag": rel.tag_name,
+                            "published_at": rel.published_at.isoformat()
+                            if rel.published_at
+                            else "",
+                        },
+                        untrusted=True,
+                    )
+                )
+
+        if "prs" in requested:
+            for pr in case.pull_requests:
+                pr_url = normalize_url(pr.url)
+                clean_body = sanitize_upstream_text(pr.body)
+                clipped, _ = clip_text_to_tokens(
+                    f"{pr.title}\n{clean_body}".strip(), _MAX_BUNDLE_SNIPPET_TOKENS
+                )
+                by_section["prs"].append(
+                    BundleEvidenceItem(
+                        evidence_id=make_evidence_id("pr", pr_url, window),
+                        source_type="pr",
+                        section="prs",
+                        title=f"PR #{pr.number}: {pr.title}",
+                        url=pr_url,
+                        snippet=clipped,
+                        meta={
+                            "number": str(pr.number),
+                            "labels": ",".join(pr.labels[:5]),
+                        },
+                        untrusted=True,
+                    )
+                )
+
+        if "issues" in requested:
+            for issue in case.issues:
+                iss_url = normalize_url(issue.url)
+                clean_body = sanitize_upstream_text(issue.body)
+                clipped, _ = clip_text_to_tokens(
+                    f"{issue.title}\n{clean_body}".strip(), _MAX_BUNDLE_SNIPPET_TOKENS
+                )
+                by_section["issues"].append(
+                    BundleEvidenceItem(
+                        evidence_id=make_evidence_id("issue", iss_url, window),
+                        source_type="issue",
+                        section="issues",
+                        title=f"Issue #{issue.number}: {issue.title}",
+                        url=iss_url,
+                        snippet=clipped,
+                        meta={
+                            "number": str(issue.number),
+                            "state": issue.state,
+                        },
+                        untrusted=True,
+                    )
+                )
+
+        # Round-robin across sources so page 1 gives balanced visibility across every source type.
+        ordered_sections: tuple[BundleSourceName, ...] = (
+            "compare",
+            "changelog",
+            "releases",
+            "prs",
+            "issues",
+        )
+        interleaved: list[BundleEvidenceItem] = []
+        max_len = max((len(by_section[s]) for s in ordered_sections), default=0)
+        for idx in range(max_len):
+            for sec_name in ordered_sections:
+                bucket = by_section[sec_name]
+                if idx < len(bucket):
+                    interleaved.append(bucket[idx])
+
+        def _clip_bundle_item(item: BundleEvidenceItem, budget: int) -> BundleEvidenceItem:
+            clipped, _ = clip_text_to_tokens(item.snippet, max(24, budget // 2))
+            return item.model_copy(update={"snippet": clipped})
+
+        cov_overhead = estimate_tokens_conservative(coverage.model_dump_json())
+        effective_budget = max(240, context.max_response_tokens - cov_overhead - 120)
+        selected, truncated, next_cursor, next_hint, _ = pack_bounded_items(
+            interleaved,
+            limit=raw.limit,
+            offset=offset,
+            max_tokens=effective_budget,
+            clip_oversized_first=_clip_bundle_item,
+        )
+
+        counts_by_source = {name: len(by_section[name]) for name in ordered_sections}
+        out = GetEvidenceBundleOutput(
+            package=case.sync_state.package,
+            version_window=window,
+            source_mode=mode_used,
+            coverage=coverage,
+            counts_by_source=counts_by_source,
+            items=selected,
+            total_items=len(interleaved),
+            truncated=truncated or coverage.truncated,
+            next_cursor=next_cursor,
+            next_page_hint=next_hint,
+        )
+        out.estimated_tokens = estimate_tokens_conservative(out.model_dump_json())
+        return out
+
+    return ToolSpec(
+        name="get_evidence_bundle",
+        description=GET_EVIDENCE_BUNDLE_DESCRIPTION,
+        input_model=GetEvidenceBundleInput,
+        handler=_handler,
+    )
+
+
+class ScanImpactInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    package: str = Field(description="Bare PyPI package name.")
+    from_version: str = Field(description="Start version of the upgrade window.")
+    to_version: str = Field(description="Target version of the upgrade window.")
+    requirements_text: str | None = Field(
+        default=None,
+        description="Optional requirements.txt text (bounded to 64 KiB) to check version bounds.",
+    )
+    source_files: dict[str, str] | None = Field(
+        default=None,
+        description=(
+            "Optional mapping of relative Python file paths to source code "
+            "(max 20 files, 128 KiB total) for local deterministic AST impact scanning."
+        ),
+    )
+    target_path: str | None = Field(
+        default=None,
+        description=(
+            "Optional local file or directory path to scan deterministically via Python AST. "
+            "Remote URLs and symlinks are rejected."
+        ),
+    )
+    repo_override: str | None = Field(
+        default=None,
+        description="Optional bare GitHub 'owner/repo' slug for live mode.",
+    )
+    limit: int = Field(
+        default=25,
+        ge=1,
+        le=100,
+        description="Maximum number of affected-usage matches to return per page.",
+    )
+    cursor: str | None = Field(
+        default=None,
+        description="Opaque pagination cursor returned in next_cursor from a previous call.",
+    )
+
+
+class ImpactMatchItem(BaseModel):
+    tier: Literal["affects_project", "uses_affected_symbol", "check_manually"]
+    finding_id: str
+    file_path: str
+    line: int = Field(ge=1)
+    symbol: str
+    reason: str
+
+
+class ScanImpactOutput(BaseModel):
+    ok: Literal[True] = True
+    package: str
+    version_window: str
+    source_mode: DataSourceMode
+    signals_checked: int = Field(default=0, ge=0)
+    dependency: DependencyMatch | None = None
+    affects_you: list[ImpactMatchItem] = Field(default_factory=list)
+    no_usage_found: list[str] = Field(default_factory=list)
+    no_usage_incomplete_note: str | None = None
+    coverage: ImpactScanCoverage
+    limits_note: str
+    total_items: int = Field(default=0, ge=0)
+    truncated: bool = False
+    next_cursor: str | None = None
+    next_page_hint: str | None = None
+    estimated_tokens: int = Field(default=0, ge=0)
+
+
+SCAN_IMPACT_DESCRIPTION = (
+    "Run a deterministic local AST and requirements impact scan against deterministic upgrade "
+    "signals for a package version window, splitting results into affected usage and unaffected "
+    "finding IDs without echoing user source code.\n"
+    "When to use: Use after get_upgrade_signals when the user supplies requirements.txt text, "
+    "Python source snippets, or a local project path to check which breaking API changes touch "
+    "their codebase.\n"
+    "When NOT to use: Do not use to fetch upstream GitHub docs or changelogs (use "
+    "get_evidence_bundle); do not pass remote git/HTTP URLs as target_path.\n"
+    "Output fields: signals_checked, dependency, paginated affects_you (tier, finding_id, "
+    "file_path, line, symbol, reason), no_usage_found, no_usage_incomplete_note, coverage, "
+    "limits_note, total_items, truncated, next_cursor, and next_page_hint."
+)
+
+
+def _scan_inline_impact(
+    findings: list,
+    *,
+    package: str,
+    to_version: str,
+    requirements_text: str | None,
+    source_files: dict[str, str] | None,
+) -> ImpactResult:
+    targets = _extract_finding_targets(findings)
+    coverage = ImpactScanCoverage()
+    hits = []
+    symbol_hits = []
+    manual_hits = []
+    matched_ids: set[str] = set()
+
+    dependency: DependencyMatch | None = None
+    if requirements_text:
+        reqs = parse_requirements_txt_text(requirements_text)
+        dependency = check_target_dependency(
+            reqs,
+            package=package,
+            to_version=to_version,
+            source_file="requirements.txt",
+        )
+
+    for rel_path, content in sorted((source_files or {}).items()):
+        if not rel_path.lower().endswith(".py"):
+            continue
+        try:
+            f_hits, f_sym, f_manual, f_ids = scan_python_source(
+                content, rel_path=rel_path, targets=targets
+            )
+        except SyntaxError:
+            # Never log or echo SyntaxError.text (contains user source line).
+            coverage.files_skipped += 1
+            coverage.skipped_reasons["syntax_error"] = (
+                coverage.skipped_reasons.get("syntax_error", 0) + 1
+            )
+            continue
+        coverage.files_scanned += 1
+        coverage.bytes_scanned += len(content.encode("utf-8"))
+        hits.extend(f_hits)
+        symbol_hits.extend(f_sym)
+        manual_hits.extend(f_manual)
+        matched_ids.update(f_ids)
+
+    return _finalize_impact_result(
+        target_label="submitted-files",
+        dependency=dependency,
+        hits=hits,
+        symbol_hits=symbol_hits,
+        manual_hits=manual_hits,
+        matched_finding_ids=matched_ids,
+        findings=findings,
+        coverage=coverage,
+    )
+
+
+def _make_scan_impact_spec(context: MCPServerContext) -> ToolSpec:
+    async def _handler(raw: BaseModel) -> ScanImpactOutput:
+        assert isinstance(raw, ScanImpactInput)
+        offset = decode_cursor(raw.cursor)
+        has_inline = bool(raw.requirements_text or raw.source_files)
+        if not has_inline and not raw.target_path:
+            raise MCPToolError(
+                "invalid_input",
+                "Provide at least one of requirements_text, source_files, or target_path.",
+                hint="Pass requirements_text, source_files, or a local target_path.",
+            )
+        if raw.requirements_text is not None:
+            req_bytes = len(raw.requirements_text.encode("utf-8"))
+            if req_bytes > _MAX_SCAN_REQUIREMENTS_BYTES:
+                raise MCPToolError(
+                    "invalid_input",
+                    f"requirements_text exceeds max size ({_MAX_SCAN_REQUIREMENTS_BYTES} bytes).",
+                )
+        if raw.source_files is not None:
+            if len(raw.source_files) > _MAX_SCAN_SOURCE_FILES:
+                raise MCPToolError(
+                    "invalid_input",
+                    f"source_files exceeds max file count ({_MAX_SCAN_SOURCE_FILES}).",
+                )
+            total_bytes = sum(len(v.encode("utf-8")) for v in raw.source_files.values())
+            if total_bytes > _MAX_SCAN_SOURCE_BYTES:
+                raise MCPToolError(
+                    "invalid_input",
+                    f"source_files exceeds max total size ({_MAX_SCAN_SOURCE_BYTES} bytes).",
+                )
+
+        signals = await context.data_source.get_upgrade_signals(
+            raw.package,
+            raw.from_version,
+            raw.to_version,
+            repo_override=raw.repo_override,
+        )
+        all_findings = [*signals.metadata_batch.findings, *signals.api_batch.findings]
+
+        if raw.target_path:
+            if is_remote_scan_target(raw.target_path):
+                raise MCPToolError(
+                    "not_allowed",
+                    "Remote URLs are not allowed in scan_impact target_path.",
+                    hint="Provide a local directory/file path or inline source_files instead.",
+                )
+            try:
+                result = scan_local_project(
+                    raw.target_path,
+                    package=raw.package,
+                    to_version=raw.to_version,
+                    findings=all_findings,
+                )
+            except ImpactScanError as exc:
+                raise MCPToolError("invalid_input", str(exc)) from exc
+        else:
+            result = _scan_inline_impact(
+                all_findings,
+                package=raw.package,
+                to_version=raw.to_version,
+                requirements_text=raw.requirements_text,
+                source_files=raw.source_files,
+            )
+
+        all_matches: list[ImpactMatchItem] = [
+            *(
+                ImpactMatchItem(
+                    tier="affects_project",
+                    finding_id=h.finding_id,
+                    file_path=h.file_path,
+                    line=h.line,
+                    symbol=h.symbol,
+                    reason=h.reason,
+                )
+                for h in result.affects_project
+            ),
+            *(
+                ImpactMatchItem(
+                    tier="uses_affected_symbol",
+                    finding_id=h.finding_id,
+                    file_path=h.file_path,
+                    line=h.line,
+                    symbol=h.symbol,
+                    reason=h.reason,
+                )
+                for h in result.uses_affected_symbol
+            ),
+            *(
+                ImpactMatchItem(
+                    tier="check_manually",
+                    finding_id=h.finding_id,
+                    file_path=h.file_path,
+                    line=h.line,
+                    symbol=h.symbol,
+                    reason=h.reason,
+                )
+                for h in result.check_manually
+            ),
+        ]
+
+        bounded_no_usage = list(result.no_usage_found[:50])
+        no_usage_truncated = len(result.no_usage_found) > len(bounded_no_usage)
+        envelope_overhead = (
+            estimate_tokens_conservative(result.coverage.model_dump_json())
+            + estimate_tokens_conservative(result.limits_note)
+            + estimate_tokens_conservative(",".join(bounded_no_usage))
+            + 140
+        )
+        effective_budget = max(240, context.max_response_tokens - envelope_overhead)
+
+        selected, truncated, next_cursor, next_hint, _ = pack_bounded_items(
+            all_matches,
+            limit=raw.limit,
+            offset=offset,
+            max_tokens=effective_budget,
+        )
+
+        out = ScanImpactOutput(
+            package=signals.package,
+            version_window=signals.version_window,
+            source_mode=signals.source_mode_used,
+            signals_checked=len(all_findings),
+            dependency=result.dependency,
+            affects_you=selected,
+            no_usage_found=bounded_no_usage,
+            no_usage_incomplete_note=result.no_usage_incomplete_note,
+            coverage=result.coverage,
+            limits_note=result.limits_note,
+            total_items=len(all_matches),
+            truncated=truncated or no_usage_truncated or result.coverage.capped,
+            next_cursor=next_cursor,
+            next_page_hint=next_hint,
+        )
+        out.estimated_tokens = estimate_tokens_conservative(out.model_dump_json())
+        return out
+
+    return ToolSpec(
+        name="scan_impact",
+        description=SCAN_IMPACT_DESCRIPTION,
+        input_model=ScanImpactInput,
+        handler=_handler,
+    )
+
+
 def build_all_tools(context: MCPServerContext) -> list[ToolSpec]:
     return [
         _make_resolve_package_spec(context),
@@ -1627,4 +2200,6 @@ def build_all_tools(context: MCPServerContext) -> list[ToolSpec]:
         _make_search_code_context_spec(context),
         _make_get_file_at_tag_spec(context),
         _make_get_upgrade_signals_spec(context),
+        _make_get_evidence_bundle_spec(context),
+        _make_scan_impact_spec(context),
     ]
