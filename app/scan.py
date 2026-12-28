@@ -23,6 +23,7 @@ from app.quickcheck import (
     default_quickcheck_limits,
     is_partial_coverage,
     partial_coverage_reason,
+    resolve_hit_sources,
     run_quickcheck,
 )
 from app.report.signals_only import SIGNALS_ONLY_NOT_ANALYZED_NOTE
@@ -422,7 +423,7 @@ def render_scan_text(result: ProjectScanResult) -> str:
                 f = findings_by_id.get(hit.finding_id)
                 if f is not None:
                     lines.append(f"      Finding [{f.severity.upper()}]: {f.description}")
-                    for ev_url in f.evidence[:4]:
+                    for ev_url in resolve_hit_sources(qc, f, hit.symbol)[:4]:
                         lines.append(f"      Source: {ev_url}")
         elif partial:
             reason_detail = f" ({partial_reason})" if partial_reason else ""
@@ -521,7 +522,14 @@ def render_scan_markdown(result: ProjectScanResult) -> str:
             lines.append(f"### Affected code lines ({count_label})")
             for hit in affected_hits:
                 f = findings_by_id.get(hit.finding_id)
-                ev_str = f" ([source]({f.evidence[0]}))" if f and f.evidence else ""
+                hit_urls = resolve_hit_sources(qc, f, hit.symbol)
+                if len(hit_urls) == 1:
+                    ev_str = f" ([source]({hit_urls[0]}))"
+                elif len(hit_urls) >= 2:
+                    links = ", ".join(f"[source {i + 1}]({u})" for i, u in enumerate(hit_urls[:2]))
+                    ev_str = f" ({links})"
+                else:
+                    ev_str = ""
                 lines.append(
                     f"- `{hit.file_path}:{hit.line}` (`{hit.symbol}`): {hit.reason}{ev_str}"
                 )

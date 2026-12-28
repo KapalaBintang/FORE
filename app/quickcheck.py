@@ -86,6 +86,7 @@ class QuickcheckResult(BaseModel):
     from_tag: str | None = None
     to_tag: str | None = None
     files_analyzed: int = Field(default=0, ge=0)
+    symbol_sources: dict[str, list[str]] = Field(default_factory=dict)
 
 
 def default_quickcheck_cache_dir() -> Path:
@@ -450,12 +451,16 @@ def _build_symbol_line_index(
 def _enrich_removed_param_citations(
     findings: Sequence[Finding],
     fetched_files: Sequence[SnapshotFileContent],
+    *,
+    line_indices: tuple[dict[str, str], dict[str, str]] | None = None,
 ) -> list[Finding]:
     """Ensure removed-parameter findings cite both old and new versions with line anchors."""
     if not fetched_files or not any(f.change_kind == "param_removed" for f in findings):
         return list(findings)
 
-    old_index, new_index = _build_symbol_line_index(fetched_files)
+    old_index, new_index = (
+        line_indices if line_indices is not None else _build_symbol_line_index(fetched_files)
+    )
     enriched: list[Finding] = []
     for finding in findings:
         if finding.change_kind != "param_removed":
@@ -479,6 +484,51 @@ def _enrich_removed_param_citations(
 
         enriched.append(finding.model_copy(update={"evidence": paired_urls}))
     return enriched
+
+
+def _build_symbol_sources(
+    findings: Sequence[Finding],
+    old_index: dict[str, str],
+    new_index: dict[str, str],
+) -> dict[str, list[str]]:
+    """Map each affected symbol to its old and new line-anchored GitHub source URLs."""
+    mapping: dict[str, list[str]] = {}
+    for finding in findings:
+        compare_url = next((u for u in finding.evidence if "/compare/" in u), None)
+        for sym in finding.affected_symbols:
+            if sym in mapping:
+                continue
+            urls: list[str] = []
+            for candidate in (old_index.get(sym), new_index.get(sym)):
+                if candidate and candidate not in urls:
+                    urls.append(candidate)
+            if len(urls) == 1 and compare_url and compare_url not in urls:
+                urls.append(compare_url)
+            if urls:
+                mapping[sym] = urls
+    return mapping
+
+
+def resolve_hit_sources(
+    result: QuickcheckResult,
+    finding: Finding | None,
+    symbol: str,
+) -> list[str]:
+    """Return old/new source URLs for the specific matched symbol, falling back to finding URLs."""
+    cleaned = symbol.strip()
+    if cleaned and result.symbol_sources:
+        candidates = [cleaned]
+        if cleaned.endswith(".__init__"):
+            candidates.append(cleaned[: -len(".__init__")])
+        else:
+            candidates.append(f"{cleaned}.__init__")
+        for key in candidates:
+            urls = result.symbol_sources.get(key)
+            if urls:
+                return list(urls)
+    if finding is not None:
+        return list(finding.evidence)
+    return []
 
 
 async def run_quickcheck(
@@ -534,6 +584,7 @@ async def run_quickcheck(
     to_tag: str | None = None
     compare_result: CompareResult | None = None
     fetched_files: list[SnapshotFileContent] = []
+    symbol_sources: dict[str, list[str]] = {}
     tags_mapped = False
 
     pypi = PyPIClient(http_client=pypi_http_client)
@@ -686,8 +737,20 @@ async def run_quickcheck(
                                     version_window=window,
                                     compare_result=compare_result,
                                 )
+                                line_indices = (
+                                    _build_symbol_line_index(fetched_files)
+                                    if fetched_files
+                                    else ({}, {})
+                                )
                                 enriched_api = _enrich_removed_param_citations(
-                                    api_batch.findings, fetched_files
+                                    api_batch.findings,
+                                    fetched_files,
+                                    line_indices=line_indices,
+                                )
+                                symbol_sources = _build_symbol_sources(
+                                    enriched_api,
+                                    line_indices[0],
+                                    line_indices[1],
                                 )
                                 findings.extend(enriched_api)
                                 if (
@@ -797,6 +860,7 @@ async def run_quickcheck(
         from_tag=from_tag,
         to_tag=to_tag,
         files_analyzed=len(fetched_files),
+        symbol_sources=symbol_sources,
     )
 
 
