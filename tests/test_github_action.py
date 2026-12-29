@@ -647,3 +647,201 @@ def test_action_pr_comment_partial_coverage_warns_at_top_and_never_reads_clean(
     assert "0 found so far - analysis incomplete" in comment.lower()
     assert "none detected by static ast scan" not in comment.lower()
     assert "affected code lines (0)" not in comment.lower()
+
+
+@pytest.mark.asyncio
+async def test_action_and_scan_cite_matched_symbol_old_and_new_lines(
+    tmp_path: Path,
+) -> None:
+    from app.action import render_pr_comment, run_action_on_repo
+    from app.scan import render_scan_markdown, render_scan_text, run_project_scan
+
+    repo = tmp_path / "matched_sym_repo"
+    repo.mkdir()
+    _git(repo, "init")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test User")
+
+    (repo / "requirements.txt").write_text("httpx==0.27.0\n", encoding="utf-8")
+    (repo / "client.py").write_text(
+        "import httpx\n\n"
+        "def make_sync():\n"
+        "    return httpx.Client(proxies={'http://': 'http://x'})\n\n"
+        "def make_async():\n"
+        "    return httpx.AsyncClient(proxies={'http://': 'http://x'})\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", "requirements.txt", "client.py")
+    _git(repo, "commit", "-m", "base")
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    (repo / "requirements.txt").write_text("httpx==0.28.0\n", encoding="utf-8")
+    _git(repo, "add", "requirements.txt")
+    _git(repo, "commit", "-m", "bump httpx")
+    head_sha = _git(repo, "rev-parse", "HEAD")
+
+    # Client.__init__ is at L4 (old) / L5 (new); AsyncClient.__init__ is at L12 (old) / L14 (new).
+    # Alphabetically AsyncClient sorts before Client in grouped finding.affected_symbols.
+    old_init = "from ._client import AsyncClient, Client\n__all__ = ['AsyncClient', 'Client']\n"
+    new_init = "from ._client import AsyncClient, Client\n__all__ = ['AsyncClient', 'Client']\n"
+    old_client = (
+        "# old _client\n"
+        "\n"
+        "class Client:\n"
+        "    def __init__(self, proxy=None, proxies=None):\n"
+        "        pass\n"
+        "\n"
+        "\n"
+        "\n"
+        "\n"
+        "\n"
+        "class AsyncClient:\n"
+        "    def __init__(self, proxy=None, proxies=None):\n"
+        "        pass\n"
+    )
+    new_client = (
+        "# new _client\n"
+        "# shifted line\n"
+        "\n"
+        "class Client:\n"
+        "    def __init__(self, proxy=None):\n"
+        "        pass\n"
+        "\n"
+        "\n"
+        "\n"
+        "\n"
+        "\n"
+        "\n"
+        "class AsyncClient:\n"
+        "    def __init__(self, proxy=None):\n"
+        "        pass\n"
+    )
+
+    def _pypi_handler(request: httpx.Request) -> httpx.Response:
+        ver = "0.27.0" if "0.27.0" in request.url.path else "0.28.0"
+        return httpx.Response(
+            200,
+            json={
+                "info": {
+                    "name": "httpx",
+                    "version": ver,
+                    "requires_python": ">=3.8",
+                    "requires_dist": [],
+                    "project_urls": {"Source": "https://github.com/encode/httpx"},
+                },
+                "urls": [{"upload_time_iso_8601": "2024-01-01T00:00:00Z"}],
+            },
+            request=request,
+        )
+
+    file_table = {
+        ("httpx/__init__.py", "0.27.0"): old_init,
+        ("httpx/__init__.py", "0.28.0"): new_init,
+        ("httpx/_client.py", "0.27.0"): old_client,
+        ("httpx/_client.py", "0.28.0"): new_client,
+    }
+
+    def _gh_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        query = request.url.query.decode("ascii")
+        if path == "/repos/encode/httpx/tags":
+            return httpx.Response(
+                200, json=[{"name": "0.28.0"}, {"name": "0.27.0"}], request=request
+            )
+        if path == "/repos/encode/httpx/compare/0.27.0...0.28.0":
+            return httpx.Response(
+                200,
+                json={
+                    "html_url": "https://github.com/encode/httpx/compare/0.27.0...0.28.0",
+                    "total_commits": 1,
+                    "commits": [],
+                    "files": [
+                        {"filename": "httpx/__init__.py", "status": "modified"},
+                        {"filename": "httpx/_client.py", "status": "modified"},
+                    ],
+                },
+                request=request,
+            )
+        prefix = "/repos/encode/httpx/contents/"
+        if path.startswith(prefix):
+            rel = path[len(prefix) :]
+            ref = "0.27.0" if "ref=0.27.0" in query else "0.28.0"
+            src = file_table.get((rel, ref))
+            if src is not None:
+                return httpx.Response(
+                    200,
+                    json={
+                        "type": "file",
+                        "encoding": "base64",
+                        "content": _b64(src),
+                        "html_url": f"https://github.com/encode/httpx/blob/{ref}/{rel}",
+                    },
+                    request=request,
+                )
+        return httpx.Response(404, json={"message": "not found"}, request=request)
+
+    scan_proj = tmp_path / "matched_sym_scan_proj"
+    scan_proj.mkdir()
+    (scan_proj / "requirements.txt").write_text("httpx==0.27.0\n", encoding="utf-8")
+    (scan_proj / "client.py").write_text(
+        (repo / "client.py").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+
+    pypi_http = httpx.AsyncClient(
+        base_url="https://pypi.org", transport=httpx.MockTransport(_pypi_handler)
+    )
+    gh_http = httpx.AsyncClient(
+        base_url="https://api.github.com", transport=httpx.MockTransport(_gh_handler)
+    )
+    async with pypi_http, gh_http:
+        action_res = await run_action_on_repo(
+            repo,
+            base_sha=base_sha,
+            head_sha=head_sha,
+            use_cache=False,
+            pypi_http_client=pypi_http,
+            github_http_client=gh_http,
+        )
+        scan_res = await run_project_scan(
+            scan_proj,
+            to_specs=["httpx==0.28.0"],
+            use_cache=False,
+            pypi_http_client=pypi_http,
+            github_http_client=gh_http,
+        )
+
+    client_old = "https://github.com/encode/httpx/blob/0.27.0/httpx/_client.py#L4"
+    client_new = "https://github.com/encode/httpx/blob/0.28.0/httpx/_client.py#L5"
+    async_old = "https://github.com/encode/httpx/blob/0.27.0/httpx/_client.py#L12"
+    async_new = "https://github.com/encode/httpx/blob/0.28.0/httpx/_client.py#L14"
+
+    # 1. Action PR comment: each hit line must cite its own matched symbol's old & new lines.
+    comment = render_pr_comment(action_res)
+    sync_line = next(line for line in comment.splitlines() if "client.py:4" in line)
+    async_line = next(line for line in comment.splitlines() if "client.py:7" in line)
+    assert client_old in sync_line and client_new in sync_line, sync_line
+    assert async_old not in sync_line and async_new not in sync_line, sync_line
+    assert async_old in async_line and async_new in async_line, async_line
+    assert client_old not in async_line and client_new not in async_line, async_line
+
+    # 2. CLI scan markdown output: same per-hit symbol accuracy.
+    scan_md = render_scan_markdown(scan_res)
+    md_sync = next(line for line in scan_md.splitlines() if "client.py:4" in line)
+    md_async = next(line for line in scan_md.splitlines() if "client.py:7" in line)
+    assert client_old in md_sync and client_new in md_sync, md_sync
+    assert async_old not in md_sync and async_new not in md_sync, md_sync
+    assert async_old in md_async and async_new in md_async, md_async
+    assert client_old not in md_async and client_new not in md_async, md_async
+
+    # 3. CLI scan text output: Source lines under each hit belong to that hit's symbol.
+    scan_text = render_scan_text(scan_res)
+    text_lines = scan_text.splitlines()
+    sync_idx = next(i for i, line in enumerate(text_lines) if "client.py:4" in line)
+    async_idx = next(i for i, line in enumerate(text_lines) if "client.py:7" in line)
+    sync_block = "\n".join(text_lines[sync_idx:async_idx])
+    async_block = "\n".join(text_lines[async_idx : async_idx + 6])
+    assert client_old in sync_block and client_new in sync_block, sync_block
+    assert async_old not in sync_block and async_new not in sync_block, sync_block
+    assert async_old in async_block and async_new in async_block, async_block
+    assert client_old not in async_block and client_new not in async_block, async_block

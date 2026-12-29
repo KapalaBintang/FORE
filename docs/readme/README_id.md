@@ -52,7 +52,7 @@ Tetapkan `GITHUB_TOKEN` (opsional) untuk menaikkan batas anonim GitHub sebesar 6
 
 ## GitHub Action
 
-> **Status: belum diverifikasi pada pull request nyata.** Parsing diff, pemindaian AST lokal, pembuatan/pembaruan komentar PR, penanganan *shallow clone*, dan isolasi *checkout* tidak tepercaya (`python -I` di luar direktori checkout) sudah diuji secara offline. Jangan gunakan di produksi sebelum diuji pada PR nyata; lihat [langkah uji di repositori percobaan](../reference.md#testing-the-github-action-on-a-throwaway-repo).
+> **Status: terverifikasi pada pull request nyata dalam repositori yang sama** ([bintang25272552-web/fore-test#1](https://github.com/bintang25272552-web/fore-test/pull/1): komentar terpasang, `client.py:3` ditandai untuk `proxies`, pemeriksaan lulus, cakupan penuh). Pembaruan komentar pada *push* kedua dan PR dari fork (*fallback* ke Job Summary saja) **masih belum diuji pada PR nyata** (baru diuji secara offline); lihat [langkah pengujian](../reference.md#testing-the-github-action-on-a-throwaway-repo).
 
 Tambahkan `.github/workflows/upgrade-risk.yml` untuk menjalankan pemeriksaan deterministik dan menuliskan satu komentar PR yang diperbarui otomatis setiap kali pin di `requirements*.txt` atau `pyproject.toml` berubah (tanpa LLM atau secret tambahan):
 
@@ -173,7 +173,7 @@ Kami menguji apakah membaca PR, *issue*, dan diff AST mengungguli pendekatan cha
 - **Mode `skill` belum diukur** (`TBD`; baru diuji secara offline dengan LLM tiruan).
 - **Instalasi klien MCP belum diverifikasi** secara langsung pada klien eksternal (konfigurasi di [`docs/install.md`](../install.md)).
 - **Pelacakan Langfuse hanya mencakup perintah CLI `check`**, bukan `eval` atau API web FastAPI.
-- **GitHub Action belum diverifikasi pada pull request nyata** (baru diuji secara offline).
+- **GitHub Action telah diverifikasi pada PR nyata dalam repositori yang sama** ([bintang25272552-web/fore-test#1](https://github.com/bintang25272552-web/fore-test/pull/1)); pembaruan komentar pada *push* kedua dan PR dari fork masih belum diuji secara langsung (baru diuji secara offline).
 - *\*`baseline-a` dan `agent+signals` pada `dev` dicatat sebelum kolom `total_unjudged_citations` ditambahkan; seluruh batch penilaian selesai dengan 0 temuan `unjudged`.*
 
 ---
@@ -184,7 +184,7 @@ Kami menguji apakah membaca PR, *issue*, dan diff AST mengungguli pendekatan cha
 - **AST statis tidak menangkap pola Python dinamis:** penghapusan berbasis `__getattr__` modul (misalnya `flask.escape` dan `flask.Markup` pada Flask 2.3.3 -> 3.0.0), *monkey-patching* saat runtime, impor dinamis, serta penggunaan `getattr`/`eval`/`exec` tidak terdeteksi.
 - **Hanya pin eksak:** `scan` dan Action hanya membaca `requirements*.txt` dan `pyproject.toml` dengan pin `==`; berkas kunci (*lock file*) seperti `uv.lock`, `poetry.lock`, atau `Pipfile.lock` tidak diparsing.
 - **Batas permintaan GitHub anonim:** tanpa `GITHUB_TOKEN`, batas 60 permintaan/jam GitHub menyebabkan cakupan AST parsial (ditandai pada peringatan di bagian atas keluaran).
-- **GitHub Action belum diverifikasi pada PR nyata** hingga diuji langsung pada repositori GitHub.
+- **Cakupan uji langsung GitHub Action:** sudah diverifikasi pada PR nyata dalam repositori yang sama; pembaruan komentar pada *push* kedua dan PR dari fork masih belum diuji secara langsung.
 
 ---
 

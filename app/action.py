@@ -31,6 +31,7 @@ from app.quickcheck import (
     default_quickcheck_limits,
     is_partial_coverage,
     partial_coverage_reason,
+    resolve_hit_sources,
     run_quickcheck,
 )
 from app.scan import PackageScanEntry, ProjectScanResult, scan_partial_coverage_warning
@@ -358,11 +359,12 @@ def render_pr_comment(result: ProjectScanResult) -> str:
                 sym_safe = _escape_untrusted(hit.symbol)
                 reason_safe = _escape_untrusted(hit.reason)
                 finding = findings_by_id.get(hit.finding_id)
+                hit_urls = resolve_hit_sources(qc, finding, hit.symbol)
                 sources = ""
-                if finding and finding.evidence:
+                if hit_urls:
                     links = [
                         f"[source {i + 1}]({_safe_url(u)})"
-                        for i, u in enumerate(finding.evidence[:2])
+                        for i, u in enumerate(hit_urls[:2])
                         if _safe_url(u)
                     ]
                     if links:
