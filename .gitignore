@@ -38,6 +38,7 @@ docs/*
 !docs/install.md
 !docs/launch.md
 !docs/reference.md
+!docs/releasing.md
 /prompts/
 
 # Web frontend build & test artifacts

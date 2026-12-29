@@ -120,8 +120,12 @@ res = runner.invoke(app, {cli_args!r})
 assert res.exit_code != 0, f"Expected failure, got {{res.exit_code}}: {{res.output}}"
 out = (res.output or "").lower()
 assert "{expected_extra}" in out, f"Missing '{expected_extra}' in: {{res.output}}"
-assert ".[{expected_extra}]" in out, f"Expected source-checkout install hint in: {{res.output}}"
-assert "not yet published" in out, f"Expected PyPI notice in: {{res.output}}"
+assert 'repo-analyst[{expected_extra}]' in out, (
+    f"Expected PyPI extra install hint in: {{res.output}}"
+)
+assert "not yet published" not in out, (
+    f"Unexpected 'not yet published' wording in: {{res.output}}"
+)
 """
     env = dict(os.environ)
     env["LANGFUSE_ENABLED"] = "false"
@@ -219,3 +223,60 @@ def test_built_wheel_excludes_evals_and_tests(tmp_path: Path) -> None:
     assert not any(n.startswith("evals/") for n in names)
     assert not any(n.startswith("tests/") for n in names)
     assert not any(n == ".env" or n.endswith("/.env") for n in names)
+
+
+def test_mcp_live_and_snapshot_start_without_db_extra() -> None:
+    code = """
+import importlib.abc
+import sys
+
+BLOCKED = {"psycopg", "psycopg_pool", "torch", "sentence_transformers", "fastapi", "uvicorn"}
+
+class _Blocker(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path, target=None):
+        root = fullname.split(".")[0]
+        if root in BLOCKED:
+            raise ModuleNotFoundError(f"No module named {fullname!r}", name=fullname)
+        return None
+
+sys.meta_path.insert(0, _Blocker())
+
+import app.mcp_server.server as mcp_server_mod
+from app.config import get_settings
+from app.extras import MissingExtraError
+from app.mcp_server.__main__ import main as mcp_main
+from app.mcp_server.data_source import EvidenceDataSource
+
+settings = get_settings()
+
+# live and snapshot modes must construct cleanly without psycopg installed.
+for mode in ("live", "snapshot"):
+    ds = EvidenceDataSource.from_settings(settings, mode_override=mode)
+    assert ds.mode == mode
+
+# db mode must still require the db extra.
+try:
+    EvidenceDataSource.from_settings(settings, mode_override="db")
+except MissingExtraError as exc:
+    assert exc.extra == "db"
+else:
+    raise AssertionError("Expected MissingExtraError for mode='db' without psycopg")
+
+# repo-analyst-mcp entrypoint must start cleanly in live mode.
+started = []
+mcp_server_mod.run_stdio_server = lambda srv: started.append(srv.name)
+rc = mcp_main(["--data-source", "live"])
+assert rc == 0, f"Expected exit 0, got {rc}"
+assert started == ["repo-analyst"], f"Unexpected started servers: {started}"
+"""
+    env = dict(os.environ)
+    env["LANGFUSE_ENABLED"] = "false"
+    res = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert res.returncode == 0, f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
