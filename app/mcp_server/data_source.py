@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Literal
 from app.config import Settings
 from app.db.chunk_store import ChunkStore, PostgresChunkStore
 from app.db.repository import IngestionStore, PostgresIngestionStore
+from app.extras import MissingExtraError
 from app.ingestion.github_client import GitHubClient
 from app.ingestion.models import IngestedCase, PackageVersion, RepoRef, TagMatch
 from app.ingestion.pypi_client import PyPIClient
@@ -144,15 +145,26 @@ class EvidenceDataSource:
     ) -> "EvidenceDataSource":
         mode = mode_override or settings.data_source
         snapshot_dir = snapshot_dir_override or settings.mcp_snapshot_dir
-        ingestion_store = (
-            PostgresIngestionStore(settings.database_url) if mode in ("db", "live") else None
-        )
-        memory_store: MemoryStore | None = (
-            PostgresMemoryStore(settings.database_url)
-            if (mode == "live" or (mode == "db" and settings.mcp_allow_live_fallback))
-            else None
-        )
-        chunk_store = PostgresChunkStore(settings.database_url)
+        ingestion_store: IngestionStore | None = None
+        memory_store: MemoryStore | None = None
+        chunk_store: ChunkStore | None = None
+        if mode == "db":
+            ingestion_store = PostgresIngestionStore(settings.database_url)
+            if settings.mcp_allow_live_fallback:
+                memory_store = PostgresMemoryStore(settings.database_url)
+            chunk_store = PostgresChunkStore(settings.database_url)
+        else:
+            # In live/snapshot modes Postgres stores are optional accelerators;
+            # allow `repo-analyst[mcp]` to start without the `db` extra installed.
+            try:
+                if mode == "live":
+                    ingestion_store = PostgresIngestionStore(settings.database_url)
+                    memory_store = PostgresMemoryStore(settings.database_url)
+                chunk_store = PostgresChunkStore(settings.database_url)
+            except MissingExtraError:
+                ingestion_store = None
+                memory_store = None
+                chunk_store = None
         token = settings.github_token.get_secret_value() if settings.github_token else None
         return cls(
             mode=mode,
