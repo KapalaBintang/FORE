@@ -1,0 +1,141 @@
+name: Publish to PyPI
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Package index target (dispatch this workflow from a matching vX.Y.Z tag)"
+        required: true
+        type: choice
+        default: testpypi
+        options:
+          - testpypi
+          - pypi
+
+permissions: {}
+
+jobs:
+  build:
+    name: Verify tag, test, and build distributions
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      LANGFUSE_ENABLED: "false"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Verify release tag matches package version
+        env:
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          uv run python - <<'PY'
+          import os
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          from app import __version__
+
+          ref_type = os.environ.get("GITHUB_REF_TYPE", "")
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          data = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+          pyproject_version = data["project"]["version"]
+
+          if pyproject_version != __version__:
+              sys.exit(
+                  f"Version mismatch: pyproject.toml={pyproject_version!r} != app.__version__={__version__!r}"
+              )
+          if ref_type != "tag":
+              sys.exit(
+                  f"Refusing to publish from {ref_type!r} ({ref_name!r}). "
+                  f"Dispatch this workflow from tag 'v{pyproject_version}'."
+              )
+          expected_tag = f"v{pyproject_version}"
+          if ref_name != expected_tag:
+              sys.exit(
+                  f"Refusing to publish: tag {ref_name!r} does not match expected {expected_tag!r}."
+              )
+          print(f"Verified tag {ref_name} matches package version {pyproject_version}.")
+          PY
+
+      - name: Lint
+        run: uv run ruff check .
+
+      - name: Format check
+        run: uv run ruff format --check .
+
+      - name: Test
+        run: uv run pytest -q
+
+      - name: Build sdist and wheel
+        run: uv build --sdist --wheel --out-dir dist
+
+      - name: Validate distributions with twine
+        run: uv run --with twine twine check --strict dist/*
+
+      - name: Upload built distributions
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
+          retention-days: 7
+          if-no-files-found: error
+
+  publish-testpypi:
+    name: Publish to TestPyPI
+    needs: [build]
+    if: inputs.target == 'testpypi'
+    runs-on: ubuntu-latest
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/p/repo-analyst
+    permissions:
+      id-token: write
+    steps:
+      - name: Download built distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
+
+      - name: Publish distributions to TestPyPI via Trusted Publishing
+        # v1.14.3
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          packages-dir: dist/
+
+  publish-pypi:
+    name: Publish to PyPI
+    needs: [build]
+    if: inputs.target == 'pypi'
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/repo-analyst
+    permissions:
+      id-token: write
+    steps:
+      - name: Download built distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
+
+      - name: Publish distributions to PyPI via Trusted Publishing
+        # v1.14.3
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086
+        with:
+          packages-dir: dist/
