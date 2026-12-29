@@ -11,6 +11,7 @@ build/
 
 # Secrets and local config
 .env
+.env.prod
 
 # Local caches and results
 .cache/
@@ -39,6 +40,7 @@ docs/*
 !docs/launch.md
 !docs/reference.md
 !docs/releasing.md
+!docs/deploy.md
 /prompts/
 
 # Web frontend build & test artifacts

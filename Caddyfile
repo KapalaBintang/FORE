@@ -1,0 +1,38 @@
+{
+	email {$ACME_EMAIL}
+}
+
+{$APP_DOMAIN} {
+	encode zstd gzip
+
+	# Match FastAPI API_MAX_REQUEST_BODY_BYTES (256 KiB) at the reverse proxy edge.
+	request_body {
+		max_size 256KB
+	}
+
+	header -Server
+
+	# Redact BYOK keys and auth headers from Caddy structured access logs.
+	log {
+		output stdout
+		format filter {
+			wrap json
+			fields {
+				request>headers>X-Llm-Api-Key delete
+				request>headers>X-Github-Token delete
+				request>headers>Authorization delete
+				request>headers>Cookie delete
+				request>tls delete
+			}
+		}
+	}
+
+	reverse_proxy app:8000 {
+		# Flush immediately so SSE /v1/reports/{id}/events streams without buffering.
+		flush_interval -1
+		# Overwrite any client-supplied X-Forwarded-For with the true TCP peer IP.
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Real-IP {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+	}
+}
