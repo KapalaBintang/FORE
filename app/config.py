@@ -65,18 +65,25 @@ class Settings(BaseSettings):
 
     # Public API & BYOK (stage 10)
     self_host: bool = False
+    api_serve_web_dist: bool = False
     api_cors_origins: Annotated[list[str], NoDecode] = Field(
         default_factory=lambda: ["http://localhost:5173", "http://127.0.0.1:5173"]
     )
+    api_trusted_proxies: Annotated[list[str], NoDecode] = Field(default_factory=list)
     api_require_https: bool = False
+    api_max_request_body_bytes: int = Field(default=262_144, ge=4096)
     api_rate_limit_rpm: int = Field(default=10, ge=1)
     api_max_concurrent_jobs_per_ip: int = Field(default=2, ge=1)
     api_max_concurrent_jobs_global: int = Field(default=8, ge=1)
     api_max_queue_size: int = Field(default=32, ge=1)
+    api_max_stored_jobs: int = Field(default=200, ge=10)
+    api_job_ttl_seconds: float = Field(default=3600.0, gt=0.0)
     api_job_timeout_seconds: float = Field(default=180.0, gt=0.0)
     api_max_requirements_bytes: int = Field(default=65_536, ge=1024)
     api_max_source_bytes: int = Field(default=131_072, ge=1024)
     api_max_source_files: int = Field(default=20, ge=1)
+    api_signals_max_github_requests_anon: int = Field(default=15, ge=1, le=60)
+    api_signals_max_github_requests_with_token: int = Field(default=60, ge=1, le=200)
     api_models_cache_ttl_seconds: int = Field(default=900, ge=10)
     api_gallery_dir: Path = Path("data/gallery")
     api_web_dist_dir: Path = Path("web/dist")
@@ -103,7 +110,11 @@ class Settings(BaseSettings):
         return value
 
     @field_validator(
-        "openrouter_fallback_models", "python_versions", "api_cors_origins", mode="before"
+        "openrouter_fallback_models",
+        "python_versions",
+        "api_cors_origins",
+        "api_trusted_proxies",
+        mode="before",
     )
     @classmethod
     def _parse_fallback_models(cls, value: object) -> object:

@@ -27,12 +27,14 @@ class IPRateLimiter:
         max_concurrent_per_ip: int = 2,
         max_concurrent_global: int = 8,
         clock_fn: Callable[[], float] = time.monotonic,
+        max_tracked_ips: int = 4096,
     ) -> None:
         self._max_requests = max(1, max_requests_per_window)
         self._window_seconds = max(1.0, window_seconds)
         self._max_concurrent_per_ip = max(1, max_concurrent_per_ip)
         self._max_concurrent_global = max(1, max_concurrent_global)
         self._clock = clock_fn
+        self._max_tracked_ips = max(8, max_tracked_ips)
         self._lock = threading.Lock()
         self._timestamps_by_ip: dict[str, deque[float]] = {}
         self._active_by_ip: dict[str, int] = {}
@@ -47,12 +49,23 @@ class IPRateLimiter:
         with self._lock:
             return self._active_by_ip.get(ip, 0)
 
+    def _prune_stale_ips_locked(self, cutoff: float) -> None:
+        stale_keys = [
+            key
+            for key, dq in self._timestamps_by_ip.items()
+            if self._active_by_ip.get(key, 0) == 0 and (not dq or dq[-1] <= cutoff)
+        ]
+        for key in stale_keys:
+            self._timestamps_by_ip.pop(key, None)
+
     def acquire_job_slot(self, ip: str) -> None:
         """Validate per-IP RPM and active-job caps and reserve one active slot."""
         now = self._clock()
         with self._lock:
-            bucket = self._timestamps_by_ip.setdefault(ip, deque())
             cutoff = now - self._window_seconds
+            if len(self._timestamps_by_ip) > self._max_tracked_ips:
+                self._prune_stale_ips_locked(cutoff)
+            bucket = self._timestamps_by_ip.setdefault(ip, deque())
             while bucket and bucket[0] <= cutoff:
                 bucket.popleft()
 

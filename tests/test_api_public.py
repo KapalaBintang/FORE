@@ -240,6 +240,7 @@ def test_ssrf_and_provider_allowlist_and_security_headers_and_cors() -> None:
     settings = Settings(
         self_host=False,
         api_cors_origins=["https://app.example.com"],
+        api_trusted_proxies=["testclient"],
         api_require_https=True,
         langfuse_enabled=False,
     )
@@ -340,6 +341,7 @@ def test_per_ip_rate_limits_and_concurrency_caps_hold_even_with_byok_key() -> No
         return _sample_report(req.package, req.from_version, req.to_version)
 
     settings = Settings(
+        api_trusted_proxies=["testclient"],
         api_rate_limit_rpm=3,
         api_max_concurrent_jobs_per_ip=2,
         api_max_concurrent_jobs_global=4,

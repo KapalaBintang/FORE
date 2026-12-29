@@ -8,7 +8,7 @@ import re
 import secrets
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
 from app.agent.gateway import InProcessToolGateway
@@ -32,17 +32,12 @@ from app.impact.scan import (
     _finalize_impact_result,
     scan_python_source,
 )
-from app.ingestion.github_client import GitHubClient
-from app.ingestion.pypi_client import PyPIClient
-from app.ingestion.sync import SyncService
 from app.llm.openrouter import OpenRouterClient
 from app.mcp_server.data_source import EvidenceDataSource
 from app.mcp_server.server import MCPServerContext
 from app.obs.redact import ephemeral_secrets, redact_text
-from app.report.schema import Coverage, UpgradeReport, compute_coverage_from_sources
-from app.report.signals_only import build_signals_only_report
-from app.signals.api_diff import diff_public_api
-from app.signals.metadata_diff import diff_package_metadata
+from app.quickcheck import QuickcheckLimits, run_quickcheck
+from app.report.schema import UpgradeReport
 
 logger = logging.getLogger(__name__)
 
@@ -187,65 +182,50 @@ async def _run_signals_only_job(
     settings: Settings,
     emit: Callable[[NodeStreamEvent], None],
 ) -> UpgradeReport:
-    """Run deterministic PyPI metadata + AST API diff only (zero LLM calls)."""
+    """Run bounded deterministic PyPI metadata + AST API signals only (zero LLM calls)."""
     emit(NodeStreamEvent(node="resolve", status="ran", requests_used=0, elapsed_s=0.0))
-    from app.db.repository import InMemoryIngestionStore
-
-    store = InMemoryIngestionStore()
     gh_token = credentials.github_token or (
         settings.github_token.get_secret_value()
         if settings.self_host and settings.github_token is not None
         else None
     )
-    pypi = PyPIClient()
-    gh = GitHubClient(token=gh_token)
-    sync_service = SyncService(store=store, pypi_client=pypi, github_client=gh)
-    case = await sync_service.sync(
+    limits = QuickcheckLimits(
+        max_github_requests=(
+            settings.api_signals_max_github_requests_with_token
+            if gh_token
+            else settings.api_signals_max_github_requests_anon
+        ),
+        max_files=20 if gh_token else 10,
+    )
+    qc = await run_quickcheck(
         request.package,
         request.from_version,
         request.to_version,
         repo_override=request.repo,
-    )
-    emit(NodeStreamEvent(node="signals", status="ran", requests_used=0, elapsed_s=0.0))
-
-    by_ver = {v.version: v for v in case.versions}
-    meta_batch = diff_package_metadata(
-        by_ver.get(request.from_version),
-        by_ver.get(request.to_version),
-        version_window=case.sync_state.version_window,
+        github_token=gh_token,
+        limits=limits,
         python_versions=settings.python_versions,
     )
-    api_batch = diff_public_api(
-        case.changed_file_contents,
-        version_window=case.sync_state.version_window,
-        compare_result=case.compare_result,
-    )
-    findings = [*meta_batch.findings, *api_batch.findings]
-    tags_mapped = bool(
-        case.sync_state.from_tag
-        and case.sync_state.to_tag
-        and case.sync_state.status != "unmapped_tags"
-    )
-    coverage: Coverage = compute_coverage_from_sources(
-        {
-            "mapped_tags": tags_mapped,
-            "releases": bool(case.releases),
-            "changelog": bool(case.changelog_sections),
-            "compare": case.compare_result is not None,
-            "prs": bool(case.pull_requests),
-            "issues": bool(case.issues),
-        },
-        tags_mapped=tags_mapped,
+    emit(
+        NodeStreamEvent(node="signals", status="ran", requests_used=0, elapsed_s=qc.elapsed_seconds)
     )
     emit(NodeStreamEvent(node="finalize", status="ran", requests_used=0, elapsed_s=0.0))
-    return build_signals_only_report(
-        package=request.package,
-        from_version=request.from_version,
-        to_version=request.to_version,
-        findings=findings,
-        coverage=coverage,
-        summary_prefix=NO_KEY_NOTICE,
-        extra_not_found=["No X-LLM-Api-Key header provided; supply a BYOK key for full analysis."],
+
+    report = qc.report
+    summary = report.summary
+    if NO_KEY_NOTICE not in summary:
+        summary = f"{NO_KEY_NOTICE} {summary}".strip()
+    not_found = list(report.not_found)
+    byok_hint = "No X-LLM-Api-Key header provided; supply a BYOK key for full analysis."
+    if byok_hint not in not_found:
+        not_found.append(byok_hint)
+    verdict = "unknown" if report.verdict == "low" else report.verdict
+    return report.model_copy(
+        update={
+            "verdict": verdict,
+            "summary": summary,
+            "not_found": not_found,
+        }
     )
 
 
@@ -312,7 +292,8 @@ class ReportJobManager:
         *,
         rate_limiter: IPRateLimiter | None = None,
         job_runner: JobRunnerFn | None = None,
-        max_stored_jobs: int = 200,
+        max_stored_jobs: int | None = None,
+        job_ttl_seconds: float | None = None,
     ) -> None:
         self._settings = settings
         self.rate_limiter = rate_limiter or IPRateLimiter(
@@ -322,7 +303,14 @@ class ReportJobManager:
             max_concurrent_global=settings.api_max_concurrent_jobs_global,
         )
         self._job_runner = job_runner
-        self._max_stored_jobs = max(10, max_stored_jobs)
+        resolved_max_jobs = (
+            max_stored_jobs if max_stored_jobs is not None else settings.api_max_stored_jobs
+        )
+        resolved_ttl = (
+            job_ttl_seconds if job_ttl_seconds is not None else settings.api_job_ttl_seconds
+        )
+        self._max_stored_jobs = max(10, resolved_max_jobs)
+        self._job_ttl_seconds = max(1.0, resolved_ttl)
         self._jobs: dict[str, JobRecord] = {}
         self._queue: asyncio.Queue[_QueuedWork | None] = asyncio.Queue(
             maxsize=settings.api_max_queue_size
@@ -418,6 +406,17 @@ class ReportJobManager:
                 pass
 
     def _prune_old_jobs(self) -> None:
+        cutoff = datetime.now(UTC) - timedelta(seconds=self._job_ttl_seconds)
+        expired_ids = [
+            jid
+            for jid, rec in self._jobs.items()
+            if rec.status in ("completed", "failed")
+            and not rec.subscribers
+            and (rec.completed_at or rec.created_at) < cutoff
+        ]
+        for jid in expired_ids:
+            self._jobs.pop(jid, None)
+
         if len(self._jobs) <= self._max_stored_jobs:
             return
         completed_ids = [
@@ -504,6 +503,7 @@ class ReportJobManager:
         )
 
     def get_job(self, job_id: str) -> JobRecord | None:
+        self._prune_old_jobs()
         return self._jobs.get(job_id.strip())
 
     def get_status(self, job_id: str) -> JobStatusResponse | None:
