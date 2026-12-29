@@ -162,7 +162,7 @@ def create_app(
             llm_base_url=x_llm_base_url,
             github_token=x_github_token,
         )
-        client_ip = extract_client_ip(request)
+        client_ip = extract_client_ip(request, trusted_proxies=cfg.api_trusted_proxies)
         try:
             created = await job_manager.submit(
                 payload,
@@ -259,7 +259,7 @@ def create_app(
 
     web_dist = cfg.api_web_dist_dir.resolve()
     web_index = web_dist / "index.html"
-    if cfg.self_host and web_index.is_file():
+    if (cfg.self_host or cfg.api_serve_web_dist) and web_index.is_file():
         reserved_exact = frozenset({"v1", "healthz", "docs", "redoc", "openapi.json"})
         reserved_prefixes = ("v1/", "badge/", "r/")
 

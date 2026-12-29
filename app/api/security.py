@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+import ipaddress
+from collections.abc import Awaitable, Callable, Sequence
 
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
@@ -42,23 +43,70 @@ _BYOK_SECRET_HEADERS: tuple[str, ...] = (
 )
 
 
-def extract_client_ip(request: Request) -> str:
-    """Return a normalized client IP string for per-IP rate limiting."""
-    forwarded = request.headers.get("x-forwarded-for")
-    if forwarded:
-        first = forwarded.split(",", 1)[0].strip()
-        if first:
-            return first
-    if request.client and request.client.host:
-        return request.client.host
-    return "unknown"
+def _is_trusted_proxy(host: str, trusted_proxies: Sequence[str]) -> bool:
+    """Return True iff host matches an exact entry or CIDR network in trusted_proxies."""
+    cleaned = host.strip()
+    if not cleaned or not trusted_proxies:
+        return False
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address | None = None
+    try:
+        ip_obj = ipaddress.ip_address(cleaned)
+    except ValueError:
+        ip_obj = None
+
+    for raw_entry in trusted_proxies:
+        entry = raw_entry.strip()
+        if not entry:
+            continue
+        if cleaned == entry:
+            return True
+        if ip_obj is not None:
+            try:
+                net = ipaddress.ip_network(entry, strict=False)
+            except ValueError:
+                continue
+            if ip_obj in net:
+                return True
+    return False
 
 
-def _is_https_request(request: Request) -> bool:
-    proto = (request.headers.get("x-forwarded-proto") or "").split(",", 1)[0].strip().lower()
-    if proto:
+def extract_client_ip(
+    request: Request,
+    *,
+    trusted_proxies: Sequence[str] = (),
+) -> str:
+    """Return a spoof-resistant client IP string for per-IP rate limiting.
+
+    X-Forwarded-For is ONLY consulted when the direct peer (request.client.host) is in
+    trusted_proxies, and is walked right-to-left to return the rightmost untrusted IP so
+    client-injected leftmost entries cannot bypass rate limits.
+    """
+    peer = request.client.host.strip() if request.client and request.client.host else ""
+    if not peer:
+        return "unknown"
+    if not _is_trusted_proxy(peer, trusted_proxies):
+        return peer
+
+    forwarded = request.headers.get("x-forwarded-for") or ""
+    hops = [part.strip() for part in forwarded.split(",") if part.strip()]
+    for hop in reversed(hops):
+        if not _is_trusted_proxy(hop, trusted_proxies):
+            return hop
+    return hops[0] if hops else peer
+
+
+def _is_https_request(
+    request: Request,
+    *,
+    trusted_proxies: Sequence[str] = (),
+) -> bool:
+    if request.url.scheme.lower() == "https":
+        return True
+    peer = request.client.host.strip() if request.client and request.client.host else ""
+    if _is_trusted_proxy(peer, trusted_proxies):
+        proto = (request.headers.get("x-forwarded-proto") or "").split(",", 1)[0].strip().lower()
         return proto == "https"
-    return request.url.scheme.lower() == "https"
+    return False
 
 
 def _error_json(status_code: int, code: str, message: str, hint: str | None = None) -> JSONResponse:
@@ -129,7 +177,7 @@ def install_security_middleware(app: FastAPI, settings: Settings) -> None:
         if (
             settings.api_require_https
             and any((request.headers.get(h) or "").strip() for h in _BYOK_SECRET_HEADERS)
-            and not _is_https_request(request)
+            and not _is_https_request(request, trusted_proxies=settings.api_trusted_proxies)
         ):
             resp = _error_json(
                 400,
@@ -139,6 +187,42 @@ def install_security_middleware(app: FastAPI, settings: Settings) -> None:
             )
             apply_security_headers(resp, path=request.url.path)
             return resp
+
+        # 3. Enforce hard HTTP request body size cap before JSON/Pydantic parsing.
+        if request.method in {"POST", "PUT", "PATCH"}:
+            max_body = settings.api_max_request_body_bytes
+            raw_cl = request.headers.get("content-length")
+            if raw_cl is not None:
+                try:
+                    content_length = int(raw_cl)
+                except ValueError:
+                    resp = _error_json(400, "invalid_content_length", "Invalid Content-Length.")
+                    apply_security_headers(resp, path=request.url.path)
+                    return resp
+                if content_length > max_body:
+                    resp = _error_json(
+                        413,
+                        "payload_too_large",
+                        f"Request body exceeds max size ({max_body} bytes).",
+                    )
+                    apply_security_headers(resp, path=request.url.path)
+                    return resp
+            else:
+                chunks: list[bytes] = []
+                total = 0
+                async for chunk in request.stream():
+                    total += len(chunk)
+                    if total > max_body:
+                        resp = _error_json(
+                            413,
+                            "payload_too_large",
+                            f"Request body exceeds max size ({max_body} bytes).",
+                        )
+                        apply_security_headers(resp, path=request.url.path)
+                        return resp
+                    chunks.append(chunk)
+                # Cache validated body so downstream FastAPI route handlers read it cleanly.
+                request._body = b"".join(chunks)
 
         response = await call_next(request)
         apply_security_headers(response, path=request.url.path)
