@@ -1,10 +1,10 @@
 <div align="center">
 
-English · [Bahasa Indonesia](docs/readme/README_id.md)
+English · [Bahasa Indonesia](https://github.com/KapalaBintang/FORE/blob/main/docs/readme/README_id.md)
 
 <br />
 
-<img src="docs/assets/prometheus-logo.jpg" alt="Upgrade Risk Analyst logo" width="160" />
+<img src="https://raw.githubusercontent.com/KapalaBintang/FORE/main/docs/assets/prometheus-logo.jpg" alt="Upgrade Risk Analyst logo" width="160" />
 
 # Upgrade Risk Analyst
 
@@ -15,14 +15,14 @@ See what breaks before you upgrade a Python package — with citations.
 Check breaking changes between two versions of any Python library, map them directly to your local `file:line` call sites, and inspect the exact upstream source lines — without installing the package, running Docker, or sending your code to an LLM.
 
 [![CI](https://github.com/KapalaBintang/FORE/actions/workflows/ci.yml/badge.svg)](https://github.com/KapalaBintang/FORE/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-E8651A?style=flat-square)](LICENSE)
-[![Python 3.12](https://img.shields.io/badge/python-3.12-111111?style=flat-square)](pyproject.toml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-E8651A?style=flat-square)](https://github.com/KapalaBintang/FORE/blob/main/LICENSE)
+[![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-111111?style=flat-square)](https://github.com/KapalaBintang/FORE/blob/main/pyproject.toml)
 
 <br />
 
-<img src="docs/assets/hero-scan.png" alt="Real terminal output of repo-analyst scan examples/sample-httpx-app --to httpx==0.28.0 flagging client.py:5 with four line-anchored GitHub source URLs" width="1000" />
+<img src="https://raw.githubusercontent.com/KapalaBintang/FORE/main/docs/assets/hero-scan.png" alt="Real terminal output of repo-analyst scan examples/sample-httpx-app --to httpx==0.28.0 flagging client.py:5 with four line-anchored GitHub source URLs" width="1000" />
 
-<sub>Unedited real output from running <code>repo-analyst scan</code> on <a href="examples/sample-httpx-app">examples/sample-httpx-app</a>, rendered with <a href="scripts/render_readme_hero.py">scripts/render_readme_hero.py</a>.</sub>
+<sub>Unedited real output from running <code>repo-analyst scan</code> on <a href="https://github.com/KapalaBintang/FORE/tree/main/examples/sample-httpx-app">examples/sample-httpx-app</a>, rendered with <a href="https://github.com/KapalaBintang/FORE/blob/main/scripts/render_readme_hero.py">scripts/render_readme_hero.py</a>.</sub>
 
 </div>
 
@@ -36,23 +36,23 @@ Upgrade Risk Analyst compares two versions of a Python package using PyPI metada
 
 ## Get started
 
-The lightweight CLI needs **no Docker, no Postgres, and no LLM key** (`23` runtime packages, no `torch`). Verified in a clean Python 3.12 virtual environment directly from GitHub:
+The lightweight CLI needs **no Docker, no Postgres, and no LLM key** (no `torch` or database driver required). Install from PyPI (Python 3.12+):
 
 ```bash
-pip install git+https://github.com/KapalaBintang/FORE.git
+pip install repo-analyst
 repo-analyst quickcheck httpx 0.27.0 0.28.0
 repo-analyst scan ./your-project --to httpx==0.28.0
 ```
 
 Set `GITHUB_TOKEN` (optional) to raise GitHub's 60 requests/hour anonymous limit.
 
-> **Install status:** `pip install git+https://github.com/KapalaBintang/FORE.git` is verified in a clean Python 3.12 venv (`repo-analyst 0.13.0`, `torch` not installed). PyPI (`pip install repo-analyst` / `uvx repo-analyst`) is **not yet published**. For the full agent, Postgres retrieval index, web UI, or MCP server, see [`docs/reference.md`](docs/reference.md#full-setup-agent-postgres-web-ui-mcp).
+Optional extras add the MCP server (`pip install "repo-analyst[mcp]"`), the FastAPI web server (`pip install "repo-analyst[server]"`), or the full Postgres + agent stack (`pip install "repo-analyst[all]"`). You can also install directly from GitHub with `pip install git+https://github.com/KapalaBintang/FORE.git`. For full setup details, see [`docs/reference.md`](https://github.com/KapalaBintang/FORE/blob/main/docs/reference.md#full-setup-agent-postgres-web-ui-mcp).
 
 ---
 
 ## GitHub Action
 
-> **Status: verified on a live same-repo pull request** ([bintang25272552-web/fore-test#1](https://github.com/bintang25272552-web/fore-test/pull/1): comment posted, `client.py:3` flagged for `proxies`, check passed, full coverage). Updating the existing comment on a second push and pull requests from forks (summary-only fallback) are **still untested on live PRs** (tested offline only); see [testing steps](docs/reference.md#testing-the-github-action-on-a-throwaway-repo).
+> **Status: verified on a live same-repo pull request** ([bintang25272552-web/fore-test#1](https://github.com/bintang25272552-web/fore-test/pull/1): comment posted, `client.py:3` flagged for `proxies`, check passed, full coverage). Updating the existing comment on a second push and pull requests from forks (summary-only fallback) are **still untested on live PRs** (tested offline only); see [testing steps](https://github.com/KapalaBintang/FORE/blob/main/docs/reference.md#testing-the-github-action-on-a-throwaway-repo).
 
 Add `.github/workflows/upgrade-risk.yml` to run deterministic upgrade checks and post one updatable PR comment whenever `requirements*.txt` or `pyproject.toml` pins change (no LLM or extra secrets required):
 
@@ -77,7 +77,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      # Works after v0.13.0 is tagged and pushed (or pin a pushed commit SHA)
+      # Pin the release tag (or a full commit SHA)
       - uses: KapalaBintang/FORE@v0.13.0
         with:
           max-packages: "5"
@@ -117,9 +117,9 @@ Prefer a browser over the CLI? The React + TypeScript frontend (`web/`) serves a
 
 <div align="center">
 
-<img src="docs/assets/web-showcase.gif" alt="Animated showcase of the Upgrade Risk Analyst web UI featuring the GSAP-animated Prometheus torch, floating AST signal diff and coverage gate cards, and dark obsidian interface" width="780" />
+<img src="https://raw.githubusercontent.com/KapalaBintang/FORE/main/docs/assets/web-showcase.gif" alt="Animated showcase of the Upgrade Risk Analyst web UI featuring the GSAP-animated Prometheus torch, floating AST signal diff and coverage gate cards, and dark obsidian interface" width="780" />
 
-<sub>Recorded live from <code>web/dist</code> with <a href="scripts/render_web_showcase.py">scripts/render_web_showcase.py</a>. Run locally via <a href="docs/reference.md#full-setup-agent-postgres-web-ui-mcp"><code>repo-analyst serve</code></a> or Docker.</sub>
+<sub>Recorded live from <code>web/dist</code> with <a href="https://github.com/KapalaBintang/FORE/blob/main/scripts/render_web_showcase.py">scripts/render_web_showcase.py</a>. Run locally via <a href="https://github.com/KapalaBintang/FORE/blob/main/docs/reference.md#full-setup-agent-postgres-web-ui-mcp"><code>repo-analyst serve</code></a> or Docker.</sub>
 
 </div>
 
@@ -129,13 +129,13 @@ Prefer a browser over the CLI? The React + TypeScript frontend (`web/`) serves a
 
 The default CLI (`quickcheck`, `scan`) and GitHub Action run deterministic checks only: they fetch PyPI release metadata and changed `.py` files across GitHub tags, diff public AST signatures, and match affected symbols against your local repository without uploading your code. Optional full mode adds a Postgres + pgvector hybrid index, an 11-tool read-only MCP server, and a LangGraph agent that reads changelogs, merged PRs, and post-release issues and checks every claim against its citations.
 
-```mermaid
-flowchart LR
-    REQ["Package + FROM..TO"] --> SIG["Deterministic Signals (PyPI + static AST)"]
-    SIG --> SCAN["Local AST Impact Scan (code stays local)"]
-    SCAN --> OUT["Cited Risk Report (CLI, Markdown, JSON, PR)"]
-    REQ -. "optional full mode" .-> FULL["11 MCP Tools + LangGraph Agent (Changelogs, PRs, Issues)"]
-    FULL -. "verified citations" .-> OUT
+```text
+Package + FROM..TO
+  ├──> Deterministic Signals (PyPI metadata + static Python AST diff)
+  │      └──> Local AST Impact Scan (user code stays local)
+  │             └──> Cited Risk Report (CLI, Markdown, JSON, PR comment)
+  └──> Optional Full Mode: 11 MCP Tools + LangGraph Agent (Changelogs, PRs, Issues)
+         └──> Verified Citations ──> Cited Risk Report
 ```
 
 ---
@@ -166,12 +166,12 @@ We tested whether reading PRs, issues, and AST diffs beats a changelog-only base
 | `agent+signals` (LangGraph + AST/PyPI signals) | 0.6250 | 0.1906 | 0.5000 | 0.9333 | 0.8833 | 0 | 0.5000 (2/4) | 6.75 |
 | `skill` (MCP bundle + `SKILL.md`) | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
 
-**Important caveats & unverified items** (source JSON filenames and details in [`docs/launch.md`](docs/launch.md) and [`docs/decisions.md`](docs/decisions.md)):
+**Important caveats & unverified items** (source JSON filenames and details in [`docs/launch.md`](https://github.com/KapalaBintang/FORE/blob/main/docs/launch.md) and [`docs/decisions.md`](https://github.com/KapalaBintang/FORE/blob/main/docs/decisions.md)):
 - **Sample size:** `n=6` on `dev`, `n=4` on `test` (`10` cases total); `control_pass_count` was `0/1` across all modes on both splits.
 - **Test cases were seen before two fixes** (AST inheritance/re-export resolution and citation-judge passage batching), so test-split results are not strictly blind.
 - **Gold labels are self-authored** across the dataset.
 - **`skill` mode is unmeasured** (`TBD`; verified offline with a fake LLM only).
-- **MCP client installs are unverified** (client configs in [`docs/install.md`](docs/install.md) have not been tested end to end in live external clients).
+- **MCP client installs are unverified** (client configs in [`docs/install.md`](https://github.com/KapalaBintang/FORE/blob/main/docs/install.md) have not been tested end to end in live external clients).
 - **Langfuse tracing covers the CLI `check` command only**, not `eval` runs or the FastAPI web API.
 - **The GitHub Action is verified on a live same-repo pull request** ([bintang25272552-web/fore-test#1](https://github.com/bintang25272552-web/fore-test/pull/1)); updating the comment on a second push and PRs from forks are still untested live (offline-tested only).
 - *\*Dev `baseline-a` and `agent+signals` were recorded before `total_unjudged_citations` was added; all judge batches succeeded with 0 unjudged findings.*
@@ -190,19 +190,19 @@ We tested whether reading PRs, issues, and AST diffs beats a changelog-only base
 
 ## Documentation
 
-- [Full Reference & Setup Guide](docs/reference.md) — full agent/Postgres/web setup, 11 MCP tools, tech stack, project layout, CI gate, failure handling, Action test guide, and roadmap
-- [Install Guide](docs/install.md) — local CLI, Docker self-host, MCP clients, and `skills/upgrade-risk/SKILL.md`
-- [MCP Tool Reference](docs/mcp-tools.md) — schemas and limits for all 11 read-only MCP tools
-- [Agent Graph](docs/agent-graph.md) — compiled LangGraph workflow diagram
-- [Public API & BYOK Spec](docs/api.md) — FastAPI endpoints, SSE streaming, gallery, and key-handling rules
-- [Observability](docs/observability.md) — optional self-hosted Langfuse tracing, redaction, and cost tracking
-- [Memory & Privacy](docs/memory.md) — repo cache TTL and local source privacy guarantees
-- [Design Decisions](docs/decisions.md) — recorded architecture and evaluation trade-offs
-- [Launch & Mode Comparison](docs/launch.md) — three-mode comparison and demo walkthrough
-- [Contributing Guide](CONTRIBUTING.md) — local setup, test commands, safety rules, and PR checklist
+- [Full Reference & Setup Guide](https://github.com/KapalaBintang/FORE/blob/main/docs/reference.md) — full agent/Postgres/web setup, 11 MCP tools, tech stack, project layout, CI gate, failure handling, Action test guide, and roadmap
+- [Install Guide](https://github.com/KapalaBintang/FORE/blob/main/docs/install.md) — local CLI, Docker self-host, MCP clients, and `skills/upgrade-risk/SKILL.md`
+- [MCP Tool Reference](https://github.com/KapalaBintang/FORE/blob/main/docs/mcp-tools.md) — schemas and limits for all 11 read-only MCP tools
+- [Agent Graph](https://github.com/KapalaBintang/FORE/blob/main/docs/agent-graph.md) — compiled LangGraph workflow diagram
+- [Public API & BYOK Spec](https://github.com/KapalaBintang/FORE/blob/main/docs/api.md) — FastAPI endpoints, SSE streaming, gallery, and key-handling rules
+- [Observability](https://github.com/KapalaBintang/FORE/blob/main/docs/observability.md) — optional self-hosted Langfuse tracing, redaction, and cost tracking
+- [Memory & Privacy](https://github.com/KapalaBintang/FORE/blob/main/docs/memory.md) — repo cache TTL and local source privacy guarantees
+- [Design Decisions](https://github.com/KapalaBintang/FORE/blob/main/docs/decisions.md) — recorded architecture and evaluation trade-offs
+- [Launch & Mode Comparison](https://github.com/KapalaBintang/FORE/blob/main/docs/launch.md) — three-mode comparison and demo walkthrough
+- [Contributing Guide](https://github.com/KapalaBintang/FORE/blob/main/CONTRIBUTING.md) — local setup, test commands, safety rules, and PR checklist
 
 ---
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT — see [LICENSE](https://github.com/KapalaBintang/FORE/blob/main/LICENSE).
